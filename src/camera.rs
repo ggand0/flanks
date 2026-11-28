@@ -106,9 +106,9 @@ fn spawn_camera(
     if !bevy_clusters() {
         camera.insert(bevy::light::cluster::ClusterConfig::None);
     }
-    // With no window (the headless renderer of `--headless --shots`) the
-    // camera draws into an image of FL_WINDOW's size, which the pictures
-    // are taken from.
+    // With no window (the headless renderer of `--headless --shots` or
+    // `--video`) the camera draws into an image of FL_WINDOW's size, which
+    // the pictures and the video's frames are taken from.
     if window.is_empty() {
         let size = crate::shots::offscreen_size();
         let mut image = Image::new_target_texture(

@@ -3,10 +3,10 @@
 //! window's side: the drawing, the sound, the camera, the menus and the
 //! player's input. The windowed game runs both on bevy's default plugins;
 //! the headless run (`--headless`) runs the sim group alone on bevy's
-//! minimal plugins, one sim tick per app update, and with `--shots` runs
-//! both groups with no window (`headless_render`). The shells differ only
-//! in the groups they load, in how time advances and in how the battle
-//! starts: headless opens no menu and no deployment.
+//! minimal plugins, one sim tick per app update, and with `--shots` or
+//! `--video` runs both groups with no window (`headless_render`). The
+//! shells differ only in the groups they load, in how time advances and
+//! in how the battle starts: headless opens no menu and no deployment.
 
 use bevy::app::PluginGroupBuilder;
 use bevy::prelude::*;
@@ -69,6 +69,7 @@ impl PluginGroup for ViewPlugins {
             .add(crate::play_log::PlayLogViewPlugin)
             .add(crate::sprite_bake::SpriteBakePlugin)
             .add(crate::shots::ShotsPlugin)
+            .add(crate::video::VideoPlugin)
     }
 }
 
@@ -154,17 +155,26 @@ fn refuse_over_max_men(
     }
 }
 
-/// The headless renderer (`--headless --shots N`): the windowed game's
-/// sim and view groups on bevy's default plugins with no window and no
-/// window event loop, the camera drawing into an image. Time moves as in
-/// `headless`, one tick per update, and the battle starts once the
-/// ground is loaded, with no deployment.
+/// The headless renderer (`--headless --shots N` or `--video FILE`): the
+/// windowed game's sim and view groups on bevy's default plugins with no
+/// window and no window event loop, the camera drawing into an image.
+/// Time moves as in `headless`, one tick per update; with a video drawing
+/// each tick k times, one k-th of a tick per update, so the k frames of a
+/// tick see the frame time a 1x game at that frame rate would, and the
+/// fixed clock runs the next tick on the update after the tick's last
+/// frame. Each step is rounded up to the nanosecond, so the k steps never
+/// fall short of the tick: the excess, under k ns a tick, would shift the
+/// ticks by one update only after millions of them, and the update guard
+/// stops a run that drifts. The battle starts once the ground is loaded,
+/// with no deployment.
 pub fn headless_render(app: &mut App) {
     let tick = fixed_time().timestep();
+    let per_tick = crate::video::frames_per_tick();
+    let step = std::time::Duration::from_nanos(tick.as_nanos().div_ceil(per_tick as u128) as u64);
     app.insert_resource(crate::game_state::LaunchPlan { autostart: true, deployment: false })
         .insert_resource(crate::game_state::StartHold)
         .add_plugins(bevy::app::ScheduleRunnerPlugin::run_loop(std::time::Duration::ZERO))
-        .insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(tick))
+        .insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(step))
         .add_systems(
             Update,
             crate::terrain::release_start_when_ground_loaded
@@ -174,13 +184,15 @@ pub fn headless_render(app: &mut App) {
 }
 
 /// The headless loop's promise: once a battle runs, each app update adds
-/// exactly one to its clock. A run that breaks it stops with the ticks it
-/// saw, since its hashes would no longer stand for the same ticks as the
-/// windowed game's.
+/// exactly one to its clock, except an update that draws a later video
+/// frame of the tick before, which adds none. A run that breaks it stops
+/// with the ticks it saw, since its hashes would no longer stand for the
+/// same ticks as the windowed game's.
 fn one_tick_per_update(
     clock: Res<crate::game_state::BattleClock>,
     state: Res<State<crate::game_state::GameState>>,
     run: Res<crate::cli::RunState>,
+    video: Option<Res<crate::video::Video>>,
     mut last: Local<Option<(u32, u32)>>,
 ) {
     // After the last tick the app only waits for its pictures.
@@ -194,10 +206,11 @@ fn one_tick_per_update(
     if let Some((battle, tick)) = *last
         && battle == clock.battle
     {
+        let want = if crate::video::Video::held(video.as_deref()) { 0 } else { 1 };
         assert_eq!(
             clock.tick,
-            tick + 1,
-            "a headless update ran {} sim ticks, not one",
+            tick + want,
+            "a headless update ran {} sim ticks, not {want}",
             clock.tick as i64 - tick as i64
         );
     }
