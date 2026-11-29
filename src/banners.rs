@@ -191,6 +191,8 @@ fn update_banners(
     let Some(assets) = assets else { return };
     let billboard = Quat::from_rotation_y(cam.yaw);
     let dist_scale = (cam.distance * 0.013).clamp(0.8, 3.2);
+    // FL_NO_BANNERS=1: no banner at all, for close footage of soldiers.
+    let hidden = std::env::var("FL_NO_BANNERS").is_ok_and(|v| v == "1");
 
     // Every write compares first: a write marks the component changed, and
     // Bevy then propagates the transform and visibility and takes the mesh
@@ -200,7 +202,7 @@ fn update_banners(
             vis.set_if_neq(Visibility::Hidden);
             continue;
         };
-        if gd.count == 0 || !viz.0 {
+        if gd.count == 0 || !viz.0 || hidden {
             vis.set_if_neq(Visibility::Hidden);
             continue;
         }

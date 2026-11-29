@@ -28,7 +28,12 @@ use crate::units::Units;
 /// FL_ROUTPASS_FRONT=<m> a held enemy like A that far in front of A,
 /// the passer ordered to attack it; FL_ROUTPASS_CROSS=<m> a third
 /// friendly regiment like the passer that far off A's right flank,
-/// walking across A's facing while the passer walks through A.
+/// walking across A's facing while the passer walks through A;
+/// FL_ROUTPASS_ENEMY=1 A on the enemy side, held and steadfast, facing
+/// the passer; FL_ROUTPASS_GOAL=<z> the passer's goal at that z instead
+/// of -60; FL_ROUTPASS_AFTER=<s> the passer's order given that many
+/// seconds into the battle instead of at its start; FL_ROUTPASS_TRACK=1
+/// every man of A and the passer logged every tick (`[routpass-track]`).
 pub(crate) fn spawn_routpass_test(units: &mut Units, terrain: &Terrain, groups: &mut Groups) {
     let size: Option<usize> = std::env::var("FL_ROUTPASS_SIZE").ok().and_then(|v| v.parse().ok());
     let n = size.unwrap_or(500).max(1);
@@ -40,8 +45,10 @@ pub(crate) fn spawn_routpass_test(units: &mut Units, terrain: &Terrain, groups: 
     let mut list = Vec::new();
     // A faces the way the passer walks, its rear to the passer, as a
     // first line with a second line ordered through it.
-    spawn_regiment(units, terrain, &mut list, 0, holder_kind, Vec2::new(0.0, 0.0), n, -1.0);
+    let holder_team = if std::env::var("FL_ROUTPASS_ENEMY").is_ok_and(|v| v == "1") { 1 } else { 0 };
+    spawn_regiment(units, terrain, &mut list, holder_team, holder_kind, Vec2::new(0.0, 0.0), n, -1.0);
     list[0].hold = true;
+    list[0].steadfast = holder_team == 1;
     let gap: Option<f32> = std::env::var("FL_ROUTPASS_GAP").ok().and_then(|v| v.parse().ok());
     // The passer's centre: 35 m from A's, or `gap` behind A's rear rank.
     let spawned_files = list[0].files;
@@ -76,7 +83,7 @@ pub(crate) fn spawn_routpass_test(units: &mut Units, terrain: &Terrain, groups: 
     } else if side {
         Vec2::new(-70.0, 0.0)
     } else {
-        Vec2::new(0.0, -60.0)
+        Vec2::new(0.0, crate::util::env_or("FL_ROUTPASS_GOAL", -60.0))
     };
     if side {
         let x = 0.5 * width + gap.unwrap_or(10.0) + half_depth(n, passer_kind);
@@ -84,8 +91,10 @@ pub(crate) fn spawn_routpass_test(units: &mut Units, terrain: &Terrain, groups: 
         p.anchor = Vec2::new(x, 0.0);
         p.centroid = p.anchor;
     }
-    list[1].order = Some(crate::orders::Order::Move(goal));
-    list[1].auto_order = true;
+    if std::env::var("FL_ROUTPASS_AFTER").is_err() {
+        list[1].order = Some(crate::orders::Order::Move(goal));
+        list[1].auto_order = true;
+    }
     // A small held enemy far off the pass, so the battle does not end
     // with no enemy on the field (ai.rs `check_victory`) and freeze it.
     spawn_regiment(units, terrain, &mut list, 1, KIND_LIGHT, Vec2::new(150.0, 0.0), 16, -1.0);
@@ -236,9 +245,39 @@ pub(super) fn routpass_test_log(
     stats: Res<crate::sim::SimStats>,
     clock: Res<BattleClock>,
     mut state: Local<PerBattle<RoutpassTest>>,
+    mut ordered: Local<PerBattle<bool>>,
 ) {
     if std::env::var("FL_TEST_ROUTPASS").is_err() || groups.list.len() < 2 {
         return;
+    }
+    let t = clock.secs();
+    // FL_ROUTPASS_AFTER=<s>: the passer's straight Move order, held back
+    // at the spawn, given once the battle is that old.
+    let ordered = ordered.of(&clock);
+    if let Some(after) = std::env::var("FL_ROUTPASS_AFTER").ok().and_then(|v| v.parse::<f32>().ok())
+        && t >= after
+        && !*ordered
+    {
+        *ordered = true;
+        let goal = Vec2::new(0.0, crate::util::env_or("FL_ROUTPASS_GOAL", -60.0));
+        let p = &mut groups.list[1];
+        p.order = Some(crate::orders::Order::Move(goal));
+        p.auto_order = true;
+        info!("[routpass-test] t={t:.2}s the passer is ordered to ({:.1}, {:.1})", goal.x, goal.y);
+    }
+    // FL_ROUTPASS_TRACK=1: every man of A and the passer, every tick.
+    if std::env::var("FL_ROUTPASS_TRACK").is_ok_and(|v| v == "1") {
+        for i in 0..units.len() {
+            let g = units.group[i];
+            if g > 1 {
+                continue;
+            }
+            let (p, v) = (units.pos[i], units.vel[i]);
+            info!(
+                "[routpass-track] t={t:.3} g{g} i{i} x {:.3} z {:.3} vx {:.3} vz {:.3} yaw {:.3} dead {}",
+                p.x, p.z, v.x, v.z, units.yaw[i], units.death_t[i]
+            );
+        }
     }
     // The crossing regiment (FL_ROUTPASS_CROSS): the last friendly one.
     let cross_g = std::env::var("FL_ROUTPASS_CROSS")
@@ -246,7 +285,6 @@ pub(super) fn routpass_test_log(
         .and_then(|_| groups.list.iter().rposition(|gd| gd.team == 0))
         .filter(|&g| g > 1);
     let (next, passes, sent_on) = state.of(&clock);
-    let t = clock.secs();
     if std::env::var("FL_ROUTPASS_STOP").is_ok() && t >= 30.0 && !*sent_on {
         *sent_on = true;
         let p = &mut groups.list[1];
