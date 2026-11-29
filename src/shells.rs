@@ -70,6 +70,7 @@ impl PluginGroup for ViewPlugins {
             .add(crate::sprite_bake::SpriteBakePlugin)
             .add(crate::shots::ShotsPlugin)
             .add(crate::video::VideoPlugin)
+            .add(crate::start_hold::StartHoldPlugin)
     }
 }
 
@@ -166,21 +167,16 @@ fn refuse_over_max_men(
 /// frame. Each step is rounded up to the nanosecond, so the k steps never
 /// fall short of the tick: the excess, under k ns a tick, would shift the
 /// ticks by one update only after millions of them, and the update guard
-/// stops a run that drifts. The battle starts once the ground is loaded,
-/// with no deployment.
+/// stops a run that drifts. The battle is set up on the first update, with
+/// no deployment, and its first tick waits until a frame of it is drawn
+/// complete (start_hold.rs).
 pub fn headless_render(app: &mut App) {
     let tick = fixed_time().timestep();
     let per_tick = crate::video::frames_per_tick();
     let step = std::time::Duration::from_nanos(tick.as_nanos().div_ceil(per_tick as u128) as u64);
     app.insert_resource(crate::game_state::LaunchPlan { autostart: true, deployment: false })
-        .insert_resource(crate::game_state::StartHold)
         .add_plugins(bevy::app::ScheduleRunnerPlugin::run_loop(std::time::Duration::ZERO))
         .insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(step))
-        .add_systems(
-            Update,
-            crate::terrain::release_start_when_ground_loaded
-                .run_if(resource_exists::<crate::game_state::StartHold>),
-        )
         .add_systems(Last, one_tick_per_update);
 }
 
@@ -188,7 +184,9 @@ pub fn headless_render(app: &mut App) {
 /// exactly one to its clock, except an update that draws a later video
 /// frame of the tick before, which adds none. A run that breaks it stops
 /// with the ticks it saw, since its hashes would no longer stand for the
-/// same ticks as the windowed game's.
+/// same ticks as the windowed game's. The promise holds from the battle's
+/// first tick: the updates before it add no tick, and the start hold of a
+/// run that takes pictures can make them many.
 fn one_tick_per_update(
     clock: Res<crate::game_state::BattleClock>,
     state: Res<State<crate::game_state::GameState>>,
@@ -200,7 +198,7 @@ fn one_tick_per_update(
     if run.ended() {
         return;
     }
-    if *state.get() != crate::game_state::GameState::Battle {
+    if *state.get() != crate::game_state::GameState::Battle || clock.tick == 0 {
         *last = None;
         return;
     }

@@ -538,6 +538,7 @@ impl Plugin for UnitRenderPlugin {
             .init_resource::<SpecializedMeshPipelines<CustomPipeline>>()
             .init_resource::<SpecializedRenderPipelines<CustomPipeline>>()
             .init_resource::<SpriteFallenPipelines>()
+            .init_resource::<UnitDrawReady>()
             .add_systems(
                 RenderStartup,
                 init_custom_pipeline.after(MeshPipelineSystems),
@@ -549,9 +550,45 @@ impl Plugin for UnitRenderPlugin {
                     prepare_instance_buffers.in_set(RenderSystems::PrepareResources),
                     prepare_rig_buffers.in_set(RenderSystems::PrepareResources),
                     prepare_bucket_bind_groups.in_set(RenderSystems::PrepareBindGroups),
+                    note_draw_ready
+                        .in_set(RenderSystems::PrepareBindGroups)
+                        .after(prepare_bucket_bind_groups)
+                        .after(crate::render_units_gpu::prepare_pull_bind_groups),
                 ),
             );
     }
+}
+
+/// Render world: this frame's draw has everything the soldiers' meshes
+/// need besides their pipelines, which the pipeline cache tracks. On the
+/// GPU path that is the compute passes and every bucket's bind group; on
+/// the CPU path, the instance buffer and bind group of every bucket with
+/// soldiers in view. Each bind group is bound to its bucket's atlas, if it
+/// has one. A run that takes pictures holds its first tick until a frame
+/// is drawn with it (start_hold.rs).
+#[derive(Resource, Default)]
+pub(crate) struct UnitDrawReady(pub bool);
+
+#[allow(clippy::type_complexity)] // bevy system params
+fn note_draw_ready(
+    mut ready: ResMut<UnitDrawReady>,
+    input: Res<GpuUnitInput>,
+    buffers: Res<GpuUnitBuffers>,
+    pipelines: Option<Res<crate::render_units_gpu::GpuUnitPipelines>>,
+    pipeline_cache: Res<PipelineCache>,
+    pulled: Query<(&PullMeshGpu, Option<&PulledBucketGpu>)>,
+    instanced: Query<
+        (&ExtractedInstances, Option<&InstanceBuffer>, Option<&BucketBindGroup>),
+        (With<ExtractedBucket>, Without<PullMeshGpu>),
+    >,
+) {
+    ready.0 = if input.enabled {
+        pipelines.is_some_and(|p| crate::render_units_gpu::gpu_units_ready(&buffers, &p, &pipeline_cache, &pulled))
+    } else {
+        instanced
+            .iter()
+            .all(|(data, buffer, group)| data.0.is_empty() || (buffer.is_some() && group.is_some_and(|g| g.settled)))
+    };
 }
 
 fn setup_unit_mesh(
