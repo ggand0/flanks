@@ -41,6 +41,7 @@ mod shots;
 mod sim;
 mod spatial;
 mod sprite_bake;
+mod start_hold;
 mod terrain;
 mod town;
 mod town_layout;
