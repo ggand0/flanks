@@ -267,6 +267,21 @@ pub(crate) fn friction_contact() -> bool {
     static S: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *S.get_or_init(|| !std::env::var("FL_CONTACT").is_ok_and(|v| v == "share"))
 }
+/// FL_CONTACT=displace: the friction contact with displacement only, the
+/// toy's round 28. Two bodies that overlap are set apart by position as
+/// under the friction contact, and that move gives neither man any speed:
+/// his kept speed is his legs' own (`integrate`), so his feet have nothing
+/// to take back (`steer`). Nothing else acts between men: the setting apart
+/// weighs them by their masses alone, with no bracing (`scan`); the crowd's
+/// brake and the crowd walk do not slow anybody (`yield_to_crowd`,
+/// `steer`); and a charge's blow moves its man by position in one tick, as
+/// without the friction contact (sim/damage.rs). The walking, the frame, the
+/// fall and every other rule of the friction contact stay as they are.
+#[inline]
+pub(crate) fn displace() -> bool {
+    static S: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *S.get_or_init(|| std::env::var("FL_CONTACT").is_ok_and(|v| v == "displace"))
+}
 /// Under the friction contact, how many times his weight a man braced
 /// against a push counts for when two bodies are set apart: his feet are
 /// planted and his weight is behind his shield, so the man who walks into

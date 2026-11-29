@@ -233,7 +233,12 @@ pub(super) fn steer(f: &Field, s: &mut Soldier, st: &mut Step) {
     let jam = st.walk.jam;
     let mut desired = st.desired;
     let friction = friction_contact();
-    crowd_walk(f, st, friction, &mut desired);
+    // Displacement only (`displace`): no crowd walk, and no feet, since no
+    // contact puts any speed into him.
+    let displace = displace();
+    if !displace {
+        crowd_walk(f, st, friction, &mut desired);
+    }
     if friction {
         keep_stood(s, st, desired);
     }
@@ -254,7 +259,7 @@ pub(super) fn steer(f: &Field, s: &mut Soldier, st: &mut Step) {
     }
 
     let mut v = s.vel.xz();
-    if friction {
+    if friction && !displace {
         // His feet take back part of what the contacts put into his speed,
         // off his speed and off the total alike, before his legs act.
         let cut = feet_take(*s.imposed, dt);
@@ -657,7 +662,8 @@ pub(super) fn integrate(f: &Field, s: &mut Soldier, st: &mut Step) {
     // did to it beyond his legs' speed is added to the total his feet take
     // back. His legs' speed is the one `slide` left, after an edge he could
     // not pass stopped it, so a rail's stop is not a push his feet take back.
-    if friction_contact() && dt > 0.0 {
+    // Displacement only (`displace`): his kept speed stays his legs' own.
+    if friction_contact() && !displace() && dt > 0.0 {
         let p = pos_prev[s.i];
         let kept = (next - Vec2::new(p.x, p.z)) / dt;
         *s.vel = Vec3::new(kept.x, 0.0, kept.y);

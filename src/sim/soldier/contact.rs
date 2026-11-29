@@ -345,7 +345,7 @@ impl<'a> Contact<'a> {
         Contact {
             pairs: &pair_widths()[my_level],
             masses: &mass_pairs()[st.my_kind],
-            braces: if friction { Some(&brace_pairs()[st.my_kind]) } else { None },
+            braces: if friction && !displace() { Some(&brace_pairs()[st.my_kind]) } else { None },
             moving,
             my_level,
             my_share,

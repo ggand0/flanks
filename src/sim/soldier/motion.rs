@@ -468,7 +468,10 @@ pub(super) fn yield_to_crowd(f: &Field, st: &mut Step) {
     // keep compressing itself; `jam` (0 = free, 1 = packed) also damps the
     // response below.
     let (slow, stop) = st.scan.brake;
-    let jam = if still_brake() {
+    let jam = if displace() {
+        // Displacement only (`displace`): no brake.
+        0.0
+    } else if still_brake() {
         // The friction contact's brake: the still men ahead of him against
         // a band half as wide, for that smaller count.
         let (slow, stop) = (0.5 * slow, 0.5 * stop);

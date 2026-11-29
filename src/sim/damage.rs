@@ -853,7 +853,7 @@ impl Apply<'_, '_> {
                 let m_a = pa.mass;
                 let m_v = pv.mass;
                 let resist = if braced { WALL_KNOCKBACK_RESIST } else { 1.0 };
-                if crate::sim::soldier::friction_contact() {
+                if crate::sim::soldier::friction_contact() && !crate::sim::soldier::displace() {
                     // Under the friction contact the blow is a shove on
                     // his speed, and into what the contacts put into
                     // it, so his feet and legs take it back over about
