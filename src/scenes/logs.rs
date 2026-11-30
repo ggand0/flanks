@@ -1,5 +1,5 @@
 //! The diagnostic logs of any battle: FL_LOG_STRAGGLER, FL_DIAG_MELEE,
-//! FL_LOG_ROOM and FL_LOG_DISORDER.
+//! FL_LOG_ROOM, FL_LOG_DISORDER and FL_LOG_CROSS.
 
 use bevy::prelude::*;
 
@@ -402,4 +402,74 @@ pub(super) fn disorder_log(groups: Res<Groups>, clock: Res<BattleClock>, mut nex
             disorder / regs as f32
         );
     }
+}
+
+/// What `cross_log` keeps: when its next line is due, and for every
+/// regiment the time its first man stood inside the holder's block and
+/// the time its last one left it.
+#[derive(Default)]
+pub(super) struct Cross {
+    next: f32,
+    first_in: Vec<Option<f32>>,
+    last_out: Vec<Option<f32>>,
+}
+
+/// FL_LOG_CROSS=1: regiment 0 is a holder that friendly regiments walk
+/// through (a set-up's crossing). Every tick, how many living men of each
+/// other regiment of its side stand inside its block (its frame about its
+/// anchor); the time from the first of a regiment in to the last out once,
+/// and every 2 s the counts inside and how far the holder's men stand from
+/// their places (mean and largest).
+pub(super) fn cross_log(units: Res<Units>, groups: Res<Groups>, clock: Res<BattleClock>, mut state: Local<PerBattle<Cross>>) {
+    if std::env::var("FL_LOG_CROSS").is_err() || groups.list.is_empty() {
+        return;
+    }
+    let st = state.of(&clock);
+    let t = clock.secs();
+    let n_groups = groups.list.len();
+    st.first_in.resize(n_groups, None);
+    st.last_out.resize(n_groups, None);
+    let a = &groups.list[0];
+    let rect = crate::formation::block_rect_at(a, a.anchor);
+    let mut inside = vec![0usize; n_groups];
+    let (mut off_sum, mut off_max, mut held) = (0.0f32, 0.0f32, 0usize);
+    for i in 0..units.len() {
+        if units.death_t[i] != 0 {
+            continue;
+        }
+        let p = Vec2::new(units.pos[i].x, units.pos[i].z);
+        let g = units.group[i] as usize;
+        if g == 0 {
+            let off = (p - a.anchor - units.home[i]).length();
+            off_sum += off;
+            off_max = off_max.max(off);
+            held += 1;
+        } else if g < n_groups && groups.list[g].team == a.team && rect.distance(p) == 0.0 {
+            inside[g] += 1;
+        }
+    }
+    #[allow(clippy::needless_range_loop)] // the index is a regiment of three columns
+    for g in 1..n_groups {
+        if inside[g] > 0 && st.first_in[g].is_none() {
+            st.first_in[g] = Some(t);
+        }
+        if inside[g] == 0
+            && let Some(t0) = st.first_in[g]
+            && st.last_out[g].is_none()
+        {
+            st.last_out[g] = Some(t);
+            info!("[cross] regiment {g}: first in t={t0:.1}s, last out t={t:.1}s, {:.1} s", t - t0);
+        }
+    }
+    if t < st.next {
+        return;
+    }
+    st.next = t + 2.0;
+    let counts: Vec<String> = (1..n_groups).filter(|&g| groups.list[g].team == a.team).map(|g| format!("g{g} {}", inside[g])).collect();
+    info!(
+        "[cross] t={t:.0}s inside the holder: {} | holder's men off their places mean {:.2} m, most {:.2} m",
+        counts.join(", "),
+        off_sum / held.max(1) as f32,
+        off_max
+    );
 }
