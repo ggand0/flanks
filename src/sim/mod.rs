@@ -576,6 +576,22 @@ fn integrate_chunks(job: &mut TickJob, terrain: &Terrain) {
     let edge_lo = terrain.min().y + 8.0 + damage::KNOCKBACK_MARGIN;
     let edge_hi = terrain.max().y - 8.0 - damage::KNOCKBACK_MARGIN;
     let integrate_span = info_span!("integrate").entered();
+    // The yield-and-collide contact (`soldier::yield_collide`): each chunk's
+    // touching pairs and each man's end of his run in them, and the two
+    // place buffers of the setting apart, by index.
+    let touching = soldier::yield_collide();
+    let n = pos_out.len();
+    let n_chunks = n.div_ceil(CHUNK);
+    let mut touch: Vec<Vec<soldier::Touch>> = (0..if touching { n_chunks } else { 0 }).map(|_| Vec::new()).collect();
+    let mut touch_end: Vec<u32> = vec![0; if touching { n } else { 0 }];
+    let mut touch_q: Vec<Vec2> = vec![Vec2::ZERO; if touching { n } else { 0 }];
+    let mut touch_next: Vec<Vec2> = vec![Vec2::ZERO; if touching { n } else { 0 }];
+    let mut touch_chunks = touch.iter_mut();
+    let mut end_chunks = touch_end.chunks_mut(CHUNK);
+    let mut q_chunks = touch_q.chunks_mut(CHUNK);
+    let mut next_chunks = touch_next.chunks_mut(CHUNK);
+    let mut no_touch: Vec<Vec<soldier::Touch>> = (0..n_chunks).map(|_| Vec::new()).collect();
+    let mut no_touch = no_touch.iter_mut();
     let lists: Vec<(Vec<u32>, Vec<u32>)> = crate::util::sim_scope(|scope| {
         for (ci, chunk) in pos_out
             .chunks_mut(CHUNK)
@@ -606,11 +622,21 @@ fn integrate_chunks(job: &mut TickJob, terrain: &Terrain) {
                 death_t), events), ammo), (arrows, asks)), out_form), sight), way), chain), pose), quarry), stuck), aim),
                 imposed), stood) = chunk;
             let start = ci * CHUNK;
+            let (touch, touch_end, touch_q, touch_next) = if touching {
+                (
+                    touch_chunks.next().unwrap(),
+                    end_chunks.next().unwrap(),
+                    Some(q_chunks.next().unwrap()),
+                    Some(next_chunks.next().unwrap()),
+                )
+            } else {
+                (no_touch.next().unwrap(), &mut [][..], None, None)
+            };
             scope.spawn(async move {
                 let mut rows = soldier::Rows {
                     start,
                     pos: &mut *pos,
-                    vel,
+                    vel: &mut *vel,
                     yaw,
                     yaw_prev,
                     target,
@@ -633,13 +659,66 @@ fn integrate_chunks(job: &mut TickJob, terrain: &Terrain) {
                 ins.copy_into(&mut rows);
                 events.clear();
                 asks.clear();
-                let mut out = soldier::ChunkOut { events, arrows, asks };
+                touch.clear();
+                let mut out = soldier::ChunkOut { events, arrows, asks, touch, touch_end };
                 soldier::tick_chunk(f, rows, &mut out);
+                if let (Some(q), Some(next)) = (touch_q, touch_next) {
+                    // The setting apart's start places, while the chunk's
+                    // rows are hot; the sweep's candidates once the
+                    // collision has set every man down.
+                    let rows = soldier::TouchRows { start, touch: out.touch, touch_end: out.touch_end };
+                    soldier::set_apart_start(f, &rows, vel, pos, q, next);
+                    return (Vec::new(), Vec::new());
+                }
                 sweep_candidates(start, pos, death_t, team, edge_lo, edge_hi)
             });
         }
     });
     drop(integrate_span);
+    let lists = if touching {
+        // The yield-and-collide contact: the men set apart on their stepped
+        // places, `set_apart_passes` passes over the tick's touching pairs,
+        // each pass every man reading where the last left everyone and all
+        // moving together after it; then the collision on the tick's moves.
+        let _span = info_span!("set_apart").entered();
+        let (touch, touch_end) = (&touch[..], &touch_end[..]);
+        for pass in 0..soldier::set_apart_passes() {
+            let cur = &touch_q[..];
+            crate::util::sim_scope(|scope| {
+                for (ci, next) in touch_next.chunks_mut(CHUNK).enumerate() {
+                    let start = ci * CHUNK;
+                    scope.spawn(async move {
+                        let rows = soldier::TouchRows {
+                            start,
+                            touch: &touch[ci],
+                            touch_end: &touch_end[start..start + next.len()],
+                        };
+                        soldier::set_apart(f, &rows, pass == 0, cur, next);
+                    });
+                }
+            });
+            std::mem::swap(&mut touch_q, &mut touch_next);
+        }
+        let cur = &touch_q[..];
+        let death_t = &death_t[..];
+        crate::util::sim_scope(|scope| {
+            for (ci, (vel, pos)) in vel.chunks_mut(CHUNK).zip(pos_out.chunks_mut(CHUNK)).enumerate() {
+                let start = ci * CHUNK;
+                let death_t = &death_t[start..start + pos.len()];
+                scope.spawn(async move {
+                    let rows = soldier::TouchRows {
+                        start,
+                        touch: &touch[ci],
+                        touch_end: &touch_end[start..start + pos.len()],
+                    };
+                    soldier::collide(f, &rows, cur, vel, pos);
+                    sweep_candidates(start, pos, death_t, team, edge_lo, edge_hi)
+                });
+            }
+        })
+    } else {
+        lists
+    };
     dead.clear();
     at_edge.clear();
     for (d, e) in lists {

@@ -468,6 +468,18 @@ pub(super) fn yield_to_crowd(f: &Field, st: &mut Step) {
     // keep compressing itself; `jam` (0 = free, 1 = packed) also damps the
     // response below.
     let (slow, stop) = st.scan.brake;
+    if yield_collide() {
+        // The yield-and-collide contact (`yield_collide`) has no brake:
+        // nothing slows a man for the crowd ahead of him but the bodies.
+        st.walk.wish = desired;
+        st.walk.fade = Vec2::ZERO;
+        st.scan.corr = corr;
+        st.scan.push = push;
+        st.walk.jam = 0.0;
+        st.walk.body_jam = 0.0;
+        st.desired = desired;
+        return;
+    }
     let jam = if displace() {
         // Displacement only (`displace`): no brake.
         0.0

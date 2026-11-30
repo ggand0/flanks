@@ -118,8 +118,8 @@ pub(super) fn on_his_way(s: &Soldier, st: &Step) -> bool {
 fn held_total(imposed: Vec2, kept: Vec2, legs_v: Vec2) -> Vec2 {
     (imposed + (kept - legs_v)).clamp_length_max(STEP_PACE)
 }
-const STEER_GAIN: f32 = 3.0;
-const MAX_ACCEL: f32 = 50.0;
+pub(super) const STEER_GAIN: f32 = 3.0;
+pub(super) const MAX_ACCEL: f32 = 50.0;
 /// What a man's legs can do: the steering toward his wish is capped at
 /// this acceleration (m/s^2), about what a man in armour with a shield
 /// manages from a stand. The gain alone would give 28 m/s^2, three g, at
@@ -256,6 +256,15 @@ pub(super) fn steer(f: &Field, s: &mut Soldier, st: &mut Step) {
     // through separation — he is a body, not an actor.
     if *s.swing & crate::units::SWING_STAGGERED != 0 {
         desired = Vec2::ZERO;
+    }
+    // The yield-and-collide contact (`yield_collide`): his legs and feet
+    // alone, no spring, grip, stance, damping or shared speed; the bodies
+    // are set apart after the step (`set_apart`, `collide`).
+    if yield_collide() {
+        let vmax = if squeezing(*s.stuck) { SQUEEZE_CAP } else { speed[i] * 1.15 };
+        st.walk.new_v = legs_and_feet(desired, s.vel.xz(), vmax, dt);
+        st.scan.corr = Vec2::ZERO;
+        return;
     }
 
     let mut v = s.vel.xz();

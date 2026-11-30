@@ -15,6 +15,7 @@ mod fight;
 mod motion;
 mod passing;
 mod steer;
+mod yield_collide;
 
 use body::*;
 use contact::*;
@@ -22,6 +23,7 @@ use fight::*;
 use motion::*;
 use passing::*;
 use steer::*;
+use yield_collide::*;
 
 pub(crate) use body::{
     body_distance, crowd_brake, displace, friction_contact, pose_level, ready_body, sep_ease, turn_level, width_level,
@@ -32,6 +34,7 @@ pub(crate) use fight::{GOING_SPEED, STEP_BACK_TICKS};
 pub(crate) use motion::{ADVANCE_PACE, HOLD_DEADZONE, STEP_PACE, STEP_STOP};
 pub(crate) use passing::{squeezing, stuck_count, stuck_trying, RING_AIMS, STUCK_LEFT};
 pub(crate) use steer::{shove_speed, LEG_ACCEL, STAND_GRIP, STEP_FACE_SPEED};
+pub(crate) use yield_collide::{collide, set_apart, set_apart_passes, set_apart_start, yield_collide, Touch, TouchRows};
 
 /// `sight` bits: a comrade blocks his way, his left, his right; a
 /// comrade ahead; a comrade between him and his mark; a comrade close
@@ -198,6 +201,11 @@ pub(crate) struct ChunkOut<'a> {
     pub events: &'a mut Vec<DamageEvent>,
     pub arrows: &'a mut Vec<crate::arrows::ArrowSpawn>,
     pub asks: &'a mut Vec<crate::sim::route::WayAsk>,
+    /// Under the yield-and-collide contact (`yield_collide`) the chunk's
+    /// touching pairs, man after man, and for each row the end of his run
+    /// in them; empty under any other contact.
+    pub touch: &'a mut Vec<Touch>,
+    pub touch_end: &'a mut [u32],
 }
 
 /// What one stage of a soldier's tick hands the next: who he is and his
@@ -495,6 +503,10 @@ pub(crate) fn tick_chunk(f: &Field, rows: Rows, out: &mut ChunkOut) {
         slide(f, s.i, &mut st);
         face(f, &mut s, &mut st);
         integrate(f, &mut s, &mut st);
+        // The end of his run of touching pairs (`yield_collide`).
+        if let Some(end) = out.touch_end.get_mut(j) {
+            *end = out.touch.len() as u32;
+        }
     }
 }
 

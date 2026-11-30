@@ -149,7 +149,16 @@ pub(super) fn scan(f: &Field, s: &mut Soldier, st: &mut Step, out: &mut ChunkOut
     let mut obstacles = Obstacles::new(f, s, st, wish_dir, widths[pose_lv].body, widths);
     let mut arm = Arm::new(st);
     let scan_r = spear.scan_radius(params);
-    gather_candidates(f.grid, p, i, my_team_bit, scan_r, spear.foe_cut(params), cands);
+    let foe_cut = spear.foe_cut(params);
+    // The yield-and-collide contact (`yield_collide`) lists every neighbour
+    // whose body he would touch at their stepped places, both men a tick on
+    // at their velocities of the tick's start, so its cut takes every man
+    // of the box; a neighbour past the cut of the other contacts is out
+    // once listed or not.
+    let touching = yield_collide();
+    let touch = Touching::new(f, s, p, touching);
+    let (same_cut, cut_foe) = if touching { (scan_r, scan_r) } else { (SEP_RADIUS, foe_cut) };
+    gather_candidates(f.grid, p, i, my_team_bit, scan_r, same_cut, cut_foe, cands);
     let grid = f.grid;
     let sorted = grid.sorted();
     let levels = Levels::new(f, i);
@@ -164,6 +173,13 @@ pub(super) fn scan(f: &Field, s: &mut Soldier, st: &mut Step, out: &mut ChunkOut
         let same = (o.meta & crate::spatial::META_TEAM) == my_team_bit;
         let o_dying = (o.meta & crate::spatial::META_DYING) != 0;
         let n = Near { o, o_vel, d, d2, same, o_dying, enemy: !same && !o_dying };
+        if touching {
+            touch.list(&n, contact.rest(&n).2, contact.masses, out);
+            let cut = if same { SEP_RADIUS } else { foe_cut };
+            if d2 >= cut * cut {
+                continue;
+            }
+        }
         reach.see(&n);
         spear.see(&n, f.yaw_snap);
         obstacles.see(&n);
@@ -247,15 +263,17 @@ struct Near<'a> {
     enemy: bool,
 }
 
-/// The candidates of his scan within the cut, by rank, in the walk's
-/// order.
+/// The candidates of his scan within the cut (a friend within `same_cut`,
+/// a foe within `foe_cut`), by rank, in the walk's order.
 #[inline]
+#[allow(clippy::too_many_arguments)]
 fn gather_candidates(
     grid: &crate::spatial::SpatialGrid,
     p: Vec2,
     i: usize,
     my_team_bit: u32,
     scan_r: f32,
+    same_cut: f32,
     foe_cut: f32,
     cands: &mut Vec<u32>,
 ) {
@@ -271,7 +289,7 @@ fn gather_candidates(
     let cut = crate::spatial::KeepCut {
         team_bit: my_team_bit,
         me: i as u32,
-        same_cut2: SEP_RADIUS * SEP_RADIUS,
+        same_cut2: same_cut * same_cut,
         foe_cut2: foe_cut * foe_cut,
     };
     // SAFETY: `box_len` counts every man of the box the walk visits, and
@@ -279,6 +297,34 @@ fn gather_candidates(
     unsafe {
         let n_kept = grid.kept_in_box(p, scan_r, &cut, cands.as_mut_ptr());
         cands.set_len(n_kept);
+    }
+}
+
+/// The yield-and-collide contact's touching pairs (`scan`, `yield_collide`):
+/// his stepped place from the same numbers the grid hands his neighbours
+/// for him (his place and velocity at the tick's start), so both men of a
+/// pair compute the same distance and list it or not.
+struct Touching {
+    my_step: Vec2,
+    dt: f32,
+}
+
+impl Touching {
+    #[inline]
+    fn new(f: &Field, s: &Soldier, p: Vec2, on: bool) -> Self {
+        let dt = f.dt;
+        Touching { my_step: if on { p + s.vel.xz() * dt } else { p }, dt }
+    }
+
+    /// The neighbour on his list when the two would stand within the
+    /// pair's body distance `hard` plus TOUCH_SLACK after each steps a tick.
+    #[inline(always)]
+    fn list(&self, n: &Near, hard: f32, masses: &[(f32, f32); crate::unit_types::NUM_KINDS], out: &mut ChunkOut) {
+        let reach = hard + TOUCH_SLACK;
+        if (self.my_step - (n.o.xz() + n.o_vel * self.dt)).length_squared() < reach * reach {
+            let share = masses[crate::spatial::meta_kind(n.o.meta)].1;
+            out.touch.push(Touch { b: n.o.idx, hard, share });
+        }
     }
 }
 
