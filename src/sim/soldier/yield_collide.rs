@@ -1,5 +1,5 @@
-//! The yield-and-collide contact of 2026-11-08, for comparison clips:
-//! FL_CONTACT=hard8.
+//! The yield-and-collide contact of 2026-11-08 and 2026-11-09, for
+//! comparison clips: FL_CONTACT=hard8 and FL_CONTACT=still2.
 //!
 //! A man's legs alone set his velocity (no spring, no grip, no stance, no
 //! shared speed on his legs' velocity); his feet take back what his legs
@@ -10,11 +10,13 @@
 //! collision: each man's actual move over the tick; for every pair still
 //! overlapping and closing on those moves, he takes the other man's mass
 //! share of the closing speed along the line between them, summed over his
-//! pairs, added to his kept velocity. Eight passes, and no brake: nothing
-//! slows a man for the crowd ahead of him but the bodies themselves.
+//! pairs, added to his kept velocity. `hard8` is the contact of 2026-11-08
+//! (eight passes, no brake). `still2` is the build of 2026-11-09 (two
+//! passes and the still-man brake: a man's drive fades for the standing
+//! men ahead of him by the old brake's band, never under the step pace).
 //!
-//! It plays on the old contact's rules everywhere else (`friction_contact`
-//! is false under it): the body widths, the walking, the charge blow
+//! Both play on the old contact's rules everywhere else (`friction_contact`
+//! is false under them): the body widths, the walking, the charge blow
 //! moving its man by position in one tick, and none of the friction
 //! contact's later rules.
 
@@ -23,15 +25,21 @@ use bevy::prelude::*;
 
 use super::*;
 
-/// FL_CONTACT=hard8: the yield-and-collide contact.
+/// FL_CONTACT=hard8 or FL_CONTACT=still2: the yield-and-collide contact.
 #[inline]
 pub(crate) fn yield_collide() -> bool {
     static S: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *S.get_or_init(|| std::env::var("FL_CONTACT").is_ok_and(|v| v == "hard8"))
+    *S.get_or_init(|| std::env::var("FL_CONTACT").is_ok_and(|v| v == "hard8" || v == "still2"))
 }
-/// The passes of the setting apart.
+/// FL_CONTACT=still2: two passes and the still-man brake.
+#[inline]
+pub(crate) fn still_man() -> bool {
+    static S: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *S.get_or_init(|| std::env::var("FL_CONTACT").is_ok_and(|v| v == "still2"))
+}
+/// The passes of the setting apart: eight under hard8, two under still2.
 pub(crate) fn set_apart_passes() -> usize {
-    8
+    if still_man() { 2 } else { 8 }
 }
 /// His feet (m/s^2): each tick they take back up to FEET x dt of the
 /// velocity his legs do not want, the part across his drive and the

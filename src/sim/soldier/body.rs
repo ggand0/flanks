@@ -262,12 +262,12 @@ pub(crate) fn mass_pairs() -> &'static [[(f32, f32); crate::unit_types::NUM_KIND
 /// ground, and the man who walks into him takes most of it, for the first
 /// STANCE of their overlap; what is deeper, the overlap of a body that
 /// arrived at a run, the two share by their masses (`braced_set`).
-/// FL_CONTACT=hard8 (`yield_collide`) plays on the rules of the shared
-/// contact too, with its own contact in its place.
+/// FL_CONTACT=hard8 and FL_CONTACT=still2 (`yield_collide`) play on the
+/// rules of the shared contact too, with their own contact in its place.
 #[inline]
 pub(crate) fn friction_contact() -> bool {
     static S: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *S.get_or_init(|| !std::env::var("FL_CONTACT").is_ok_and(|v| v == "share" || v == "hard8"))
+    *S.get_or_init(|| !std::env::var("FL_CONTACT").is_ok_and(|v| v == "share" || v == "hard8" || v == "still2"))
 }
 /// FL_CONTACT=displace: the friction contact with displacement only, the
 /// toy's round 28. Two bodies that overlap are set apart by position as

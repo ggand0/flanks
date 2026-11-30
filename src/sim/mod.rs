@@ -500,7 +500,7 @@ fn integrate_chunks(job: &mut TickJob, terrain: &Terrain) {
         reg_broken, press, moving, passing, stance, focus, engaged, contact, fight_point, fight_line,
         melee_ticks, hold, wall_archers, threat, form_face, wall, charging, fat_speed, fat_nocharge, shoot_at, blocks,
         target_members, search_blocks, sidearm, clear_members, dead, at_edge, grid, events, arrow_spawns,
-        way_asks, routes, nav, ..
+        way_asks, routes, nav, pos_prev_in, ..
     } = job;
     let team = &team[..];
     let death_t_in = &death_t_in[..];
@@ -508,6 +508,7 @@ fn integrate_chunks(job: &mut TickJob, terrain: &Terrain) {
         grid: &*grid,
         terrain,
         pos_prev: &pos_in[..],
+        pos_back: &pos_prev_in[..],
         speed: &speed[..],
         team,
         kind: &kind[..],

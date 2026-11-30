@@ -71,6 +71,9 @@ pub(crate) struct Field<'a> {
     pub terrain: &'a Terrain,
     /// Positions at the tick's start.
     pub pos_prev: &'a [Vec3],
+    /// Positions at the last tick's start: the still-man brake's read of a
+    /// man's actual move over the last tick (`still_man`).
+    pub pos_back: &'a [Vec3],
     pub speed: &'a [f32],
     pub team: &'a [u8],
     pub kind: &'a [u8],

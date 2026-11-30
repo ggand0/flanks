@@ -469,14 +469,27 @@ pub(super) fn yield_to_crowd(f: &Field, st: &mut Step) {
     // response below.
     let (slow, stop) = st.scan.brake;
     if yield_collide() {
-        // The yield-and-collide contact (`yield_collide`) has no brake:
-        // nothing slows a man for the crowd ahead of him but the bodies.
+        // The yield-and-collide contact (`yield_collide`): no brake under
+        // FL_CONTACT=hard8. Under FL_CONTACT=still2 the still-man brake: the
+        // still men ahead of him (`crowd_still`) by the old brake's band,
+        // and its fade never takes his drive under the step pace, a wish
+        // already slower left as it is. The jam still fades `close_in`'s
+        // step toward a remembered enemy and its jog to the fight point.
+        let jam = if still_man() { ((st.scan.crowd_still - slow) / (stop - slow)).clamp(0.0, 1.0) } else { 0.0 };
         st.walk.wish = desired;
-        st.walk.fade = Vec2::ZERO;
+        if jam > 0.0 {
+            let wl = desired.length();
+            if wl > 1e-6 {
+                let faded = wl * (1.0 - jam);
+                let held = wl.min(STEP_PACE);
+                desired = desired / wl * faded.max(held);
+            }
+        }
+        st.walk.fade = st.walk.wish - desired;
         st.scan.corr = corr;
         st.scan.push = push;
-        st.walk.jam = 0.0;
-        st.walk.body_jam = 0.0;
+        st.walk.jam = jam;
+        st.walk.body_jam = jam;
         st.desired = desired;
         return;
     }

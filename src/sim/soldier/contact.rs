@@ -143,7 +143,7 @@ pub(super) fn scan(f: &Field, s: &mut Soldier, st: &mut Step, out: &mut ChunkOut
     let friction = friction_contact();
     let fall_on = fall();
     let mut contact = Contact::new(f, s, st, my_level, pose_lv, friction, fall_on);
-    let mut crowd = Crowd::new(st, wish_dir, friction);
+    let mut crowd = Crowd::new(f, st, wish_dir, friction);
     let mut reach = Reach::new(params, *s.target);
     let mut spear = Spear::new(f, s, dying);
     let mut obstacles = Obstacles::new(f, s, st, wish_dir, widths[pose_lv].body, widths);
@@ -506,9 +506,15 @@ impl<'a> Contact<'a> {
 /// the still men ahead (`crowd_still`, the friction contact's brake) and
 /// how deep a body is in his on each of his four sides about his wish
 /// (`press4`, the crowd walk).
-struct Crowd {
+struct Crowd<'a> {
     wish_dir: Vec2,
     still_on: bool,
+    /// Under FL_CONTACT=still2 the still-man brake reads a neighbour's
+    /// actual move over the last tick, not his kept velocity, which under
+    /// that contact is his legs' and the collision's: the positions at the
+    /// tick's start and at the last tick's start (the same column when the
+    /// last tick's does not match, read as no move), and 1 / dt.
+    moves: Option<(&'a [Vec3], &'a [Vec3], f32)>,
     sides_on: bool,
     inv_depth: f32,
     crowd: f32,
@@ -517,12 +523,14 @@ struct Crowd {
     press4: [f32; 4],
 }
 
-impl Crowd {
+impl<'a> Crowd<'a> {
     #[inline]
-    fn new(st: &Step, wish_dir: Vec2, friction: bool) -> Self {
-        // The still men ahead are read only for the friction contact's brake,
-        // and only by a man who wishes to go somewhere.
-        let still_on = still_brake() && st.desired.length_squared() >= 1e-12;
+    fn new(f: &Field<'a>, st: &Step, wish_dir: Vec2, friction: bool) -> Self {
+        // The still men ahead are read only for the friction contact's brake
+        // and the still-man brake of FL_CONTACT=still2 (`still_man`), and
+        // only by a man who wishes to go somewhere.
+        let back = still_man() && f.pos_back.len() == f.pos_prev.len();
+        let still_on = (still_brake() || still_man()) && st.desired.length_squared() >= 1e-12;
         // The sides pressed against him, for the crowd walk under the
         // friction contact: only a soldier who wishes to go somewhere has sides
         // about his wish.
@@ -530,6 +538,7 @@ impl Crowd {
         Crowd {
             wish_dir,
             still_on,
+            moves: if still_man() { Some((f.pos_prev, if back { f.pos_back } else { f.pos_prev }, 1.0 / f.dt)) } else { None },
             sides_on,
             inv_depth: 1.0 / CROWD_DEPTH,
             crowd: 0.0,
@@ -565,7 +574,14 @@ impl Crowd {
         // he moved along it last tick.
         if self.still_on {
             let on = (d.dot(wish_dir) < 0.0) as u32 as f32;
-            self.crowd_still += w * on * still_weight(n.o_vel, wish_dir);
+            let o_move = match self.moves {
+                Some((now, back, inv_dt)) => {
+                    let o = n.o.idx as usize;
+                    (now[o].xz() - back[o].xz()) * inv_dt
+                }
+                None => n.o_vel,
+            };
+            self.crowd_still += w * on * still_weight(o_move, wish_dir);
         }
     }
 
