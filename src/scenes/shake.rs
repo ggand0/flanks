@@ -52,6 +52,7 @@ pub(super) fn shake_log(
     grid: Res<crate::spatial::SpatialGrid>,
     pipe: Res<crate::sim::TickPipeline>,
     clock: Res<crate::game_state::BattleClock>,
+    stats: Res<crate::sim::SimStats>,
     mut sh: Local<crate::game_state::PerBattle<Shake>>,
 ) {
     if std::env::var("FL_LOG_SHAKE").is_err() {
@@ -147,6 +148,13 @@ pub(super) fn shake_log(
             if units.out_form[i] { ", out of formation" } else { "" },
         ));
     }
+    // The neighbour audit's spacing beside it (sim/diag.rs `audit_stats`),
+    // which the overlay's line carries in a window and nothing else prints
+    // headless.
+    info!(
+        "[spacing] t={t:.0}s nn min/avg {:.2}/{:.2} m, move avg {:.3} m/tick",
+        stats.nn_min, stats.nn_avg, stats.move_avg
+    );
     info!(
         "[shake] t={t:.0}s {} of {alive} men shake ({hard} hard), mean step {:.1} cm | regiment fighting {} moving {} standing {} | out of formation {out_form} | enemy within 3 m {near_enemy} | crowd under the brake's start {thin} | touching none {} one or two {} more {} | trying a side {trying}{listed}",
         shakers.len(),
