@@ -994,9 +994,15 @@ fn goes_to(groups: &Groups, m: usize) -> Option<Vec2> {
 /// any of them is inside, and the passer stays passing until none is.
 /// A holder with no layout that fits its room stays closed
 /// (`formation::choose_open`); FL_LOG_OPEN=1 logs each look where it does.
+/// FL_HOLDERS_OPEN=0: no holder opens, so a friend walking at one runs
+/// into its closed ranks.
 fn open_for_passers(groups: &mut Groups, terrain: &Terrain, tracks: &crate::arrows::RegTracks, tick: u32) {
     let n = groups.list.len();
     mark_passers(groups, tick);
+    static OPENS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*OPENS.get_or_init(|| crate::util::env_or("FL_HOLDERS_OPEN", 1u32) != 0) {
+        return;
+    }
     for h in 0..n {
         if !tick.wrapping_add(h as u32).is_multiple_of(ARCHER_LOOK) {
             continue;
