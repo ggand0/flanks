@@ -143,7 +143,7 @@ pub(super) fn scan(f: &Field, s: &mut Soldier, st: &mut Step, out: &mut ChunkOut
     let friction = friction_contact();
     let fall_on = fall();
     let mut contact = Contact::new(f, s, st, my_level, pose_lv, friction, fall_on);
-    let mut crowd = Crowd::new(st, wish_dir, friction);
+    let mut crowd = Crowd::new(f, i, st, wish_dir, friction);
     let mut reach = Reach::new(params, *s.target);
     let mut spear = Spear::new(f, s, dying);
     let mut obstacles = Obstacles::new(f, s, st, wish_dir, widths[pose_lv].body, widths);
@@ -163,7 +163,8 @@ pub(super) fn scan(f: &Field, s: &mut Soldier, st: &mut Step, out: &mut ChunkOut
         let d2 = d.length_squared();
         let same = (o.meta & crate::spatial::META_TEAM) == my_team_bit;
         let o_dying = (o.meta & crate::spatial::META_DYING) != 0;
-        let n = Near { o, o_vel, d, d2, same, o_dying, enemy: !same && !o_dying };
+        let along = if crowd.narrow.is_some() { along_of(f, o.idx as usize) } else { None };
+        let n = Near { o, o_vel, d, d2, same, o_dying, enemy: !same && !o_dying, along };
         reach.see(&n);
         spear.see(&n, f.yaw_snap);
         obstacles.see(&n);
@@ -179,7 +180,7 @@ pub(super) fn scan(f: &Field, s: &mut Soldier, st: &mut Step, out: &mut ChunkOut
     }
     spear.impale(f, i, out);
     mark_foe_in_reach(s, dying, reach.best_idx);
-    recall_foe(f, st, i, reach.best_idx, reach.prev_target);
+    recall_foe(f, s, st, i, reach.best_idx, reach.prev_target);
     ramp_stance(f, s, st, friction, fall_on, reach.best_idx);
     let mine = &widths[my_level];
     st.scan.brake = (mine.slow, mine.stop);
@@ -191,6 +192,57 @@ pub(super) fn scan(f: &Field, s: &mut Soldier, st: &mut Step, out: &mut ChunkOut
     st.scan.scan_r = scan_r;
     st.scan.my_team_bit = my_team_bit;
     obstacles.hand_on(s, st, widths[pose_lv].sep);
+}
+
+/// How far in along a narrow way in a drum man `i` stands at the tick's
+/// start (town_layout.rs `FineGround::along_at`): None off one.
+#[inline]
+fn along_of(f: &Field, i: usize) -> Option<(f32, bool, f32)> {
+    let p = f.pos_prev[i];
+    f.terrain.fine()?.along_at(p.x, p.z, p.y - crate::unit_types::half_height(f.kind[i] as usize))
+}
+
+/// For man `i` at `p` on a narrow way in a drum, where he stands on it
+/// (`Onward`) and which way his wish `wish_dir` leads along it, read half a
+/// metre ahead: None off one, or where that point is off the drum's floors.
+#[inline]
+fn narrow_way(f: &Field, i: usize, p: Vec2, wish_dir: Vec2) -> Option<Onward> {
+    let (along, narrow, h) = along_of(f, i)?;
+    if !narrow {
+        return None;
+    }
+    let feet = f.pos_prev[i].y - crate::unit_types::half_height(f.kind[i] as usize);
+    let q = p + wish_dir * 0.5;
+    let (next, _, next_h) = f.terrain.fine()?.along_at(q.x, q.y, feet + 0.25)?;
+    Some(Onward { along, h, up: (next_h - h).signum() * ((next_h - h).abs() > RISE_SEEN) as u32 as f32, out: (next - along).signum() })
+}
+
+/// A rise a man sees between two points of a way (m).
+const RISE_SEEN: f32 = 0.05;
+
+/// Where a man stands on a narrow way and which way he goes along it: how
+/// far in from its doors and how high, and whether he goes up it (+1),
+/// down it (-1) or along it level (0), and further in (+1) or out (-1).
+#[derive(Clone, Copy)]
+struct Onward {
+    along: f32,
+    h: f32,
+    up: f32,
+    out: f32,
+}
+
+impl Onward {
+    /// A man standing `o_along` in and `o_h` high is further on along the
+    /// way this man goes: higher going up, lower going down, on a level
+    /// stretch further in or out as he goes.
+    #[inline]
+    fn ahead(&self, o_along: f32, o_h: f32) -> bool {
+        if self.up != 0.0 && (o_h - self.h).abs() > RISE_SEEN {
+            (o_h - self.h) * self.up > 0.0
+        } else {
+            (o_along - self.along) * self.out > 0.0
+        }
+    }
 }
 
 /// Whether two things whose ground heights differ by `dy` stand on
@@ -239,6 +291,9 @@ impl Levels {
 /// whether he is a living enemy.
 struct Near<'a> {
     o: &'a crate::spatial::SortedUnit,
+    /// How far in along a narrow way he stands, read only when the
+    /// scanning man stands on one (`narrow_way`).
+    along: Option<(f32, bool, f32)>,
     o_vel: Vec2,
     d: Vec2,
     d2: f32,
@@ -469,11 +524,14 @@ struct Crowd {
     crowd_still: f32,
     ahead: f32,
     press4: [f32; 4],
+    /// On a narrow way in a drum (town_layout.rs `mark_narrow`): where he
+    /// stands on it and which way he goes.
+    narrow: Option<Onward>,
 }
 
 impl Crowd {
     #[inline]
-    fn new(st: &Step, wish_dir: Vec2, friction: bool) -> Self {
+    fn new(f: &Field, i: usize, st: &Step, wish_dir: Vec2, friction: bool) -> Self {
         // The still men ahead are read only for the friction contact's brake,
         // and only by a man who wishes to go somewhere.
         let still_on = still_brake() && st.desired.length_squared() >= 1e-12;
@@ -490,6 +548,7 @@ impl Crowd {
             crowd_still: 0.0,
             ahead: 0.0,
             press4: [0.0; 4],
+            narrow: if still_on { narrow_way(f, i, st.p, wish_dir) } else { None },
         }
     }
 
@@ -518,7 +577,18 @@ impl Crowd {
         // his wish (`d` points from the neighbour to him), by how little
         // he moved along it last tick.
         if self.still_on {
-            let on = (d.dot(wish_dir) < 0.0) as u32 as f32;
+            // On a narrow way the men ahead of him are the men on it
+            // further along his way: one beside him a step behind, who
+            // came onto it after him, is not in his way, and he is in that
+            // man's.
+            let ahead = match self.narrow {
+                Some(me) => match n.along {
+                    Some((o, _, h)) => me.ahead(o, h),
+                    None => d.dot(wish_dir) < 0.0,
+                },
+                None => d.dot(wish_dir) < 0.0,
+            };
+            let on = ahead as u32 as f32;
             self.crowd_still += w * on * still_weight(n.o_vel, wish_dir);
         }
     }
@@ -882,9 +952,13 @@ fn mark_foe_in_reach(s: &mut Soldier, dying: bool, best_idx: u32) {
 }
 
 /// The enemy he remembers (`remembered_foe`), read when he has nobody in
-/// reach or is a formed man of a fighting regiment.
+/// reach or is a formed man of a fighting regiment. One who stands on
+/// another floor of a drum tower than his own, with no way on the floors
+/// between them that he could walk to him straight (fight.rs `acquire`'s
+/// look), he forgets: he neither goes to him nor stands facing him through
+/// the floor.
 #[inline]
-fn recall_foe(f: &Field, st: &mut Step, i: usize, best_idx: u32, prev_target: u32) {
+fn recall_foe(f: &Field, s: &mut Soldier, st: &mut Step, i: usize, best_idx: u32, prev_target: u32) {
     // The enemy he remembers, if still in sight: he tracks him while he has
     // no enemy in reach, and seeing him is what makes a man still in
     // formation react. A man fighting someone in reach out of formation needs
@@ -895,6 +969,21 @@ fn recall_foe(f: &Field, st: &mut Step, i: usize, best_idx: u32, prev_target: u3
     // rather than in `look_around` so that his stance below knows whether
     // he is on his way to his place (`on_his_way`).
     let memo = prev_target as usize;
+    if memo < f.pos_prev.len()
+        && f.team[memo] != f.team[i]
+        && Levels::new(f, i).apart(f, prev_target)
+        && let Some(nav) = f.paths.nav
+    {
+        let q = f.pos_prev[memo];
+        let in_drum = |x: Vec2| nav.towers().iter().any(|t| t.holds(x));
+        if in_drum(st.p) || in_drum(q.xz()) {
+            let feet = f.pos_prev[i].y - crate::unit_types::half_height(f.kind[i] as usize);
+            let o_feet = q.y - crate::unit_types::half_height(f.kind[memo] as usize);
+            if !nav.walk_line_on(st.p, feet, q.xz(), Some(o_feet)) {
+                *s.target = u32::MAX;
+            }
+        }
+    }
     let (memo_d2, memo_valid) = if (best_idx == u32::MAX && !st.dying && !st.routed)
         || (st.fight.in_melee && !st.fight.committed)
     {
