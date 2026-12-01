@@ -873,16 +873,13 @@ impl Apply<'_, '_> {
                     let mut nz = (pos[v].z + shove.y).clamp(bounds_min.y, bounds_max.y);
                     // Charges can't knock a man into the river or
                     // through a terrace riser: the shove just dies.
-                    if !terrain.body_free(nx, nz, terrain.body_radius(), shove.x, shove.y) {
+                    let hh = crate::unit_types::half_height(kind[v] as usize);
+                    let feet = pos[v].y - hh;
+                    if !terrain.body_free_on(nx, nz, feet, terrain.body_radius(), shove.x, shove.y) {
                         nx = pos[v].x;
                         nz = pos[v].z;
                     }
-                    pos[v] = Vec3::new(
-                        nx,
-                        terrain.height_at(nx, nz)
-                            + crate::unit_types::half_height(kind[v] as usize),
-                        nz,
-                    );
+                    pos[v] = Vec3::new(nx, terrain.floor_at(nx, nz, feet) + hh, nz);
                 }
             }
             // An impaled runner is STOPPED, not thrown — his
