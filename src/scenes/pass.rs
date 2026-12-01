@@ -33,10 +33,15 @@ use crate::units::Units;
 /// the passer; FL_ROUTPASS_GOAL=<z> the passer's goal at that z instead
 /// of -60; FL_ROUTPASS_AFTER=<s> the passer's order given that many
 /// seconds into the battle instead of at its start; FL_ROUTPASS_TRACK=1
-/// every man of A and the passer logged every tick (`[routpass-track]`).
+/// every man of A and the passer logged every tick (`[routpass-track]`);
+/// FL_ROUTPASS_FILES=<n> every regiment of the pass that many files wide;
+/// FL_ROUTPASS_PASSER=<men> the passer (and the crossing regiment) that
+/// size instead of A's.
 pub(crate) fn spawn_routpass_test(units: &mut Units, terrain: &Terrain, groups: &mut Groups) {
     let size: Option<usize> = std::env::var("FL_ROUTPASS_SIZE").ok().and_then(|v| v.parse().ok());
     let n = size.unwrap_or(500).max(1);
+    let pn: usize = crate::util::env_or("FL_ROUTPASS_PASSER", n).max(1);
+    let files_env: Option<u32> = std::env::var("FL_ROUTPASS_FILES").ok().and_then(|v| v.parse().ok());
     let (holder_kind, passer_kind) = if std::env::var("FL_ROUTPASS_KINDS").is_ok_and(|v| v == "1") {
         (KIND_SPEAR, KIND_HEAVY)
     } else {
@@ -53,7 +58,9 @@ pub(crate) fn spawn_routpass_test(units: &mut Units, terrain: &Terrain, groups: 
     // The passer's centre: 35 m from A's, or `gap` behind A's rear rank.
     let spawned_files = list[0].files;
     let files = |n: usize| {
-        if size.is_some() {
+        if let Some(f) = files_env {
+            f.clamp(1, n as u32)
+        } else if size.is_some() {
             ((n as f32 * 15.0 / 8.0).sqrt().round() as u32).max(1)
         } else {
             spawned_files
@@ -63,13 +70,13 @@ pub(crate) fn spawn_routpass_test(units: &mut Units, terrain: &Terrain, groups: 
         (n.div_ceil(files(n) as usize) - 1) as f32 * 0.5 * crate::formation::gap(kind)
     };
     let z = match gap {
-        Some(gap) => half_depth(n, holder_kind) + gap + half_depth(n, passer_kind),
+        Some(gap) => half_depth(n, holder_kind) + gap + half_depth(pn, passer_kind),
         None => 35.0,
     };
     let holder_files = files(n);
     let holder_depth = half_depth(n, holder_kind);
     let width = (holder_files - 1) as f32 * crate::formation::gap(holder_kind);
-    spawn_regiment(units, terrain, &mut list, 0, passer_kind, Vec2::new(0.0, z), n, -1.0);
+    spawn_regiment(units, terrain, &mut list, 0, passer_kind, Vec2::new(0.0, z), pn, -1.0);
     // FL_ROUTPASS_STOP=1: the passer's destination is A's own ground, so
     // it stops inside A; at 30 s `routpass_test_log` sends it on past A.
     // The men it leaves behind, and the men of A carried along, are the
@@ -86,7 +93,7 @@ pub(crate) fn spawn_routpass_test(units: &mut Units, terrain: &Terrain, groups: 
         Vec2::new(0.0, crate::util::env_or("FL_ROUTPASS_GOAL", -60.0))
     };
     if side {
-        let x = 0.5 * width + gap.unwrap_or(10.0) + half_depth(n, passer_kind);
+        let x = 0.5 * width + gap.unwrap_or(10.0) + half_depth(pn, passer_kind);
         let p = &mut list[1];
         p.anchor = Vec2::new(x, 0.0);
         p.centroid = p.anchor;
@@ -136,8 +143,8 @@ pub(crate) fn spawn_routpass_test(units: &mut Units, terrain: &Terrain, groups: 
     // through one block at right angles.
     let cross: Option<f32> = std::env::var("FL_ROUTPASS_CROSS").ok().and_then(|v| v.parse().ok());
     if let Some(off) = cross {
-        let x = 0.5 * width + off + half_depth(n, passer_kind);
-        spawn_regiment(units, terrain, &mut list, 0, passer_kind, Vec2::new(x, 0.0), n, -1.0);
+        let x = 0.5 * width + off + half_depth(pn, passer_kind);
+        spawn_regiment(units, terrain, &mut list, 0, passer_kind, Vec2::new(x, 0.0), pn, -1.0);
         let c = list.len() - 1;
         // FL_ROUTPASS_CROSS_GOAL=<x>: where across A the crosser is sent,
         // -70 by default. Farther, -150 for example, it does not arrive
@@ -155,8 +162,8 @@ pub(crate) fn spawn_routpass_test(units: &mut Units, terrain: &Terrain, groups: 
         if (g == 1 && side) || Some(g) == cross_g {
             gd.facing = -std::f32::consts::FRAC_PI_2;
         }
-        if size.is_some() {
-            gd.files = files(n);
+        if size.is_some() || files_env.is_some() {
+            gd.files = files(if g == 1 || Some(g) == cross_g { pn } else { n });
         }
         // FL_ROUTPASS_OPEN=1: A stands in the open order from the start.
         if g == 0 && std::env::var("FL_ROUTPASS_OPEN").is_ok_and(|v| v == "1") {
@@ -171,6 +178,10 @@ pub(crate) fn spawn_routpass_test(units: &mut Units, terrain: &Terrain, groups: 
             let y = terrain.height_at(at.x, at.y) + crate::unit_types::half_height(units.kind[i] as usize);
             units.pos[i] = Vec3::new(at.x, y, at.y);
             units.pos_prev[i] = units.pos[i];
+            // He faces his regiment's way from the first tick, not turning
+            // round from the spawn's facing once the battle has begun.
+            units.yaw[i] = gd.facing;
+            units.yaw_prev[i] = gd.facing;
         }
     }
     if let Some(v) = std::env::var("FL_ROUTPASS_SPEED").ok().and_then(|v| v.parse::<f32>().ok()) {
@@ -183,7 +194,7 @@ pub(crate) fn spawn_routpass_test(units: &mut Units, terrain: &Terrain, groups: 
     }
     groups.list = list;
     info!(
-        "[routpass-test] passer of {n} Move-ordered straight through A's held line of {n}, {} files, from z {z:.1}",
+        "[routpass-test] passer of {pn} Move-ordered straight through A's held line of {n}, {} files, from z {z:.1}",
         files(n)
     );
 }
