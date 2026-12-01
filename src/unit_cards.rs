@@ -19,7 +19,7 @@ use crate::game_state::{
     BTN_HOVER, BTN_NORMAL, BTN_PRESSED, CustomStyled, GameState, HudInputSet,
     TEXT_COLOR,
 };
-use crate::orders::{Groups, Hover, PLAYER_TEAM, RegState, Selection, halt_selected};
+use crate::orders::{Groups, Hover, RegState, Selection, halt_selected};
 use crate::unit_types::{KIND_ARCHER, KIND_HEAVY, KIND_SPEAR, NUM_KINDS};
 
 /// The bar's root: the Battle HUD setting (F1) shows or hides it. A
@@ -695,7 +695,7 @@ fn spawn_card_bar(
             })
             .with_children(|strip| {
                 for (g, gd) in groups.list.iter().enumerate() {
-                    if gd.team == PLAYER_TEAM {
+                    if gd.commanded() {
                         spawn_card(strip, g, gd.kind, icons[gd.kind as usize].clone());
                     }
                 }
@@ -982,7 +982,7 @@ fn card_clicks(
         if shift && let Some(a) = a {
             for g in a.min(card.0)..=a.max(card.0) {
                 let gd = &groups.list[g];
-                if gd.team == PLAYER_TEAM && gd.count > 0 {
+                if gd.commanded() && gd.count > 0 {
                     selection.regiments[g] = true;
                 }
             }

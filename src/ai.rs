@@ -241,7 +241,9 @@ fn auto_engage(
     }
 }
 
-/// A side is defeated when it has no Steady regiment with units left.
+/// A side is defeated when it has no Steady regiment with units left in
+/// the field: a tower's garrison (garrison.rs) holds its tower whatever the
+/// armies do, and keeps no battle open.
 fn check_victory(
     groups: Res<Groups>,
     mut outcome: ResMut<BattleOutcome>,
@@ -261,7 +263,7 @@ fn check_victory(
         groups
             .list
             .iter()
-            .any(|g| g.team == team && g.count > 0 && !g.state.is_broken())
+            .any(|g| g.team == team && g.count > 0 && !g.state.is_broken() && g.garrison.is_none())
     };
     match (fighting(0), fighting(1)) {
         (true, false) => {
