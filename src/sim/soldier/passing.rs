@@ -185,7 +185,7 @@ fn read_the_ring(f: &Field, s: &mut Soldier, st: &Step, p: Vec2, wd: Vec2, perp:
     let mut ring_aim = false;
     let my_team_bit = st.scan.my_team_bit;
     let widths = widths();
-    let mut men: [(f32, Vec2, f32); 16] = [(0.0, Vec2::ZERO, 0.0); 16];
+    let mut men: [(f32, Vec2, f32, bool); 16] = [(0.0, Vec2::ZERO, 0.0, false); 16];
     let mut n = 0usize;
     let mut own = 0usize;
     grid.for_each_candidate_vel(p, RING_SEE, |o, o_vel| {
@@ -205,7 +205,8 @@ fn read_the_ring(f: &Field, s: &mut Soldier, st: &Step, p: Vec2, wd: Vec2, perp:
             return;
         }
         let ang = (wd.x * to.y - wd.y * to.x).atan2(to.dot(wd));
-        men[n] = (ang, to, 0.5 * widths[crate::spatial::meta_pose(o.meta)].body);
+        let still = o_vel.length_squared() < QUEUE_SPEED * QUEUE_SPEED;
+        men[n] = (ang, to, 0.5 * widths[crate::spatial::meta_pose(o.meta)].body, still);
         n += 1;
         own += usize::from(crate::spatial::meta_group(o.meta) == st.gi);
     });
@@ -227,8 +228,8 @@ fn read_the_ring(f: &Field, s: &mut Soldier, st: &Step, p: Vec2, wd: Vec2, perp:
         let mut best_point = Vec2::ZERO;
         let mut best_fit = 0u8;
         for k in 0..n {
-            let (a0, q0, h0) = men[k];
-            let (a1, q1, h1) = men[(k + 1) % n];
+            let (a0, q0, h0, still0) = men[k];
+            let (a1, q1, h1, still1) = men[(k + 1) % n];
             let span = if k + 1 == n { a1 + std::f32::consts::TAU - a0 } else { a1 - a0 };
             let (point, wf) = if span > std::f32::consts::FRAC_PI_2 {
                 // Open ground between them: the way between at the
@@ -252,6 +253,15 @@ fn read_the_ring(f: &Field, s: &mut Soldier, st: &Step, p: Vec2, wd: Vec2, perp:
                 }
                 (q0 + chord * ((h0 + 0.5 * air) / len), wf)
             };
+            // A man walking a route or a way round what stands between him
+            // and his place (`Walk::rounding`) takes no crack behind him on
+            // that way between two men who stand still: it stays where it
+            // is, and leads him back the way he came, out of the cell he is
+            // in and into it again on the route's next step. A crack between
+            // men on the move opens elsewhere as they go.
+            if st.walk.rounding && still0 && still1 && point.dot(wd) <= 0.0 {
+                continue;
+            }
             let off = (wd.x * point.y - wd.y * point.x).atan2(point.dot(wd)).abs();
             let cost = off + if wf == 1 { SQUEEZE_DETOUR } else { 0.0 };
             if cost < best && way_free(terrain, p, point) {
