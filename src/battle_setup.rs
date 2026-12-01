@@ -124,6 +124,13 @@ pub enum Then {
     Attack { unit: usize },
     /// Drop the order and hold where the block stands.
     Halt,
+    /// A right-click at (x, z), as the mouse gives it (orders.rs
+    /// `click_order`): on the wall, the walk's places from the end of the
+    /// free stretch nearer the click.
+    Click { x: f32, z: f32 },
+    /// A right-drag from (x, z) to (to_x, to_z), as the mouse gives it
+    /// (orders.rs `line_order`): on the wall, the walk's places over it.
+    Drag { x: f32, z: f32, to_x: f32, to_z: f32 },
 }
 
 impl BattleSetup {
@@ -136,9 +143,11 @@ impl BattleSetup {
             at_ease_attack: config.at_ease_attack,
             engage_near: config.engage_near,
             open_sides: from_env().is_some_and(|s| s.open_sides),
+            // The field units: a tower's garrison is the battle's own.
             units: groups
                 .list
                 .iter()
+                .filter(|g| g.garrison.is_none())
                 .map(|g| Placement {
                     team: g.team,
                     kind: g.kind,
@@ -468,7 +477,7 @@ impl SetupScript {
 /// Give each scripted order once its cue comes, on the battle clock: it
 /// starts when the deployment ends and stops while the game is paused. A
 /// unit that has died or broken drops its order.
-fn run_setup_script(clock: Res<BattleClock>, mut script: ResMut<SetupScript>, mut groups: ResMut<Groups>) {
+fn run_setup_script(clock: Res<BattleClock>, mut script: ResMut<SetupScript>, mut groups: ResMut<Groups>, terrain: Option<Res<crate::terrain::Terrain>>) {
     if script.pending.is_empty() {
         return;
     }
@@ -526,6 +535,27 @@ fn run_setup_script(clock: Res<BattleClock>, mut script: ResMut<SetupScript>, mu
                 crate::orders::attack_regiments(&mut groups, &[g], target as u32);
                 crate::orders::log_order(now, g, &groups.list[g], &format!("attack g{target}"));
             }
+            Then::Click { x, z } => {
+                let Some(terrain) = terrain.as_deref() else { continue };
+                if crate::orders::click_order_logged(&mut groups, terrain, &[g], Vec2::new(x, z), now) {
+                    crate::orders::log_order(now, g, &groups.list[g], &format!("click at ({x:.1}, {z:.1})"));
+                } else {
+                    let why = crate::orders::no_room_why(&groups, terrain, &[g], Vec2::new(x, z), Vec2::new(x, z));
+                    crate::orders::log_no_room(now, &[g], &format!("click at ({x:.1}, {z:.1})"), &why);
+                }
+            }
+            Then::Drag { x, z, to_x, to_z } => {
+                let Some(terrain) = terrain.as_deref() else { continue };
+                let before = crate::orders::orders_now(&groups);
+                if crate::orders::line_order(&mut groups, terrain, &[g], Vec2::new(x, z), Vec2::new(to_x, to_z)) {
+                    crate::orders::log_made_room(now, &groups, &[g], &before);
+                    let gd = &groups.list[g];
+                    crate::orders::log_order(now, g, gd, &format!("drag from ({x:.1}, {z:.1}) to ({to_x:.1}, {to_z:.1}) files {}", gd.files));
+                } else {
+                    let why = crate::orders::no_room_why(&groups, terrain, &[g], Vec2::new(x, z), Vec2::new(to_x, to_z));
+                    crate::orders::log_no_room(now, &[g], &format!("drag from ({x:.1}, {z:.1}) to ({to_x:.1}, {to_z:.1})"), &why);
+                }
+            }
             Then::Halt => {
                 let gd = &mut groups.list[g];
                 crate::orders::halt_regiment(gd);
@@ -559,7 +589,7 @@ pub struct BattleSetupPlugin;
 impl Plugin for BattleSetupPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<SetupScript>()
-            .add_systems(FixedUpdate, run_setup_script.in_set(ScriptSet::Setup));
+            .add_systems(FixedUpdate, run_setup_script.after(crate::terrain::auto_test_craters).in_set(ScriptSet::Setup));
     }
 }
 
