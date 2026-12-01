@@ -414,7 +414,8 @@ fn keep_stood(s: &mut Soldier, st: &Step, desired: Vec2) {
 
 /// Which way he looks: the man he swings at, the enemy in reach when he
 /// is fighting or just struck, where he is going when out of formation,
-/// the foe he remembers close by, else the line's facing, at the human
+/// the foe he remembers close by, else the line's facing (or his drum
+/// place's, `DrumTower::place_face`), at the human
 /// turn rate. Under the facing rule (`face_keep`) whether he stands or
 /// walks is read from his wish, not his speed, and walking he faces his
 /// wish.
@@ -439,6 +440,14 @@ pub(super) fn face(f: &Field, s: &mut Soldier, st: &mut Step) {
     // fps).
     *s.yaw_prev = *s.yaw;
     let wish2 = st.desired.length_squared();
+    // The way he dresses to: his drum place's own facing where it has one
+    // (town_layout.rs `DrumTower::place_face`), else his regiment's.
+    let place = f.place[i];
+    let dress = if place.x.is_finite() {
+        f.terrain.fine().and_then(|fine| fine.towers().iter().find(|t| t.holds(place.xz()))).and_then(|t| t.place_face(place)).unwrap_or(form_face[gi])
+    } else {
+        form_face[gi]
+    };
     let face_dir = match face_target {
         Some(t) => t - p,
         // A man IN his swing cycle faces the fight (a formed one too — he is
@@ -483,20 +492,20 @@ pub(super) fn face(f: &Field, s: &mut Soldier, st: &mut Step) {
             && !routed
             && !committed
             && wish2 < STEP_FACE_SPEED * STEP_FACE_SPEED
-            && form_face[gi] != Vec2::ZERO
+            && dress != Vec2::ZERO
             && (st.walk.parked || st.walk.place_dist <= STEP_STOP) =>
         {
-            form_face[gi]
+            dress
         }
-        // Standing still with his back to the way his regiment faces, in
-        // his rank or out of it, he turns round to it.
+        // Standing still with his back to the way his regiment faces (or
+        // his drum place), in his rank or out of it, he turns round to it.
         None if face_keep()
             && !routed
             && wish2 < 0.2 * 0.2
-            && form_face[gi] != Vec2::ZERO
-            && Vec2::new(s.yaw.sin(), s.yaw.cos()).dot(form_face[gi]) < 0.0 =>
+            && dress != Vec2::ZERO
+            && Vec2::new(s.yaw.sin(), s.yaw.cos()).dot(dress) < 0.0 =>
         {
-            form_face[gi]
+            dress
         }
         // Else, standing or stepping, he keeps the facing he has: a formed
         // soldier short of his place, and a soldier out of his rank who has
@@ -595,7 +604,7 @@ fn stopped_velocity(v: Vec2, step: Vec2, stop_x: bool, stop_z: bool) -> Vec2 {
 /// not to the way he was pushed at the edge.
 #[inline]
 pub(super) fn slide(f: &Field, i: usize, st: &mut Step) {
-    let Field { terrain, pos_prev, dt, bounds_min, bounds_max, .. } = *f;
+    let Field { terrain, pos_prev, kind, dt, bounds_min, bounds_max, .. } = *f;
     let new_v = st.walk.new_v;
     let corr = st.scan.corr;
     let mut nx = (pos_prev[i].x + new_v.x * dt + corr.x)
@@ -605,18 +614,37 @@ pub(super) fn slide(f: &Field, i: usize, st: &mut Step) {
     // Impassable ground (terrace risers, gorge walls, crater lips, a
     // wall's edges): wall-slide, keeping the axis that stays on walkable
     // ground and dropping the one that doesn't, so crowds flow along the
-    // obstacle. His body stops at the edge, half the body distance
-    // (`Terrain::body_radius`) out from his centre.
+    // obstacle. His body stops at the edge, half the body the contact
+    // uses (`Terrain::body_radius`) out from his centre. In a drum he reads
+    // the floor at his own feet and the model's stone around it.
     let (px, pz) = (pos_prev[i].x, pos_prev[i].z);
+    let feet = pos_prev[i].y - crate::unit_types::half_height(kind[i] as usize);
     let r = terrain.body_radius();
     let step = Vec2::new(nx - px, nz - pz);
-    if !terrain.body_free(nx, nz, r, step.x, step.y) {
-        let (stop_x, stop_z) = if terrain.body_free(nx, pz, r, step.x, 0.0) {
+    if !terrain.body_free_on(nx, nz, feet, r, step.x, step.y) {
+        let (stop_x, stop_z) = if terrain.body_free_on(nx, pz, feet, r, step.x, 0.0) {
             nz = pz;
             (false, true)
-        } else if terrain.body_free(px, nz, r, 0.0, step.y) {
+        } else if terrain.body_free_on(px, nz, feet, r, 0.0, step.y) {
             nx = px;
             (true, false)
+        } else if let Some(q) = slide_round(terrain, px, pz, feet, r, step) {
+            // In a drum, against stone that is neither along x nor along
+            // z (a casing's curve, a jamb's corner): along it.
+            nx = q.x;
+            nz = q.y;
+            (false, false)
+        } else if let w = new_v * dt
+            && corr != Vec2::ZERO
+            && terrain.fine().is_some_and(|f| f.floors(px, pz).is_some())
+            && let Some(q) = slide_round(terrain, px, pz, feet, r, w)
+        {
+            // In a drum, the bodies round him push him into the model's
+            // stone, which takes the push: his own step is still his to
+            // take.
+            nx = q.x.clamp(bounds_min.x, bounds_max.x);
+            nz = q.y.clamp(bounds_min.y, bounds_max.y);
+            (false, false)
         } else {
             nx = px;
             nz = pz;
@@ -631,13 +659,43 @@ pub(super) fn slide(f: &Field, i: usize, st: &mut Step) {
     // off it, so he climbs a stair up its middle instead of with his
     // shoulder on the wall.
     if r > 0.0 {
-        let off = terrain.body_overlap(nx, nz, r);
-        if off != Vec2::ZERO && !terrain.blocked_at(nx + off.x, nz + off.y) {
+        let off = terrain.body_overlap_on(nx, nz, feet, r);
+        if off != Vec2::ZERO && !terrain.blocked_on(nx + off.x, nz + off.y, feet) {
             nx = (nx + off.x).clamp(bounds_min.x, bounds_max.x);
             nz = (nz + off.y).clamp(bounds_min.y, bounds_max.y);
         }
     }
     st.walk.next = Vec2::new(nx, nz);
+}
+
+/// In a drum, a step `step` from `(px, pz)` that meets stone, taken where
+/// the stone lets him: straight where his body is free there, else turned
+/// along the stone (`Terrain::along_stone`) and set off it by what his body
+/// would lack of its clearance there, so he goes round a curve (a post, a
+/// casing) without his clearance shrinking. None where neither is free.
+#[inline]
+fn slide_round(terrain: &crate::terrain::Terrain, px: f32, pz: f32, feet: f32, r: f32, step: Vec2) -> Option<Vec2> {
+    let p = Vec2::new(px, pz);
+    let free = |q: Vec2| terrain.body_free_on(q.x, q.y, feet, r, q.x - px, q.y - pz);
+    if free(p + step) {
+        return Some(p + step);
+    }
+    let t = terrain.along_stone(px, pz, feet, step)?;
+    // Set off the stone until his body has its clearance back: round a
+    // jamb's corner the distance read between the cells' centres grows by
+    // as little as half the set-off, and a set-off aimed at the clearance
+    // itself only nears it, leaving him a fraction of a millimetre short of
+    // it and of where he stood, which held him there for good. Aimed a
+    // tenth of a millimetre past it, he reaches it.
+    let mut q = p + t;
+    for _ in 0..16 {
+        let off = terrain.body_overlap_on(q.x, q.y, feet, r + 1e-4);
+        if off == Vec2::ZERO {
+            break;
+        }
+        q += off;
+    }
+    free(q).then_some(q)
 }
 
 /// The step taken: his velocity kept for the next tick, and his body set
@@ -647,11 +705,9 @@ pub(super) fn integrate(f: &Field, s: &mut Soldier, st: &mut Step) {
     let Field { terrain, pos_prev, kind, dt, .. } = *f;
     let (new_v, next) = (st.walk.new_v, st.walk.next);
     *s.vel = Vec3::new(new_v.x, 0.0, new_v.y);
-    *s.pos = Vec3::new(
-        next.x,
-        terrain.height_at(next.x, next.y) + crate::unit_types::half_height(kind[s.i] as usize),
-        next.y,
-    );
+    let hh = crate::unit_types::half_height(kind[s.i] as usize);
+    let feet = pos_prev[s.i].y - hh;
+    *s.pos = Vec3::new(next.x, terrain.floor_at(next.x, next.y, feet) + hh, next.y);
     // The friction contact: his kept speed is the move he made, and what
     // the setting apart, the field's edge and the step off blocked ground
     // did to it beyond his legs' speed is added to the total his feet take

@@ -100,6 +100,10 @@ pub struct Units {
     /// for the whole block, rigidly translated per unit by this offset.
     /// Captured at spawn (loose); rigid formations will write slot offsets.
     pub home: Column<Vec2>,
+    /// The place in a drum tower he holds (garrison.rs),
+    /// where his feet stand there: on its roof, read from its model. NaN
+    /// when he holds none. His `home` leads to the same point.
+    pub place: Column<Vec3>,
     /// Arrows left (archers; 0 for melee kinds). Decremented on loose;
     /// an empty quiver means melee only.
     pub ammo: Column<u8>,
@@ -150,6 +154,12 @@ pub struct Units {
     /// (sim/soldier/body.rs `BRACE`), a walking one only against the other side
     /// (`BRACE_BASIC`).
     pub stood: Column<bool>,
+    /// Where an archer of the rank at a battlement stands to shoot through
+    /// the gap beside his place (sim/soldier/fight.rs `bay_for`): he steps
+    /// there with his arrow ready, looses through the gap and steps back
+    /// to his place to reload (infinite while he steps back). His place
+    /// stays his meanwhile. NaN when he is at none.
+    pub bay: Column<Vec2>,
     /// Bumped every time a battle rebuilds this world. A sim tick job
     /// computed from an older world carries indices that mean nothing
     /// here: sim/mod.rs drops it instead of installing it.
@@ -267,8 +277,8 @@ pub fn push_unit(
     let hh = crate::unit_types::half_height(kind as usize);
     // Off blocked ground (a block spawned over a wall's foot): a man whose
     // centre is on a blocked vertex could never move again.
-    let at = terrain.nearest_open(Vec2::new(x, z), 12.0).unwrap_or(Vec2::new(x, z));
-    let p = Vec3::new(at.x, terrain.height_at(at.x, at.y) + hh, at.y);
+    let at = terrain.nearest_on_floor(Vec2::new(x, z), anchor, 12.0).unwrap_or(Vec2::new(x, z));
+    let p = Vec3::new(at.x, terrain.place_height(at.x, at.y) + hh, at.y);
     units.pos.push(p);
     units.pos_prev.push(p);
     units.vel.push(Vec3::ZERO);
@@ -304,6 +314,7 @@ pub fn push_unit(
     units.flash.push(0);
     units.death_t.push(0);
     units.home.push(Vec2::new(x, z) - anchor);
+    units.place.push(Vec3::NAN);
     units.ammo.push(if kind == crate::unit_types::KIND_ARCHER {
         crate::unit_types::missile::AMMO
     } else {
@@ -318,4 +329,5 @@ pub fn push_unit(
     units.aim.push(Vec2::NAN);
     units.imposed.push(Vec2::ZERO);
     units.stood.push(true);
+    units.bay.push(Vec2::NAN);
 }

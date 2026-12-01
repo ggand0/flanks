@@ -343,6 +343,8 @@ fn retarget_focus() -> bool {
 #[derive(Clone, Default)]
 pub(crate) struct RegimentSums {
     pos: Vec2,
+    /// The sum of its men's heights (their bodies' middles).
+    y: f32,
     count: usize,
     home: Vec2,
     r2: f32,
@@ -566,6 +568,7 @@ fn regiment_sums(
 ) -> RegimentSums {
     let mut a = RegimentSums {
         pos: Vec2::ZERO,
+        y: 0.0,
         count: 0,
         home: Vec2::ZERO,
         r2: 0.0,
@@ -592,6 +595,7 @@ fn regiment_sums(
             a.front_off = a.front_off.max(units.home[i].dot(f));
             a.back_off = a.back_off.min(units.home[i].dot(f));
             a.pos += p;
+            a.y += units.pos[i].y;
             a.count += 1;
             a.home += units.home[i];
             if bows && units.death_t[i] == 0 {
@@ -786,6 +790,7 @@ fn take_sums(g: usize, group: &mut crate::orders::GroupData, tk: &GroupsTick) ->
         return false;
     }
     group.centroid = cents[g];
+    group.floor = sums[g].y / counts[g] as f32 - crate::unit_types::half_height(group.kind as usize);
     group.home_bias = sums[g].home / counts[g] as f32;
     // Measured against last tick's centroid, a step at most off.
     group.lead = if sums[g].lead > f32::MIN { sums[g].lead } else { 0.0 };
@@ -946,11 +951,12 @@ fn melee_clock(g: usize, group: &mut crate::orders::GroupData, tk: &GroupsTick, 
         // loses sight of the enemy (sim/soldier/fight.rs decide_to_join). A
         // regiment with no attack order re-forms where it stands,
         // M2TW's discrete reforming state; an attacker's order lays its
-        // slots again.
+        // slots again; a tower's garrison keeps its posts.
         if group.melee_ticks > 0
             && group.shape == crate::formation::FormShape::Rect
             && !group.state.is_broken()
             && !matches!(group.order, Some(crate::orders::Order::Attack(_)))
+            && group.garrison.is_none()
         {
             group.anchor = group.centroid;
             group.reform = true;

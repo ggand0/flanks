@@ -1,6 +1,8 @@
-//! FL_PLAY_LOG=1: a record of a played battle for finding a defect seen in
-//! play, so one play is enough. Files go to `tmp/runs/play-logs/<start
-//! time>/`:
+//! A record of a played battle for finding a defect seen in play, so one
+//! play is enough: on in a windowed game started with no test scene, off
+//! in a headless run and a scene's, and `FL_PLAY_LOG` set turns it on
+//! (any value but 0) or off (0) in any launch. Files go to
+//! `tmp/runs/play-logs/<start time>/`:
 //!
 //! - `regs.log`: every five seconds of battle (on the sim tick, by the
 //!   battle clock), one line per regiment: its team, kind, men, state,
@@ -15,9 +17,9 @@
 //!   line as in `regs.log`, and where the camera looks, so the regiment
 //!   on screen can be found in it.
 //!
-//! The order log (`[order]` lines, orders.rs `log_order`) goes to the
-//! game's own output; with the output saved to a file the play's orders
-//! are there too.
+//! - `orders.log`: every order the player gives (the `[order]` lines,
+//!   orders.rs `log_order`) and every order the wall had no room for
+//!   (`log_no_room`), as the game's output prints them.
 
 use bevy::prelude::*;
 use std::io::Write;
@@ -48,8 +50,52 @@ impl Plugin for PlayLogViewPlugin {
     }
 }
 
-fn on() -> bool {
-    std::env::var("FL_PLAY_LOG").is_ok_and(|v| v != "0")
+/// The play log is written (the module docs). Unit tests write none
+/// unless `FL_PLAY_LOG` asks.
+pub fn on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("FL_PLAY_LOG") {
+        Ok(v) => v != "0",
+        Err(_) => {
+            !cfg!(test)
+                && !crate::cli::args().headless
+                && crate::game_state::Scenario::from_env() == crate::game_state::Scenario::Normal
+                && !std::env::vars_os().any(|(k, _)| k.to_string_lossy().starts_with("FL_TEST_"))
+        }
+    })
+}
+
+/// The play's folder, made on first use.
+fn dir() -> &'static std::path::Path {
+    static DIR: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let dir = std::path::PathBuf::from(format!("tmp/runs/play-logs/{stamp}"));
+        if let Err(e) = std::fs::create_dir_all(&dir) {
+            warn!("[play-log] cannot make {}: {e}", dir.display());
+        }
+        info!("[play-log] writing to {}", dir.display());
+        dir
+    })
+}
+
+/// One line of `orders.log`, with the play log on.
+pub fn order_line(line: &str) {
+    if !on() {
+        return;
+    }
+    static FILE: std::sync::Mutex<Option<std::fs::File>> = std::sync::Mutex::new(None);
+    let Ok(mut file) = FILE.lock() else { return };
+    if file.is_none() {
+        let path = dir().join("orders.log");
+        *file = std::fs::File::create(&path).map_err(|e| warn!("[play-log] {}: {e}", path.display())).ok();
+    }
+    if let Some(file) = file.as_mut() {
+        let _ = writeln!(file, "{line}");
+    }
 }
 
 /// How often `regs.log` gets its lines (ticks of battle: five seconds).
@@ -57,29 +103,8 @@ const EVERY_TICKS: u32 = 150;
 
 #[derive(Resource, Default)]
 struct PlayLog {
-    dir: Option<std::path::PathBuf>,
     regs: Option<std::fs::File>,
     snaps: u32,
-}
-
-impl PlayLog {
-    /// The play's folder, made on first use.
-    fn dir(&mut self) -> std::path::PathBuf {
-        self.dir
-            .get_or_insert_with(|| {
-                let stamp = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_secs())
-                    .unwrap_or(0);
-                let dir = std::path::PathBuf::from(format!("tmp/runs/play-logs/{stamp}"));
-                if let Err(e) = std::fs::create_dir_all(&dir) {
-                    warn!("[play-log] cannot make {}: {e}", dir.display());
-                }
-                info!("[play-log] writing to {}", dir.display());
-                dir
-            })
-            .clone()
-    }
 }
 
 /// One regiment's line (the module docs).
@@ -161,7 +186,7 @@ fn log_regiments(
     }
     let t = clock.secs();
     if log.regs.is_none() {
-        let path = log.dir().join("regs.log");
+        let path = dir().join("regs.log");
         log.regs = std::fs::File::create(&path).map_err(|e| warn!("[play-log] {}: {e}", path.display())).ok();
     }
     let Some(file) = log.regs.as_mut() else { return };
@@ -183,7 +208,7 @@ fn snapshot(
         return;
     }
     log.snaps += 1;
-    let path = log.dir().join(format!("snap-{}.txt", log.snaps));
+    let path = dir().join(format!("snap-{}.txt", log.snaps));
     let Ok(mut file) = std::fs::File::create(&path) else {
         warn!("[play-log] cannot write {}", path.display());
         return;

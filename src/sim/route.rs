@@ -639,16 +639,36 @@ fn notice_order(
                 crate::formation::assign_slots(units, g as u32, &mut groups.list[g]);
             }
             routes.per[g].state = kept.map_or(State::None, State::Ready);
+            // Arrived within the arrival distance of a point it cannot walk
+            // to straight (its place on a walk above it, past a drum): it
+            // holds there by a route, as it would have gone by one.
+            let gd = &groups.list[g];
+            if matches!(routes.per[g].state, State::None) && gd.count > 0 && !gd.state.is_broken() {
+                let (start, goal) = (gd.centroid, crate::formation::hold_point(gd));
+                let w = half_width(gd, goal - start);
+                if !nav.straight_ok(start, goal, w) {
+                    request(routes, nav, g, start, goal, w);
+                }
+            }
             return;
         }
         match groups.goal(g) {
             Some(goal) if gd.count > 0 => {
                 let start = gd.centroid;
                 let w = half_width(gd, goal - start);
-                if nav.straight_ok(start, goal, w) {
+                // The way is straight only when it is so from the block's
+                // centre and from its man farthest from the goal: a centre
+                // out on open ground says nothing of men still in a drum's
+                // hall or on its roof behind it.
+                let far = (0..units.len())
+                    .filter(|&i| units.group[i] == g as u32 && units.death_t[i] == 0)
+                    .map(|i| units.pos[i].xz())
+                    .max_by(|a, b| a.distance_squared(goal).total_cmp(&b.distance_squared(goal)))
+                    .unwrap_or(start);
+                if nav.straight_ok(start, goal, w) && nav.straight_ok(far, goal, w) {
                     routes.per[g].state = State::None;
                 } else {
-                    request(routes, g, start, goal, w);
+                    request(routes, nav, g, start, goal, w);
                 }
             }
             _ => routes.per[g].state = State::None,
@@ -670,7 +690,7 @@ fn notice_order(
             State::Pending { .. } => false,
         };
         if replan {
-            request(routes, g, start, goal, w);
+            request(routes, nav, g, start, goal, w);
         }
     }
 }
@@ -680,7 +700,11 @@ fn notice_order(
 #[inline]
 fn advance_frame(routes: &mut Routes, groups: &Groups, nav: &crate::nav::NavGrid, g: usize, tick: u32) {
     let gd = &groups.list[g];
-    let Some(goal) = groups.goal(g) else {
+    // A holding regiment whose route ends where it holds goes on along
+    // it to its end, the point it holds.
+    let holds_at_end = matches!(&routes.per[g].state, State::Ready(r) if r.points[r.points.len() - 1].distance(crate::formation::hold_point(gd)) < 1.0);
+    let goal = groups.goal(g).or_else(|| holds_at_end.then(|| crate::formation::hold_point(gd)));
+    let Some(goal) = goal else {
         if let State::Ready(r) = &routes.per[g].state
             && r.points[r.points.len() - 1].distance(crate::formation::hold_point(gd)) >= 1.0
         {
@@ -783,7 +807,11 @@ pub(crate) fn frame_test(nav: &NavGrid, gd: &GroupData, points: &[Vec2], k: usiz
 }
 
 /// Queue a plan for regiment `g`, superseding any it waits for.
-fn request(routes: &mut Routes, g: usize, start: Vec2, goal: Vec2, half_w: f32) {
+fn request(routes: &mut Routes, nav: &NavGrid, g: usize, start: Vec2, goal: Vec2, half_w: f32) {
+    // A regiment standing in a drum comes out of it by its door nearer the
+    // goal (its men come down the stair and through the hall to it,
+    // nav.rs `tower_target`): the route starts there.
+    let start = nav.drum_exit(start, goal).unwrap_or(start);
     routes.serial = routes.serial.wrapping_add(1);
     let serial = routes.serial;
     routes.queue.retain(|q| q.g as usize != g);
@@ -917,20 +945,29 @@ pub(crate) struct ManTarget {
 /// outside a wall, and walking it would take him back to where he was cut
 /// off.
 #[inline]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn man_target(
     nav: &NavGrid,
     route: &RouteView,
     frame: Vec2,
     p: Vec2,
+    feet: f32,
     slot: Vec2,
     kept: Option<Vec2>,
     i: usize,
 ) -> ManTarget {
     let go = |at: Vec2, through: bool| ManTarget { at, through, ask: false };
     let on_way = kept.is_some_and(|q| route.ways.as_deref().is_some_and(|ways| ways.iter().any(|w| w.contains(&q))));
-    let sees = |q: Vec2| nav.walk_line(p, q) && (!on_way || p.distance_squared(q) <= crate::nav::SIGHT * crate::nav::SIGHT);
+    // He reads the line at his own feet: in a drum, on his own floor.
+    let sees = |q: Vec2| nav.walk_line_on(p, feet, q, None) && (!on_way || p.distance_squared(q) <= crate::nav::SIGHT * crate::nav::SIGHT);
     if sees(slot) {
         return go(slot, !route.last_leg);
+    }
+    // A drum between him and his slot, its way's points in his reach: he
+    // walks the way through it (a lane's places stand on both sides of a
+    // drum, and a man's slot past one is reached through it).
+    if let Some(q) = nav.through_drum(p, feet, slot) {
+        return go(q, true);
     }
     let k = (route.k as usize).min(route.points.len() - 1);
     let point = |j: usize| if j == k { frame } else { route.points[j] };
@@ -984,8 +1021,13 @@ pub(crate) fn man_target(
             return go(point(j), true);
         }
     }
-    // Nothing on the route in reach: he is cut off from it. A way planned
-    // for his regiment's cut-off men that he can walk onto leads him back.
+    // Nothing on the route in reach: he is cut off from it. Inside a drum
+    // the drum's own way leads him out by the door nearer his route's
+    // frame; elsewhere a way planned for his regiment's cut-off men that
+    // he can walk onto leads him back.
+    if let Some(q) = nav.drum_way_point(p, feet, frame) {
+        return go(q, true);
+    }
     if let Some(q) = route.ways.as_deref().and_then(|ways| own_way(nav, ways, p)) {
         return go(q, true);
     }
@@ -1189,7 +1231,7 @@ mod tests {
         let mut route = route_inside();
         let frame = route.points[3];
         let p = Vec2::new(16.0, -125.4);
-        let cut = man_target(&nav, &route, frame, p, frame, None, 0);
+        let cut = man_target(&nav, &route, frame, p, terrain.height_at(p.x, p.y), frame, None, 0);
         assert!(cut.ask, "the man at {p} sees the route: aims at {}", cut.at);
         let req = PlanRequest { g: 0, serial: 0, start: p, goal: frame, half_w: crate::terrain::CELL, man: true };
         let plan = nav.plan(&req);
@@ -1207,13 +1249,13 @@ mod tests {
         let end = *plan.points.last().unwrap();
         assert!(route.points.iter().any(|&q| nav.walk_line(end, q)), "the way's end {end} sees no point of the route");
         route.ways = Some(vec![Arc::<[Vec2]>::from(plan.points.clone())].into());
-        let first = man_target(&nav, &route, frame, p, frame, None, 0);
+        let first = man_target(&nav, &route, frame, p, terrain.height_at(p.x, p.y), frame, None, 0);
         assert!(!first.ask && nav.walk_line(p, first.at), "his first target {} is not in his reach", first.at);
         let mut q = p;
         let mut kept = Some(first.at);
         let mut on_route = false;
         for _ in 0..800 {
-            let aim = man_target(&nav, &route, frame, q, frame, kept, 0);
+            let aim = man_target(&nav, &route, frame, q, terrain.height_at(q.x, q.y), frame, kept, 0);
             kept = Some(aim.at);
             assert!(!aim.ask, "he asks again at {q}");
             if route.points.contains(&aim.at) {
@@ -1236,7 +1278,7 @@ mod tests {
         let route = route_inside();
         let frame = route.points[3];
         let p = Vec2::new(70.0, -160.0);
-        let aim = man_target(&nav, &route, frame, p, frame, None, 0);
+        let aim = man_target(&nav, &route, frame, p, terrain.height_at(p.x, p.y), frame, None, 0);
         assert!(!aim.ask, "the man at {p} asks for a way");
         assert!(nav.walk_line(p, aim.at));
     }

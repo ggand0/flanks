@@ -28,7 +28,7 @@ pub(crate) use body::{
     POSE_READY, SEP_RADIUS, STANCE_EASE, STANCE_FIGHT, STANCE_READY,
 };
 pub(crate) use contact::{levels_apart, KNIFE_EDGE};
-pub(crate) use fight::{GOING_SPEED, STEP_BACK_TICKS};
+pub(crate) use fight::{take_tries, GOING_SPEED, STEP_BACK_TICKS};
 pub(crate) use motion::{ADVANCE_PACE, HOLD_DEADZONE, STEP_PACE, STEP_STOP};
 pub(crate) use passing::{squeezing, stuck_count, stuck_trying, RING_AIMS, STUCK_LEFT};
 pub(crate) use steer::{shove_speed, LEG_ACCEL, STAND_GRIP, STEP_FACE_SPEED};
@@ -73,6 +73,11 @@ pub(crate) struct Field<'a> {
     pub kind: &'a [u8],
     pub group: &'a [u32],
     pub home: &'a [Vec2],
+    /// Per man, the place in a drum tower he holds (units.rs `place`).
+    pub place: &'a [Vec3],
+    /// Per man, the spot at a battlement's gap he stands at or steps to
+    /// (units.rs `bay`), at the tick's start.
+    pub bay: &'a [Vec2],
     /// Facings at the tick's start, only when a spearwall stands on the field.
     pub yaw_snap: &'a [f32],
     // Per regiment.
@@ -100,6 +105,9 @@ pub(crate) struct Field<'a> {
     /// Per regiment: an archer regiment standing on the wall (sim/job.rs
     /// `wall_archers`): its men with their bows take no far target.
     pub wall_archers: &'a [bool],
+    /// Per regiment: the drum the regiment it attacks holds, `u16::MAX`
+    /// for none (sim/job.rs `assault`).
+    pub assault: &'a [u16],
     pub threat: &'a [Vec2],
     pub form_face: &'a [Vec2],
     pub wall: &'a [u8],
@@ -113,6 +121,9 @@ pub(crate) struct Field<'a> {
     pub clear_members: &'a [Vec<u32>],
     /// Per archer regiment: the blocks its men search in, nearest first.
     pub search_blocks: &'a [Vec<u32>],
+    /// Per archer regiment: the other blocks its men may shoot at, with
+    /// their drift (sim/job.rs `TickJob::other_blocks`).
+    pub other_blocks: &'a [Vec<(u32, Vec2)>],
     /// Per regiment: why its men take their knives out (archers only).
     pub sidearm: &'a [crate::sim::job::Sidearm],
     /// The death column at the tick's start: another man's life, read
@@ -164,6 +175,9 @@ pub(crate) struct Soldier<'a> {
     pub imposed: &'a mut Vec2,
     /// He stood last tick (`steer`); read by the scan, then written anew.
     pub stood: &'a mut bool,
+    /// The spot at a battlement's gap he stands at or steps to (units.rs
+    /// `bay`).
+    pub bay: &'a mut Vec2,
 }
 
 /// The rows of one chunk of soldiers, in index order.
@@ -189,6 +203,7 @@ pub(crate) struct Rows<'a> {
     pub aim: &'a mut [Vec2],
     pub imposed: &'a mut [Vec2],
     pub stood: &'a mut [bool],
+    pub bay: &'a mut [Vec2],
 }
 
 /// What a chunk emits beside its rows: landed swings, loosed arrows, and
@@ -476,6 +491,7 @@ pub(crate) fn tick_chunk(f: &Field, rows: Rows, out: &mut ChunkOut) {
             aim: &mut rows.aim[j],
             imposed: &mut rows.imposed[j],
             stood: &mut rows.stood[j],
+            bay: &mut rows.bay[j],
         };
         let mut st = begin(f, &mut s);
         drive(f, &mut s, &mut st, out.asks);

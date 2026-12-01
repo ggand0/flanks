@@ -54,14 +54,27 @@ pub mod missile {
     pub const SPEED_MAX: f32 = 48.0;
     /// M2TW solves arcs in SI units; arrows fall at real gravity.
     pub const GRAVITY: f32 = 9.81;
-    /// Landing scatter sigma in meters, RANGE-INDEPENDENT (the measured
-    /// M2TW quirk: accuracy does not improve up close).
-    pub const SCATTER_SIGMA: f32 = 3.0;
-    /// The aim's spread: a shaft lands within this of its aim point in
-    /// each axis (two draws summed, sim/soldier/fight.rs). With the shaft's
-    /// fall through the strike band it gives the distance a target man
-    /// must keep from the shooter's friends to be clear (`SIGHT_CLEAR`).
-    pub const AIM_SPREAD: f32 = SCATTER_SIGMA * 1.75;
+    /// The bow's miss, for a man the archer sees whole: the shaft leaves
+    /// turned off the launch he solved by up to this many radians in
+    /// heading (two draws summed, so most shafts leave near the line,
+    /// sim/soldier/fight.rs `loose`), so the miss grows with the distance.
+    /// The elevation errs in the same way by `ELEVATION_ERR` times this,
+    /// and the speed by `SPEED_ERR` times this as a share of the speed.
+    /// Set so the archery scene's men struck and killed stay within a few
+    /// percent of what the old fixed landing scatter gave.
+    pub const AIM_ERR: f32 = 0.016;
+    pub const ELEVATION_ERR: f32 = 1.0;
+    pub const SPEED_ERR: f32 = 0.5;
+    /// The bow's typical miss as a share of its widest: the turn is two
+    /// draws from 0 to 1 summed less one, which spreads over -1..1 with
+    /// one standard deviation of the square root of 1/6. An archer judges
+    /// a shot by where his typical miss goes, not his widest.
+    pub const MISS_SD: f32 = 0.408_248_3;
+    /// The bow's miss as a multiple of `AIM_ERR`, by how many of the four
+    /// points up the man's body the archer sees (arrows.rs `seen`): the
+    /// less he sees, the worse he shoots. Index 0, a man he does not see
+    /// at all, is the blind shot at a spot of the man's unit.
+    pub const SIGHT_ERR: [f32; 5] = [6.0, 4.0, 3.0, 2.0, 1.0];
     /// Missile damage curve, CALIBRATED against archery-range logs.
     /// Arrows use a steeper factor multiplier than melee:
     /// armour and shields blunt a falling shaft far harder than they

@@ -56,24 +56,15 @@
 //!   from inside. Every five seconds the log has the regiment's men
 //!   outside the wall, within 2.5 m of its outer face and how many of them
 //!   stand, inside the town and on the walk.
-//! - `FL_TEST_PATH=walls_tower` with `FL_MAP=walled_town` or
-//!   `FL_MAP=wall_debug`: 40 archers behind the wall given a line in the
-//!   passage of the east end tower (x 144 to 160), fire at will on; on the
-//!   ground outside, a regiment of 200 of theirs ordered to attack an
-//!   enemy regiment of 300 that holds at the tower's foot, so the two
-//!   fight pressed against the drum below the archers; and an enemy
-//!   regiment of 300 holding 40 m out, south-east of the passage's open
-//!   end. Every five seconds the log has the arrows the archers' side has
-//!   loosed so far, the archers alive and on the walk, with the knife out,
-//!   and per other regiment its men alive, and the enemy men within 3 m of
-//!   the drum's outer side with how many of them stand.
 //! - `FL_TEST_PATH=walls_place` with `FL_MAP=walled_town` or
 //!   `FL_MAP=wall_debug`: placing units on the walk from the plateau behind
 //!   the wall (through the town's streets on the walled town). 200 archers
 //!   given a 40 m line along the walk east of the gate; 200 men the same
-//!   line, who must stand beside the archers; 200 more clicked onto the
-//!   walk west of the gate. Logs each one's places: how many files, and how
-//!   many places on ground a man cannot stand on.
+//!   line, who must stand beside the archers; 200 more sent onto the
+//!   walk west of the gate as a drag across it, their block from that
+//!   point on along the walk (orders.rs `walk_order_from`). Logs each
+//!   one's places: how many files, and how many places on ground a man
+//!   cannot stand on.
 //! - `FL_TEST_PATH=walls_under` with `FL_MAP=walled_town` or
 //!   `FL_MAP=wall_debug`: 200 archers at the wall's inner foot east of a
 //!   stair, where the defenders deploy, given a line along the walk above
@@ -88,6 +79,10 @@
 //!   waypoint its route has reached, so a route stalled at the stair,
 //!   men who never got up and men up but not at their places can be
 //!   told apart. It has 300 s to arrive.
+//! - `FL_TEST_PATH=walls_gate` with `FL_MAP=walled_town` or
+//!   `FL_MAP=wall_debug`: 200 archers on the walk west of the gatehouse
+//!   given a line on the walk east of it: they cross the gatehouse by its
+//!   drums' ways and its bridge.
 //! - `FL_TEST_PATH=walls_long` with `FL_MAP=walled_town` or
 //!   `FL_MAP=wall_debug`: one regiment of 500 archers deployed as one long
 //!   line at the wall's inner foot, across both stairs east of the gate,
@@ -99,6 +94,42 @@
 //!   archers 50 m behind the wall, given a short line on the walk west of
 //!   the gate right after the first. A regiment the walk has no room for
 //!   gets no order, and the log states it.
+//! - `FL_TEST_PATH=walls_behind` with `FL_MAP=walled_town` or
+//!   `FL_MAP=wall_debug`: two regiments of 100 archers at the wall's inner
+//!   foot east of the gate. The first is given a 48 m line on the walk,
+//!   two ranks at the merlons; once it has its verdict the second is
+//!   given a drag that starts 4 m west of that line and runs across its
+//!   stretch, which places it behind the line (orders.rs `lane_layout`).
+//! - `FL_TEST_PATH=walls_duel` with `FL_MAP=wall_debug`: an archers'
+//!   duel across the wall. 100 archers on the walk east of the stair, two
+//!   ranks at the merlons, and `FL_DUEL_RATIO` (1 to 3) regiments of 100
+//!   archers on the slope 80 m out from the wall's outer face, side by side,
+//!   all holding with fire at will; nobody is ordered. `FL_LOG_STRIKES=1`
+//!   logs every arrow that strikes a man and the men left on each side.
+//! - `FL_TEST_PATH=tower_fit` with `FL_MAP=walled_town` or
+//!   `FL_MAP=wall_debug`: standing soldiers placed in the drum tower at
+//!   x = 80 and in both drums of the gatehouse, at the models' own floors:
+//!   both sides of each upper door and in it, the hall's way from each
+//!   door round the stair's casing, each arrow loop's recess (archers
+//!   facing the slit), four treads of the spiral stair from its first step
+//!   to its top turn (two abreast on the standalone tower's, one at a time
+//!   on a gate drum's) and its last tread on the standalone tower's outer
+//!   line, its two landings, the roof's exit from it and the
+//!   roof inside the battlements (archers and a few melee men). Every man
+//!   of every kind stands somewhere. The scene sets each man's position,
+//!   height and facing every tick, so the sim never moves him. It shows
+//!   only whether the men fit the models, never that they can walk there;
+//!   nobody is ordered. Logs each man's place once against
+//!   the floors and stone read from the models (`log_fit`).
+//! - `FL_TEST_PATH=tower_loops`: a drum's garrison at its arrow loops and
+//!   on its roof against enemy regiments about the drum (scenes/loops.rs).
+//! - `FL_TEST_PATH=walls_battlement`: a drum's garrison on its roof or
+//!   archers on the walk shooting out over the battlement at enemy regiments holding
+//!   below (scenes/battlement.rs).
+//! - `FL_TEST_PATH=tower_stand`: the fit scene's men set on their places
+//!   once, each with his place as his slot, then left with no orders on
+//!   the sim's own ground for 20 s; logs how many still stand within
+//!   5 cm of their places and floors (`log_stand`).
 //!
 //! Per regiment the log has the share of men within 5 m of their slots,
 //! the men stuck (slower than 0.1 m/s for 10 s while more than 5 m from
@@ -148,16 +179,6 @@ const MANY_REGS: usize = 200;
 const WALK_MEN: usize = 40;
 /// Where the archers' target stands: on the slope 70 m out from the wall.
 const ARCHERS_TARGET: Vec2 = Vec2::new(60.0, crate::town_layout::WALL_Z + 70.0);
-/// The tower scene (`walls_tower`): the archers' start behind the wall
-/// west of the stair that climbs to the east curtain, their line in the
-/// east end tower's passage, the enemy regiment at the drum's outer foot,
-/// the archers' side's regiment that attacks it from the plain, and the
-/// enemy regiment 40 m out from the passage's open end.
-const TOWER_ARCHERS_START: Vec2 = Vec2::new(100.0, crate::town_layout::WALL_Z - 20.0);
-const TOWER_LINE: (f32, f32) = (146.0, 158.0);
-const TOWER_FOOT: Vec2 = Vec2::new(crate::town_layout::TOWERS_X[3], crate::town_layout::WALL_Z + 18.0);
-const TOWER_FRIEND: Vec2 = Vec2::new(crate::town_layout::TOWERS_X[3], crate::town_layout::WALL_Z + 42.0);
-const TOWER_FAR: Vec2 = Vec2::new(190.0, crate::town_layout::WALL_Z + 30.0);
 /// The cut-off scene (`walls_cutoff`): its regiment's start inside the
 /// town, its line on the walk (x from, x to), and the stretch of the wall's
 /// outer face (x from, x to) its cut-off half stands at.
@@ -184,6 +205,12 @@ const CROSS_EAST_START: Vec2 = Vec2::new(spots::STAIR_FOOT_EAST.x + 32.0, crate:
 /// x = -14 to 26.
 const CROSS_EAST_LINE: (f32, f32) = (spots::STAIR_FOOT_EAST.x + 26.0, spots::STAIR_FOOT_EAST.x + 66.0);
 const CROSS_WEST_LINE: (f32, f32) = (spots::STAIR_FOOT_EAST.x - 50.0, spots::STAIR_FOOT_EAST.x - 10.0);
+/// The gate crossing scene (`walls_gate`): 200 archers on the walk west
+/// of the gatehouse given a line on the walk east of it, so they cross the
+/// gatehouse's two drums and its bridge.
+const GATE_CROSS_START: Vec2 = Vec2::new(-40.0, crate::town_layout::WALL_Z);
+const GATE_CROSS_LINE: (f32, f32) = (24.0, 64.0);
+const GATE_CROSS_FILES: u32 = 67;
 /// The long scene: 500 men in 125 files, the line's middle 13 m behind
 /// the wall's line and 19 m east of the stair's foot, and its order, a
 /// drag of 8 m on the walk near the stair east of that one.
@@ -196,6 +223,94 @@ const LONG_LINE: (f32, f32) = (spots::STAIR_FOOT_EAST.x + 64.0, spots::STAIR_FOO
 /// westward on the walk from 39.3 m west of the gate.
 const LONG2_START: Vec2 = Vec2::new(spots::STAIR_FOOT_EAST.x + 50.4, crate::town_layout::WALL_Z - 51.5);
 const LONG2_LINE: (f32, f32) = (-39.3, -77.3);
+/// The scene of a regiment placed behind a thin one (`walls_behind`): the
+/// two regiments' starts at the wall's inner foot east of the gate, the
+/// first's line along the walk (x from, x to), and the second's drag,
+/// from 4 m west of that line across its stretch.
+const BEHIND_STARTS: [Vec2; 2] =
+    [Vec2::new(70.0, crate::town_layout::WALL_Z - 14.0), Vec2::new(10.0, crate::town_layout::WALL_Z - 14.0)];
+const BEHIND_LINE: (f32, f32) = (22.0, 70.0);
+const BEHIND_DRAG: (f32, f32) = (18.0, 60.0);
+/// The tower fit scene (`tower_fit`): the drum tower it fills, by its
+/// centre's x, and the drum models' measures in their own frame (x along
+/// the wall, y up from the piece's ground, +z out from the town): the
+/// floor behind the doors and in the recesses, the roof, a door's
+/// half width, the drum walls' depth, the stair's 12 treads of a third of
+/// a metre each over 240 degrees from 330 degrees on, and the angles of
+/// the six arrow loops. An angle `a` points along (cos a, -sin a) in
+/// x and z.
+const FIT_TOWER_X: f32 = crate::town_layout::TOWERS_X[2];
+const FIT_FLOOR: f32 = 8.0;
+const FIT_ROOF: f32 = 12.0;
+const FIT_DOOR_HALF: f32 = 2.0;
+const FIT_RING: f32 = 1.0;
+const FIT_TREAD_RISE: f32 = 1.0 / 3.0;
+const FIT_TREAD_DEG: f32 = 20.0;
+const FIT_TREAD_FROM_DEG: f32 = 330.0;
+const FIT_LOOPS_DEG: [f32; 6] = [-120.0, -90.0, -60.0, 60.0, 90.0, 120.0];
+/// How far in from the drum's rim an archer stands in a recess (m): the
+/// model's firing place.
+const FIT_RECESS_IN: f32 = 1.7;
+/// The treads the scene puts men on, from the foot, three treads apart so
+/// two men on one walking line never stand in each other: the first step,
+/// under the roof landing's edge, the fourth, mid-flight and the top turn;
+/// and the last tread, the way out onto the roof landing, on the outer of
+/// two walking lines only, where it is far enough from the top turn.
+const FIT_TREADS: [(usize, &str); 4] =
+    [(0, "the first step, under the roof landing"), (3, "the fourth step"), (6, "mid-flight"), (9, "the top turn")];
+const FIT_EXIT_TREAD: usize = 11;
+
+/// One drum of the fit scene in its model's frame: its centre's x and
+/// radius, its stair's axis (z), the radii of the stair's walking lines
+/// (two abreast on the standalone tower's, one on a gate drum's), the z of
+/// both landings, of the roof's exit and of the hall's way past the stair,
+/// and the hall's way from each door to it.
+struct FitDrum {
+    cx: f32,
+    r: f32,
+    axis_z: f32,
+    lines: &'static [f32],
+    landing_z: f32,
+    exit_z: f32,
+    /// Where the way from the door at -x, then the one at +x, bends
+    /// round the casing toward the entrance: (x off the centre, z).
+    ways: [Vec2; 2],
+}
+
+/// The standalone tower's drum and the gatehouse's two.
+const FIT_TOWER: FitDrum = FitDrum {
+    cx: 0.0,
+    r: 8.0,
+    axis_z: -1.2,
+    lines: &[0.95, 2.15],
+    landing_z: 0.8,
+    exit_z: 3.19,
+    ways: [Vec2::new(-1.065, 3.057), Vec2::new(1.095, 3.057)],
+};
+const fn fit_gate_drum(cx: f32) -> FitDrum {
+    FitDrum {
+        cx,
+        r: 6.0,
+        axis_z: -0.8,
+        lines: &[1.0],
+        landing_z: 0.4,
+        exit_z: 1.94,
+        ways: [Vec2::new(-0.335, 1.895), Vec2::new(0.385, 1.895)],
+    }
+}
+
+/// The archers' duel across the wall (`walls_duel`): men per regiment;
+/// the wall regiment's anchor on the walk east of the stair, two ranks
+/// at the merlons, and its files; the ground regiments' line 80 m out from
+/// the wall's outer face, their anchors along it for one, two or three
+/// regiments, and their files.
+const DUEL_MEN: usize = 100;
+const DUEL_WALL: Vec2 = Vec2::new(44.0, crate::town_layout::WALL_Z + 1.7);
+const DUEL_WALL_FILES: u32 = 50;
+const DUEL_GROUND_Z: f32 = crate::town_layout::WALL_Z + crate::town_layout::WALL_HALF + 80.0;
+const DUEL_GROUND_X: [[f32; 3]; 3] = [[44.0, 0.0, 0.0], [22.0, 66.0, 0.0], [0.0, 44.0, 88.0]];
+const DUEL_GROUND_FILES: u32 = 40;
+
 /// Within this of his slot a man has arrived; beyond it, slower than
 /// `STUCK_SPEED` for `STUCK_S`, he is stuck.
 const ARRIVED_M: f32 = 5.0;
@@ -250,6 +365,8 @@ struct PathTest {
     then: Option<(usize, &'static str, (Vec2, Vec2))>,
     /// The assault scene's attack order, once given.
     assault_given: bool,
+    /// The behind scene's second order, once given.
+    behind_given: bool,
     /// The rout scene's break has been made.
     rout_given: bool,
     /// The cut-off scene's half has been set outside the wall.
@@ -273,10 +390,13 @@ impl Plugin for PathTestPlugin {
         // tick's kick and the inline tick's next prep both read them.
         let on = || scene().is_some();
         app.init_resource::<PathTest>()
+            .init_resource::<crate::scenes::loops::LoopsTest>()
+            .init_resource::<crate::scenes::fight::FightTest>()
+            .init_resource::<crate::scenes::battlement::BattlementTest>()
             .init_resource::<FrameWatch>()
             .add_systems(
                 FixedUpdate,
-                (give_orders, log_progress)
+                (give_orders, log_progress, crate::scenes::loops::loops_script, crate::scenes::battlement::battlement_script, crate::scenes::fight::fight_script)
                     .chain()
                     .run_if(on)
                     .in_set(crate::game_state::ScriptSet::Path),
@@ -303,7 +423,7 @@ pub fn spawn(units: &mut Units, terrain: &Terrain, groups: &mut Groups) {
     let wanted_map = match scene.as_str() {
         "river" => Some(crate::terrain::MapKind::River),
         "walls" | "walls_archers" | "walls_assault" | "walls_cutoff" | "walls_rout" | "walls_place" | "walls_under" | "walls_cross"
-        | "walls_long" | "walls_two_long" | "walls_tower" => None,
+        | "walls_long" | "walls_two_long" | "walls_behind" | "walls_duel" | "tower_fit" | "tower_stand" | "walls_gate" | "tower_loops" | "walls_battlement" | "tower_fight" => None,
         _ => Some(crate::terrain::MapKind::Obstacles),
     };
     match wanted_map {
@@ -352,6 +472,13 @@ pub fn spawn(units: &mut Units, terrain: &Terrain, groups: &mut Groups) {
             crate::regiments::spawn_regiment(units, terrain, &mut list, 0, KIND_ARCHER, at, CASE_MEN, -1.0);
             list[0].skirmish = false;
         }
+        "walls_gate" => {
+            // Three ranks deep, so the whole block stands on the walk.
+            crate::regiments::spawn_regiment(units, terrain, &mut list, 0, KIND_ARCHER, GATE_CROSS_START, CASE_MEN, -1.0);
+            list[0].files = GATE_CROSS_FILES;
+            crate::formation::snap_to_slots(units, terrain, 0, &mut list[0]);
+            list[0].skirmish = false;
+        }
         "walls_cross" => {
             for at in [CROSS_WEST_START, CROSS_EAST_START] {
                 crate::regiments::spawn_regiment(units, terrain, &mut list, 0, KIND_ARCHER, at, CASE_MEN, -1.0);
@@ -381,23 +508,52 @@ pub fn spawn(units: &mut Units, terrain: &Terrain, groups: &mut Groups) {
                 list[2].hold = true;
             }
         }
-        "walls_tower" => {
-            crate::regiments::spawn_regiment(units, terrain, &mut list, 0, KIND_ARCHER, TOWER_ARCHERS_START, 40, -1.0);
-            crate::regiments::spawn_regiment(units, terrain, &mut list, 0, KIND_HEAVY, TOWER_FRIEND, 200, -1.0);
-            crate::regiments::spawn_regiment(units, terrain, &mut list, 1, KIND_HEAVY, TOWER_FOOT, 300, 1.0);
-            crate::regiments::spawn_regiment(units, terrain, &mut list, 1, KIND_HEAVY, TOWER_FAR, 300, 1.0);
-            // The fight faces across the foot: the friend north at the
-            // enemy, the enemy south at it, its back to the drum.
-            list[1].facing = std::f32::consts::PI;
-            list[2].facing = 0.0;
-            list[2].hold = true;
-            list[3].hold = true;
-            for (g, gd) in list.iter_mut().enumerate().skip(1) {
-                crate::formation::assign_slots(units, g as u32, gd);
-            }
-        }
         "walls_cutoff" => {
             crate::regiments::spawn_regiment(units, terrain, &mut list, 0, KIND_HEAVY, CUTOFF_START, CUTOFF_MEN, -1.0);
+        }
+        "walls_behind" => {
+            for at in BEHIND_STARTS {
+                crate::regiments::spawn_regiment(units, terrain, &mut list, 0, KIND_ARCHER, at, 100, -1.0);
+                list.last_mut().expect("just spawned").skirmish = false;
+            }
+        }
+        "walls_duel" => {
+            let ratio = crate::util::env_or("FL_DUEL_RATIO", 1_usize).clamp(1, 3);
+            let mut stand = |list: &mut Vec<crate::orders::GroupData>, team: u8, at: Vec2, facing: f32, files: u32| {
+                crate::regiments::spawn_regiment(units, terrain, list, team, KIND_ARCHER, at, DUEL_MEN, 1.0);
+                let g = list.len() - 1;
+                let gd = &mut list[g];
+                (gd.anchor, gd.facing, gd.files) = (at, facing, files);
+                (gd.hold, gd.fire_at_will, gd.skirmish) = (true, true, false);
+                crate::formation::snap_to_slots(units, terrain, g as u32, gd);
+            };
+            stand(&mut list, 0, DUEL_WALL, 0.0, DUEL_WALL_FILES);
+            for &x in &DUEL_GROUND_X[ratio - 1][..ratio] {
+                stand(&mut list, 1, Vec2::new(x, DUEL_GROUND_Z), std::f32::consts::PI, DUEL_GROUND_FILES);
+            }
+        }
+        "tower_loops" => crate::scenes::loops::spawn(units, terrain, &mut list),
+        "tower_fight" => crate::scenes::fight::spawn(units, terrain, &mut list),
+        "walls_battlement" => crate::scenes::battlement::spawn(units, terrain, &mut list),
+        "tower_fit" | "tower_stand" => {
+            // One regiment per kind, as many men as its places, each man
+            // then set on his place (`hold_fit`). In the stand scene his
+            // slot is his place, and nothing holds him there after.
+            let places = fit_spots(terrain);
+            for kind in FIT_KINDS {
+                let men = places.iter().filter(|s| s.kind == kind).count();
+                crate::regiments::spawn_regiment(units, terrain, &mut list, 0, kind, spots::PLAZA, men, -1.0);
+                list.last_mut().expect("just spawned").hold = true;
+            }
+            hold_fit(units, &places);
+            if scene == "tower_stand" {
+                for i in 0..units.len() {
+                    let gd = &list[units.group[i] as usize];
+                    units.home[i] = units.pos[i].xz() - gd.anchor;
+                }
+            } else {
+                log_fit(terrain, &places);
+            }
         }
         "walls_assault" => {
             crate::regiments::spawn_regiment(units, terrain, &mut list, 0, KIND_ARCHER, spots::PLAZA, 60, -1.0);
@@ -446,6 +602,16 @@ fn give_orders(
     routes: Res<crate::sim::route::Routes>,
 ) {
     let _tick_log = crate::frame_log::tick::time(crate::frame_log::tick::Part::PathOrders);
+    // The fit scene's men stand on their places every tick, whatever the
+    // tick before did to them.
+    if scene().as_deref() == Some("tower_fit") {
+        hold_fit(&mut units, &fit_spots(&terrain));
+    }
+    // The stand scene: after its time with no orders, how many men still
+    // stand on their places.
+    if scene().as_deref() == Some("tower_stand") && pipeline.tick == STAND_TICKS {
+        log_stand(&units, &fit_spots(&terrain), pipeline.tick);
+    }
     // The cut-off scene: once its regiment's route is planned from inside,
     // every other man of it outside the wall.
     if test.ordered && !test.cutoff_set && scene().as_deref() == Some("walls_cutoff") && routes.route_of(0).is_some() {
@@ -471,6 +637,18 @@ fn give_orders(
         info!("[path-test] tick {}: {case} ordered", pipeline.tick);
         crate::orders::line_order(&mut groups, &terrain, &[g], line.0, line.1);
         order(&mut groups, &mut units, &terrain, &mut test, pipeline.tick, g, case, None);
+    }
+    // The behind scene's second regiment, once the first's line has its
+    // verdict: the drag from beside that line across its stretch.
+    if test.ordered
+        && !test.behind_given
+        && scene().as_deref() == Some("walls_behind")
+        && test.subjects.iter().any(|s| s.g == 0 && s.reported)
+    {
+        test.behind_given = true;
+        let z = crate::town_layout::WALL_Z;
+        crate::orders::line_order(&mut groups, &terrain, &[1], Vec2::new(BEHIND_DRAG.0, z), Vec2::new(BEHIND_DRAG.1, z));
+        order(&mut groups, &mut units, &terrain, &mut test, pipeline.tick, 1, "behind-second", None);
     }
     // The assault scene's attack, once the archers' line has its verdict:
     // the order the enemy's AI gives an idle regiment, on the nearest
@@ -518,7 +696,14 @@ fn give_orders(
                 crate::orders::line_order(&mut groups, &terrain, &[g], line.0, line.1);
                 order(&mut groups, &mut units, &terrain, &mut test, pipeline.tick, g, case, None);
             }
-            orders.push((2, "place-click", spots::WALK_WEST - Vec2::new(30.0, 0.0)));
+            // The block laid from its point on along the walk.
+            crate::orders::walk_order_from(&mut groups, &terrain, 2, spots::WALK_WEST - Vec2::new(30.0, 0.0));
+            order(&mut groups, &mut units, &terrain, &mut test, pipeline.tick, 2, "place-click", None);
+        }
+        "walls_gate" => {
+            let z = crate::town_layout::WALL_Z;
+            crate::orders::line_order(&mut groups, &terrain, &[0], Vec2::new(GATE_CROSS_LINE.0, z), Vec2::new(GATE_CROSS_LINE.1, z));
+            order(&mut groups, &mut units, &terrain, &mut test, pipeline.tick, 0, "walls-gate", None);
         }
         "walls_under" => {
             let c = Vec2::new(spots::STAIR_FOOT_EAST.x - 30.0, crate::town_layout::WALL_Z);
@@ -547,12 +732,11 @@ fn give_orders(
                 }
             }
         }
-        "walls_tower" => {
+        "tower_fit" | "tower_stand" | "walls_duel" | "tower_loops" | "walls_battlement" | "tower_fight" => {}
+        "walls_behind" => {
             let z = crate::town_layout::WALL_Z;
-            crate::orders::line_order(&mut groups, &terrain, &[0], Vec2::new(TOWER_LINE.0, z), Vec2::new(TOWER_LINE.1, z));
-            order(&mut groups, &mut units, &terrain, &mut test, pipeline.tick, 0, "tower-archers", None);
-            groups.list[1].order = Some(Order::Attack(2));
-            info!("[path-test] tick {}: regiment 1 attacks regiment 2 at the tower's foot", pipeline.tick);
+            crate::orders::line_order(&mut groups, &terrain, &[0], Vec2::new(BEHIND_LINE.0, z), Vec2::new(BEHIND_LINE.1, z));
+            order(&mut groups, &mut units, &terrain, &mut test, pipeline.tick, 0, "behind-first", None);
         }
         "walls_cutoff" => {
             let z = crate::town_layout::WALL_Z;
@@ -593,6 +777,233 @@ fn give_orders(
         order(&mut groups, &mut units, &terrain, &mut test, pipeline.tick, g, case, Some(goal));
     }
     info!("[path-test] tick {}: {} regiments ordered", pipeline.tick, test.subjects.len());
+}
+
+/// The fit scene's kinds, one regiment each, in regiment order.
+const FIT_KINDS: [u8; 4] = [KIND_HEAVY, crate::unit_types::KIND_LIGHT, crate::unit_types::KIND_SPEAR, KIND_ARCHER];
+
+/// One place of the fit scene: the kind of man, where his feet are and
+/// which way he faces, in the world, how high his feet are over the
+/// piece's ground, and what the place is.
+struct FitSpot {
+    kind: u8,
+    feet: Vec3,
+    yaw: f32,
+    over: f32,
+    label: String,
+}
+
+/// The fit scene's places in the drum tower at `FIT_TOWER_X` and both
+/// drums of the gatehouse: each drum's places in the model's frame
+/// (`drum_spots`), turned and moved as the piece is placed and raised on
+/// the drawn ground under its origin, as the models are (town.rs).
+fn fit_spots(terrain: &Terrain) -> Vec<FitSpot> {
+    use crate::town_layout::Kind;
+    let mut out = Vec::new();
+    for piece in crate::town_layout::pieces(terrain.kind) {
+        let drums: &[(FitDrum, &str)] = match piece.kind {
+            Kind::Tower if piece.pos.x == FIT_TOWER_X => &[(FIT_TOWER, "tower")],
+            Kind::Gatehouse => &[(fit_gate_drum(-10.0), "gate west drum"), (fit_gate_drum(10.0), "gate east drum")],
+            _ => continue,
+        };
+        let turn = Quat::from_rotation_y(piece.yaw());
+        let origin = Vec3::new(piece.pos.x, terrain.ground_at(piece.pos.x, piece.pos.y), piece.pos.y);
+        for (drum, name) in drums {
+            for (kind, local, dir, what) in drum_spots(drum) {
+                let d = turn * Vec3::new(dir.x, 0.0, dir.y);
+                out.push(FitSpot {
+                    kind,
+                    feet: origin + turn * local,
+                    yaw: crate::formation::facing_of(Vec2::new(d.x, d.z)),
+                    over: local.y,
+                    label: format!("{name}: {what}"),
+                });
+            }
+        }
+    }
+    out
+}
+
+/// A drum's places in its model's frame: per place the kind, the feet,
+/// the way he faces on the ground (x, z) and what the place is.
+fn drum_spots(drum: &FitDrum) -> Vec<(u8, Vec3, Vec2, String)> {
+    use crate::unit_types::{KIND_LIGHT, KIND_SPEAR};
+    let (cx, r) = (drum.cx, drum.r);
+    let mut out = Vec::new();
+    let along = |deg: f32| {
+        let a = deg.to_radians();
+        Vec2::new(a.cos(), -a.sin())
+    };
+    // The two doors from the walk, or the bridge, on the drum's sides.
+    for side in [-1.0f32, 1.0] {
+        let into = Vec2::new(-side, 0.0);
+        let at = |d: f32, z: f32, y: f32| Vec3::new(cx + side * d, y, z);
+        out.push((KIND_HEAVY, at(r + 1.0, 0.0, FIT_FLOOR), into, format!("outside the door at {side:+}")));
+        out.push((KIND_SPEAR, at(r + 1.0, 1.3, FIT_FLOOR), into, format!("outside the door at {side:+}")));
+        out.push((KIND_SPEAR, at(r - FIT_RING * 0.5, -FIT_DOOR_HALF + 0.6, FIT_FLOOR), into, format!("in the door at {side:+}")));
+        out.push((KIND_LIGHT, at(r - FIT_RING - 1.0, 0.0, FIT_FLOOR), -into, format!("inside the door at {side:+}")));
+    }
+    // The hall's way from each door round the stair's casing to the
+    // stair's entrance: half-way from the door's inner mouth to where the
+    // way bends, and its middle before the entrance.
+    for (k, w) in drum.ways.iter().enumerate() {
+        let mouth = Vec2::new(w.x.signum() * (r - FIT_RING * 0.5), 0.0);
+        let at = (mouth + *w) * 0.5;
+        let to = (*w - mouth).normalize();
+        out.push((if k == 0 { KIND_HEAVY } else { KIND_SPEAR }, Vec3::new(cx + at.x, FIT_FLOOR, at.y), to, "the hall's way to the stair".into()));
+    }
+    out.push((KIND_LIGHT, Vec3::new(cx, FIT_FLOOR, drum.exit_z), -Vec2::Y, "the hall before the stair".into()));
+    // An archer in each arrow loop's recess, facing the slit.
+    for deg in FIT_LOOPS_DEG {
+        let d = along(deg);
+        let p = d * (r - FIT_RECESS_IN);
+        out.push((KIND_ARCHER, Vec3::new(cx + p.x, FIT_FLOOR, p.y), d, format!("recess at {deg} degrees")));
+    }
+    // The spiral: a tread's middle on each walking line, facing up the
+    // turn: two abreast on a stair with two lines, one on a stair with one.
+    let on_turn = |deg: f32, rad: f32| {
+        let a = deg.to_radians();
+        (Vec2::new(cx + rad * a.cos(), drum.axis_z - rad * a.sin()), Vec2::new(-a.sin(), -a.cos()))
+    };
+    let tread = |i: usize, rad: f32| {
+        let (p, up) = on_turn(FIT_TREAD_FROM_DEG + (i as f32 + 0.5) * FIT_TREAD_DEG, rad);
+        (Vec3::new(p.x, FIT_FLOOR + (i + 1) as f32 * FIT_TREAD_RISE, p.y), up)
+    };
+    let kinds = [[KIND_HEAVY, KIND_SPEAR], [KIND_ARCHER, KIND_LIGHT], [KIND_SPEAR, KIND_HEAVY], [KIND_LIGHT, KIND_ARCHER]];
+    for (&(i, what), pair) in FIT_TREADS.iter().zip(&kinds) {
+        for (&rad, &kind) in drum.lines.iter().zip(pair) {
+            let (at, up) = tread(i, rad);
+            out.push((kind, at, up, format!("tread {} of 12, {what}, {rad} m out", i + 1)));
+        }
+    }
+    if let [_, .., outer] = *drum.lines {
+        let (at, up) = tread(FIT_EXIT_TREAD, outer);
+        out.push((KIND_HEAVY, at, up, format!("tread {} of 12, the exit, {outer} m out", FIT_EXIT_TREAD + 1)));
+    }
+    out.push((KIND_LIGHT, Vec3::new(cx, FIT_FLOOR, drum.landing_z), -Vec2::Y, "the stair's foot landing".into()));
+    out.push((KIND_ARCHER, Vec3::new(cx, FIT_ROOF, drum.landing_z), Vec2::Y, "the stair's head on the roof".into()));
+    out.push((KIND_HEAVY, Vec3::new(cx, FIT_ROOF, drum.exit_z), Vec2::Y, "the roof's exit from the stair".into()));
+    // The roof: archers against the parapet on the outer side, a few melee
+    // men a metre in from them.
+    for deg in [-40.0f32, -65.0, -90.0, -115.0, -140.0] {
+        let d = along(deg);
+        let p = d * (r - FIT_RING - 0.45);
+        out.push((KIND_ARCHER, Vec3::new(cx + p.x, FIT_ROOF, p.y), d, format!("roof at the parapet, {deg} degrees")));
+    }
+    for (deg, kind) in [(-55.0f32, KIND_HEAVY), (-90.0, KIND_LIGHT), (-125.0, KIND_SPEAR)] {
+        let d = along(deg);
+        let p = d * (r - FIT_RING - 1.45);
+        out.push((kind, Vec3::new(cx + p.x, FIT_ROOF, p.y), d, format!("roof, {deg} degrees")));
+    }
+    out
+}
+
+/// Within this of a place's feet the model's floor holds him (m).
+const FIT_FLOOR_TOL: f32 = 0.03;
+
+/// Log each fit place against the stone read from the models. On a drum's
+/// cell: the stand-on floor of his cell nearest his feet and the stone
+/// over it, the first stone slice over his feet in the cell's column, and
+/// the models' own top under his feet by a ray at the very point through
+/// every piece there (a curtain unit's end covers a drum door's sill). Off the
+/// drums (the walk outside a door): the sim's ground there. Then the
+/// places whose model top (or ground off the drums) is more than
+/// `FIT_FLOOR_TOL` from his feet, and those whose cell's floor is, with
+/// the largest gap: a cell's floor is the mean of its sub-samples' tops,
+/// so on the spiral's third-of-a-metre steps it lies between the treads
+/// the cell spans.
+fn log_fit(terrain: &Terrain, places: &[FitSpot]) {
+    let Some(fine) = terrain.fine() else { return };
+    let models = crate::town_fill::models();
+    let pieces = crate::town_layout::pieces(terrain.kind);
+    let (mut off, mut cell_off, mut worst) = (0, 0, 0.0f32);
+    for s in places {
+        let col = fine.column(s.feet.x, s.feet.z);
+        let feet_slice = ((s.over / crate::town_fill::SLICE).round() as u32).min(63);
+        let over = col >> feet_slice;
+        let stone = (over != 0).then(|| (feet_slice + over.trailing_zeros()) as f32 * crate::town_fill::SLICE);
+        let stone = stone.map_or("none".to_string(), |h| format!("{h:.2}"));
+        let text = if let Some(floors) = fine.floors(s.feet.x, s.feet.z) {
+            let best = floors
+                .iter()
+                .filter(|f| f.flags & crate::town_fill::FL_STAND != 0)
+                .min_by(|a, b| (a.h - s.feet.y).abs().total_cmp(&(b.h - s.feet.y).abs()));
+            let top = crate::town_fill::floor_under_at(&models, &pieces, s.feet.xz(), s.over + 0.1).map(|t| t.0);
+            let miss = top.is_none_or(|t| (t - s.over).abs() > FIT_FLOOR_TOL);
+            off += miss as usize;
+            let gap = best.map_or(f32::INFINITY, |f| (f.h - s.feet.y).abs());
+            if gap > FIT_FLOOR_TOL {
+                cell_off += 1;
+                worst = worst.max(gap);
+            }
+            format!(
+                "the model's top there {}{}, its cell's floor {}, column stone from {stone}",
+                top.map_or("none".to_string(), |t| format!("{t:.3}")),
+                if miss { " OFF" } else { "" },
+                best.map_or("none stand-on".to_string(), |f| {
+                    let ground = s.feet.y - s.over;
+                    format!("{:.3}, ceiling {:.2}", f.h - ground, f.ceil - ground)
+                }),
+            )
+        } else {
+            let h = terrain.height_at(s.feet.x, s.feet.z) - (s.feet.y - s.over);
+            let miss = (h - s.over).abs() > FIT_FLOOR_TOL;
+            off += miss as usize;
+            format!("off the drums, the sim's ground {h:.3}{}, column stone from {stone}", if miss { " OFF" } else { "" })
+        };
+        info!("[path-test] tower_fit: {} {} at ({:.2}, {:.2}, {:.2}), feet {:.2} m over the piece's ground: {text}",
+            crate::unit_types::kind_name(s.kind), s.label, s.feet.x, s.feet.y, s.feet.z, s.over);
+    }
+    info!("[path-test] tower_fit: {off} of {} spots off the model's floors", places.len());
+    info!("[path-test] tower_fit: {cell_off} of {} spots more than {FIT_FLOOR_TOL} m from their cell's floor, the largest {worst:.3} m",
+        places.len());
+}
+
+/// The stand scene's time with no orders (ticks, 20 s), and how near his
+/// place and its floor a man must stand at its end (m).
+const STAND_TICKS: u32 = 600;
+const STAND_TOL: f32 = 0.05;
+
+/// Log the stand scene's men against their places: each man more than
+/// `STAND_TOL` from his place along the ground or from its floor in
+/// height, then the count of those within it.
+fn log_stand(units: &Units, spots: &[FitSpot], tick: u32) {
+    let (mut near, mut all) = (0, 0);
+    for (g, &kind) in FIT_KINDS.iter().enumerate() {
+        let mut places = spots.iter().filter(|s| s.kind == kind);
+        for i in (0..units.len()).filter(|&i| units.group[i] == g as u32 && units.death_t[i] == 0) {
+            let Some(s) = places.next() else { break };
+            all += 1;
+            let feet = units.pos[i].y - crate::unit_types::half_height(kind as usize);
+            let (along, up) = (units.pos[i].xz().distance(s.feet.xz()), feet - s.feet.y);
+            if along <= STAND_TOL && up.abs() <= STAND_TOL {
+                near += 1;
+            } else {
+                info!("[path-test] tower_stand: {} {} moved {along:.3} m, feet {up:+.3} m off its floor, at ({:.2}, {:.2}, {:.2})",
+                    crate::unit_types::kind_name(kind), s.label, units.pos[i].x, feet, units.pos[i].z);
+            }
+        }
+    }
+    info!("[path-test] tower_stand: tick {tick}: {near} of {all} within {STAND_TOL} m of their spot and floor");
+}
+
+/// Set every man of the fit scene on his place: the k-th man of a kind's
+/// regiment on the k-th place of that kind, standing still at his place's
+/// height and facing, his last tick's place the same so nothing is drawn
+/// between.
+fn hold_fit(units: &mut Units, spots: &[FitSpot]) {
+    for (g, &kind) in FIT_KINDS.iter().enumerate() {
+        let mut places = spots.iter().filter(|s| s.kind == kind);
+        for i in (0..units.len()).filter(|&i| units.group[i] == g as u32 && units.death_t[i] == 0) {
+            let Some(s) = places.next() else { break };
+            let p = s.feet + Vec3::Y * crate::unit_types::half_height(kind as usize);
+            units.pos[i] = p;
+            units.pos_prev[i] = p;
+            units.vel[i] = Vec3::ZERO;
+            units.yaw[i] = s.yaw;
+            units.yaw_prev[i] = s.yaw;
+        }
+    }
 }
 
 /// Order regiment `g` to `goal` as a click would and watch it as `case`;
@@ -659,7 +1070,6 @@ fn log_progress(
     units: Res<Units>,
     routes: Res<crate::sim::route::Routes>,
     terrain: Res<Terrain>,
-    arrow_stats: Res<crate::arrows::ArrowStats>,
     mut test: ResMut<PathTest>,
     mut frames: ResMut<FrameWatch>,
 ) {
@@ -689,9 +1099,6 @@ fn log_progress(
     }
     if scene == "walls_cutoff" && tick.is_multiple_of(150) && !groups.list.is_empty() {
         log_cutoff(&groups, &units, &terrain, secs);
-    }
-    if scene == "walls_tower" && tick.is_multiple_of(150) && groups.list.len() > 3 {
-        log_tower(&groups, &units, &terrain, &arrow_stats, secs);
     }
     // On the wall scenes the ten-second lines go on after the verdict, for
     // the latest subject of each regiment only (the walls scene orders its
@@ -892,7 +1299,8 @@ fn log_progress(
                     let slot = slots_at + units.home[i];
                     let aim = match (&view, routes.nav()) {
                         (Some(r), Some(nav)) => {
-                            let aim = crate::sim::route::man_target(nav, r, slots_at, p, slot, None, i);
+                            let feet = units.pos[i].y - crate::unit_types::half_height(units.kind[i] as usize);
+                            let aim = crate::sim::route::man_target(nav, r, slots_at, p, feet, slot, None, i);
                             format!("aims ({:.1}, {:.1}){}", aim.at.x, aim.at.y, if aim.through { " fast" } else { "" })
                         }
                         _ => "no route".into(),
@@ -1054,42 +1462,6 @@ fn log_cutoff(groups: &Groups, units: &Units, terrain: &Terrain, secs: f32) {
     info!(
         "[cutoff] {secs:.0} s: regiment 0: {men} men, order {}; {outside} outside the wall, {at_face} within 2.5 m of its outer face, {still} of them standing; {inside} inside the town; {walk} on the walk",
         order_text(groups.list[0].order),
-    );
-}
-
-/// The tower scene's five-second lines (the module docs).
-fn log_tower(groups: &Groups, units: &Units, terrain: &Terrain, stats: &crate::arrows::ArrowStats, secs: f32) {
-    use crate::town_layout::{TOWERS_X, WALL_Z};
-    let drum = Vec2::new(TOWERS_X[3], WALL_Z);
-    let n = groups.list.len().saturating_sub(1);
-    let (mut on_walk, mut knives) = (0usize, 0usize);
-    let (mut at_foot, mut standing) = (0usize, 0usize);
-    let mut alive = vec![0usize; n];
-    for i in (0..units.len()).filter(|&i| units.death_t[i] == 0) {
-        let g = units.group[i] as usize;
-        if g >= n {
-            continue;
-        }
-        alive[g] += 1;
-        let p = Vec2::new(units.pos[i].x, units.pos[i].z);
-        if g == 0 {
-            on_walk += usize::from(
-                (p.y - WALL_Z).abs() <= 4.0 && units.pos[i].y > terrain.ground_at(p.x, p.y) + crate::town_layout::WALK - 0.5,
-            );
-            knives += usize::from(units.sight[i] & crate::sim::soldier::SIGHT_KNIFE != 0);
-        } else if groups.list[g].team == 1 && p.y > WALL_Z && p.distance(drum) <= 11.0 {
-            at_foot += 1;
-            standing += usize::from(Vec2::new(units.vel[i].x, units.vel[i].z).length() < 0.3);
-        }
-    }
-    let others: Vec<String> = (1..n).map(|g| format!("regiment {g} (team {}) {} alive", groups.list[g].team, alive[g])).collect();
-    info!(
-        "[tower] {secs:.0} s: arrows loosed by the archers' side {}, archers {} alive, {on_walk} on the walk, {knives} with the knife out, order {}, firing {}; {}; enemy men within 3 m of the drum's outer side {at_foot}, {standing} of them standing",
-        stats.loosed_team[0],
-        alive[0],
-        order_text(groups.list[0].order),
-        groups.list[0].firing,
-        others.join(", "),
     );
 }
 

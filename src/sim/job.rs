@@ -52,6 +52,8 @@ pub(crate) struct ArcherScan {
     pub(crate) tick: u32,
     pub(crate) danger: Option<(f32, usize)>,
     pub(crate) best_free: Option<(f32, usize)>,
+    /// Every block in range not in melee, nearest first.
+    pub(crate) free: Vec<(f32, usize)>,
     pub(crate) busy: Vec<(f32, usize)>,
     /// The search among the blocks in melee: how many of the nearest it
     /// passes over, and the blocks it searched last (`bows_target`).
@@ -61,7 +63,7 @@ pub(crate) struct ArcherScan {
 
 impl Default for ArcherScan {
     fn default() -> Self {
-        Self { tick: u32::MAX, danger: None, best_free: None, busy: Vec::new(), skip: 0, window: Vec::new() }
+        Self { tick: u32::MAX, danger: None, best_free: None, free: Vec::new(), busy: Vec::new(), skip: 0, window: Vec::new() }
     }
 }
 
@@ -125,6 +127,7 @@ pub struct TickJob {
     pub(crate) kind: Arc<Vec<u8>>,
     pub(crate) group: Arc<Vec<u32>>,
     pub(crate) home: Arc<Vec<Vec2>>,
+    pub(crate) place: Arc<Vec<Vec3>>,
     pub(crate) vel_in: Arc<Vec<Vec3>>,
     pub(crate) yaw_in: Arc<Vec<f32>>,
     pub(crate) yaw_prev_in: Arc<Vec<f32>>,
@@ -143,6 +146,7 @@ pub struct TickJob {
     pub(crate) aim_in: Arc<Vec<Vec2>>,
     pub(crate) imposed_in: Arc<Vec<Vec2>>,
     pub(crate) stood_in: Arc<Vec<bool>>,
+    pub(crate) bay_in: Arc<Vec<Vec2>>,
     pub(crate) quarry_in: Arc<Vec<u32>>,
     // Read only to pack the render snapshot.
     pub(crate) pos_prev_in: Arc<Vec<Vec3>>,
@@ -174,6 +178,7 @@ pub struct TickJob {
     pub(crate) aim: Vec<Vec2>,
     pub(crate) imposed: Vec<Vec2>,
     pub(crate) stood: Vec<bool>,
+    pub(crate) bay: Vec<Vec2>,
     pub(crate) quarry: Vec<u32>,
     // Per-regiment command snapshot, taken at prep.
     pub(crate) orders: Vec<Option<Vec2>>,
@@ -198,6 +203,10 @@ pub struct TickJob {
     /// Per regiment: an archer regiment standing on the wall
     /// (`wall_archers`): its men with their bows keep their places.
     pub(crate) wall_archers: Vec<bool>,
+    /// Per regiment: the drum the regiment it is ordered to attack holds
+    /// (garrison.rs `Garrison`), `u16::MAX` for none: its men go in by
+    /// the drum's door and up its stair to the men there.
+    pub(crate) assault: Vec<u16>,
     pub(crate) threat: Vec<Vec2>,
     pub(crate) form_face: Vec<Vec2>,
     pub(crate) wall: Vec<u8>,
@@ -230,6 +239,10 @@ pub struct TickJob {
     /// Per archer regiment: the enemy blocks its men search in, nearest
     /// first; empty when its bows have a plain target or none.
     pub(crate) search_blocks: Vec<Vec<u32>>,
+    /// Per archer regiment with fire at will on: the other enemy blocks in
+    /// range not in melee, nearest first, each with its drift, which a man
+    /// who finds no man of his regiment's target he can hit may shoot.
+    pub(crate) other_blocks: Vec<Vec<(u32, Vec2)>>,
     /// Per regiment: why its men take their knives out (archers only).
     pub(crate) sidearm: Vec<Sidearm>,
     /// Per regiment: what its last look at the field found (archers
@@ -320,6 +333,7 @@ impl TickJob {
         self.kind = Default::default();
         self.group = Default::default();
         self.home = Default::default();
+        self.place = Default::default();
         self.vel_in = Default::default();
         self.yaw_in = Default::default();
         self.yaw_prev_in = Default::default();
@@ -338,6 +352,7 @@ impl TickJob {
         self.aim_in = Default::default();
         self.imposed_in = Default::default();
         self.stood_in = Default::default();
+        self.bay_in = Default::default();
         self.quarry_in = Default::default();
         self.pos_prev_in = Default::default();
         self.color_in = Default::default();
@@ -378,6 +393,8 @@ struct FireSolutions {
     searched: Vec<bool>,
     /// Per archer regiment: the blocks its men search in.
     search_blocks: Vec<Vec<u32>>,
+    /// Per archer regiment: the other blocks its men may shoot at.
+    other_blocks: Vec<Vec<(u32, Vec2)>>,
     /// Per regiment under search: the shooters' blocks near it.
     clear_blocks: Vec<Vec<ClearBlock>>,
     /// Friendly formed blocks per team with a clearance ceiling,
@@ -459,11 +476,20 @@ pub(crate) fn prepare_tick(
     job.targeted = fire.targeted;
     job.searched = fire.searched;
     job.search_blocks = fire.search_blocks;
+    job.other_blocks = fire.other_blocks;
     job.clear_blocks = fire.clear_blocks;
     job.blocks = fire.blocks;
     let last = std::mem::take(&mut job.sidearm);
     job.sidearm = sidearm_reasons(groups, tracks, terrain, &last, tick);
     job.wall_archers = on_wall;
+    job.assault = groups
+        .list
+        .iter()
+        .map(|gd| match gd.order {
+            Some(crate::orders::Order::Attack(t)) => groups.list.get(t as usize).and_then(|td| td.garrison.as_ref()).map_or(u16::MAX, |h| h.drum),
+            _ => u16::MAX,
+        })
+        .collect();
     job.field.size_to(terrain.min(), terrain.max());
     let t5 = std::time::Instant::now();
     log_prep([t1 - t0, t2 - t1, t2b - t2, t3 - t2b, t4 - t3, t5 - t4, t5 - t0]);
@@ -509,6 +535,7 @@ fn share_columns(job: &mut TickJob, units: &Units) {
     job.kind = units.kind.share();
     job.group = units.group.share();
     job.home = units.home.share();
+    job.place = units.place.share();
     job.vel_in = units.vel.share();
     job.yaw_in = units.yaw.share();
     job.yaw_prev_in = units.yaw_prev.share();
@@ -527,6 +554,7 @@ fn share_columns(job: &mut TickJob, units: &Units) {
     job.aim_in = units.aim.share();
     job.imposed_in = units.imposed.share();
     job.stood_in = units.stood.share();
+    job.bay_in = units.bay.share();
     job.quarry_in = units.quarry.share();
     job.pos_prev_in = units.pos_prev.share();
     job.color_in = units.color.share();
@@ -555,6 +583,7 @@ fn share_columns(job: &mut TickJob, units: &Units) {
     fit(&mut job.aim, n);
     fit(&mut job.imposed, n);
     fit(&mut job.stood, n);
+    fit(&mut job.bay, n);
     fit(&mut job.quarry, n);
 }
 
@@ -1523,13 +1552,15 @@ fn archer_fire_solutions(
     // on the move).
     let gl: &Groups = &*groups;
     let mut search_blocks: Vec<Vec<u32>> = vec![Vec::new(); n_groups];
+    let mut other_blocks: Vec<Vec<(u32, Vec2)>> = vec![Vec::new(); n_groups];
     // A block whose clear men the last run listed, and found none.
     let dry = |b: u32| {
         let b = b as usize;
         last_searched.get(b).copied().unwrap_or(false) && clear_members.get(b).is_none_or(|m| m.is_empty())
     };
     let shoot_at: Vec<Option<ShootAt>> = (0..n_groups)
-        .map(|g| bows_target(gl, g, tracks, terrain, on_wall[g], &dry, &mut scans[g], &mut search_blocks[g], tick))
+        .zip(other_blocks.iter_mut())
+        .map(|(g, others)| bows_target(gl, g, tracks, terrain, on_wall[g], &dry, &mut scans[g], &mut search_blocks[g], others, tick))
         .collect();
     // The card's firing mark: a fire solution, arrows to spend on it and,
     // in a search, clear men to shoot (the lists of the last tick run).
@@ -1542,7 +1573,7 @@ fn archer_fire_solutions(
         });
         groups.list[g].firing = has_men && groups.list[g].ammo_left > 0;
     }
-    let (targeted, searched) = under_fire(&shoot_at, &search_blocks, n_groups);
+    let (targeted, searched) = under_fire(&shoot_at, &search_blocks, &other_blocks, n_groups);
     let clear_blocks = clear_blocks_near(groups, terrain, &searched, kept_clear_blocks, tick);
     let blocks = loft_blocks(groups, terrain);
 
@@ -1551,6 +1582,7 @@ fn archer_fire_solutions(
         targeted,
         searched,
         search_blocks,
+        other_blocks,
         clear_blocks,
         blocks,
     }
@@ -1677,6 +1709,7 @@ fn bows_target(
     dry: &impl Fn(u32) -> bool,
     scan: &mut ArcherScan,
     search_in: &mut Vec<u32>,
+    others: &mut Vec<(u32, Vec2)>,
     tick: u32,
 ) -> Option<ShootAt> {
     let n_groups = gl.list.len();
@@ -1711,6 +1744,7 @@ fn bows_target(
         let skip = if !window.is_empty() && window.iter().all(|&b| dry(b)) { scan.skip + window.len() } else { scan.skip };
         let mut danger: Option<(f32, usize)> = None;
         let mut best_free: Option<(f32, usize)> = None;
+        let mut free: Vec<(f32, usize)> = Vec::new();
         let mut busy: Vec<(f32, usize)> = Vec::new();
         for e in 0..n_groups {
             if !live(e) {
@@ -1730,11 +1764,15 @@ fn bows_target(
             }
             if eg.engaged {
                 busy.push((gap, e));
-            } else if best_free.is_none_or(|(bg, _)| gap < bg) {
-                best_free = Some((gap, e));
+            } else {
+                free.push((gap, e));
+                if best_free.is_none_or(|(bg, _)| gap < bg) {
+                    best_free = Some((gap, e));
+                }
             }
         }
-        *scan = ArcherScan { tick, danger, best_free, busy, skip, window };
+        free.sort_by(|a, b| a.0.total_cmp(&b.0));
+        *scan = ArcherScan { tick, danger, best_free, free, busy, skip, window };
     }
     let danger = scan.danger.filter(|&(_, e)| live(e));
     let best_free = scan.best_free.filter(|&(_, e)| live(e));
@@ -1804,6 +1842,12 @@ fn bows_target(
     // The blocks in melee it searches now, for its next look.
     scan.skip = if from_busy { skip } else { 0 };
     scan.window = if from_busy { search_in.clone() } else { Vec::new() };
+    // With fire at will on, the other blocks in range not in melee, for a
+    // man who finds no man of these he can hit (soldier/fight.rs
+    // `pick_quarry`).
+    if gd.fire_at_will {
+        others.extend(scan.free.iter().filter(|&&(_, e)| e != t && live(e)).map(|&(_, e)| (e as u32, vel(e))));
+    }
     let tg = &gl.list[t];
     Some(ShootAt {
         c: tg.centroid,
@@ -1816,7 +1860,12 @@ fn bows_target(
 
 /// The regiments under fire this tick, and those under search.
 #[inline]
-fn under_fire(shoot_at: &[Option<ShootAt>], search_blocks: &[Vec<u32>], n_groups: usize) -> (Vec<bool>, Vec<bool>) {
+fn under_fire(
+    shoot_at: &[Option<ShootAt>],
+    search_blocks: &[Vec<u32>],
+    other_blocks: &[Vec<(u32, Vec2)>],
+    n_groups: usize,
+) -> (Vec<bool>, Vec<bool>) {
     // Regiments under fire this tick, and those under search. The job
     // lists their living members (`target_members`, built on the worker
     // from its shared columns) and the searched ones' clear members
@@ -1827,6 +1876,9 @@ fn under_fire(shoot_at: &[Option<ShootAt>], search_blocks: &[Vec<u32>], n_groups
     for (g, s) in shoot_at.iter().enumerate() {
         let Some(s) = s else { continue };
         targeted[s.t] = true;
+        for &(b, _) in &other_blocks[g] {
+            targeted[b as usize] = true;
+        }
         if s.search {
             for &b in &search_blocks[g] {
                 targeted[b as usize] = true;
@@ -1884,12 +1936,7 @@ fn clear_blocks_near(
                 })
                 .map(|fg| ClearBlock {
                     rect: crate::formation::block_rect(fg),
-                    level: levels.then(|| {
-                        (
-                            terrain.height_at(fg.centroid.x, fg.centroid.y),
-                            crate::unit_types::half_height(fg.kind as usize),
-                        )
-                    }),
+                    level: levels.then(|| (block_floor(terrain, fg), crate::unit_types::half_height(fg.kind as usize))),
                 })
                 .collect()
         })
@@ -1901,7 +1948,8 @@ fn clear_blocks_near(
 #[inline]
 fn loft_blocks(groups: &Groups, terrain: &Terrain) -> [Vec<crate::arrows::LoftBlock>; 2] {
     // Friendly blocks per team for the loft-over-friendlies check
-    // (arrows.rs `flat_clears`): every live formed regiment as the ground
+    // (arrows.rs `flat_clears`), and the enemy's for a blind shot's aim
+    // (soldier/fight.rs `loose`): every live formed regiment as the ground
     // its men's bodies take up (its outer places and a body's hit radius
     // past them), the ground under its centroid, its men's height and its
     // rank pitch. A shooter's own regiment is in here too: that is what
@@ -1911,51 +1959,67 @@ fn loft_blocks(groups: &Groups, terrain: &Terrain) -> [Vec<crate::arrows::LoftBl
         groups
             .list
             .iter()
-            .filter(|g| g.team == tm && g.count > 0 && !g.state.is_broken())
-            .map(|g| crate::arrows::LoftBlock {
+            .enumerate()
+            .filter(|(_, g)| g.team == tm && g.count > 0 && !g.state.is_broken())
+            .map(|(k, g)| crate::arrows::LoftBlock {
                 rect: crate::formation::block_rect_with(g, g.centroid, crate::arrows::HIT_RADIUS),
-                floor: terrain.height_at(g.centroid.x, g.centroid.y),
+                floor: block_floor(terrain, g),
                 head: 2.0 * crate::unit_types::half_height(g.kind as usize),
                 rank: crate::formation::grid(g).2.y,
+                group: k as u32,
             })
             .collect()
     })
 }
 
-/// How far a shaft aimed at a man can come down from him: the corner of
-/// the aim's scatter box, plus the ground a shaft falling at 45 degrees
-/// covers while it crosses the strike band (arrows.rs). A man with no
-/// man of the shooters' side within it is one a shaft can be aimed at
-/// without landing on a friend of the shooter.
+/// How far a shaft aimed at a man he sees whole can come down from him:
+/// the bow's widest miss (`missile::AIM_ERR`) at the farthest a man
+/// shoots (`bow_reach`), across and along the line, plus the ground a
+/// shaft falling at 45 degrees covers while it crosses the strike band
+/// (arrows.rs). A man with no man of the shooters' side within it is one
+/// a shaft can be aimed at without landing on a friend of the shooter.
 pub(crate) fn clear_reach() -> f32 {
-    crate::unit_types::missile::AIM_SPREAD * std::f32::consts::SQRT_2
+    crate::unit_types::missile::AIM_ERR
+        * crate::unit_types::bow_reach(crate::unit_types::KIND_ARCHER)
+        * std::f32::consts::SQRT_2
         + crate::unit_types::tallest()
         + crate::arrows::STRIKE_MARGIN
 }
 
-/// Whether enemy block `e` stands on the level of archer block `a` where
-/// it comes nearest them: the ground at `e`'s point nearest `a` within a
-/// standing man's height of the ground under `a`'s men (`levels_apart`).
-/// `a`'s level is the ground under its men's centroid, since a block on
-/// the walk is drawn deeper than the walk's 6 m and its edge lies over the
-/// parapet or the air past the wall's face. `e`'s point is read where it
-/// is a floor a man stands on, else (a wall's face, a drum, a parapet,
-/// which a block pressed against the wall reaches into) the ground under
-/// `e`'s centroid answers. On a map with no blocked ground there is one
-/// level, and nothing is read. Up to three height reads per pair within
-/// the knife distance.
+/// The floor a block stands on: on a map with the wall the mean height of
+/// its men's feet (`GroupData::floor`), so a block on a drum's roof or in
+/// its room is on its own floor; on the other maps, which have one floor
+/// everywhere, the ground under its centroid.
+fn block_floor(terrain: &Terrain, g: &GroupData) -> f32 {
+    if terrain.fine().is_some() { g.floor } else { terrain.height_at(g.centroid.x, g.centroid.y) }
+}
+
+/// Whether enemy block `e` stands on the level of archer block `a`: its
+/// floor within a standing man's height of `a`'s (`levels_apart`). On a
+/// map with the wall each block's floor is its men's feet
+/// (`block_floor`). On the other maps with blocked ground `a`'s is the
+/// ground under its men's centroid, and `e`'s the ground at its point
+/// nearest `a` where that is a floor a man stands on, else (a cliff's
+/// face, which a block pressed against it reaches into) the ground under
+/// its centroid. On a map with no blocked ground there is one level, and
+/// nothing is read. Up to three height reads per pair within the knife
+/// distance.
 fn on_level_of(terrain: &Terrain, a: &GroupData, e: &GroupData) -> bool {
     if !terrain.kind.has_blocked_ground() {
         return true;
     }
-    let (ra, re) = (crate::formation::block_rect(a), crate::formation::block_rect(e));
-    let q = re.closest(ra.closest(re.centre));
-    let floor_e = if terrain.blocked_at(q.x, q.y) {
-        terrain.height_at(e.centroid.x, e.centroid.y)
+    let (floor_e, floor_a) = if terrain.fine().is_some() {
+        (e.floor, a.floor)
     } else {
-        terrain.height_at(q.x, q.y)
+        let (ra, re) = (crate::formation::block_rect(a), crate::formation::block_rect(e));
+        let q = re.closest(ra.closest(re.centre));
+        let floor_e = if terrain.blocked_at(q.x, q.y) {
+            terrain.height_at(e.centroid.x, e.centroid.y)
+        } else {
+            terrain.height_at(q.x, q.y)
+        };
+        (floor_e, terrain.height_at(a.centroid.x, a.centroid.y))
     };
-    let floor_a = terrain.height_at(a.centroid.x, a.centroid.y);
     let half = |gd: &GroupData| crate::unit_types::half_height(gd.kind as usize);
     !crate::sim::soldier::levels_apart(floor_e - floor_a, half(a), half(e))
 }
@@ -2245,20 +2309,25 @@ mod tests {
     fn the_knife_counts_an_enemy_on_the_walk_not_one_at_its_foot() {
         let terrain = build_terrain(MapKind::WallDebug);
         let z = crate::town_layout::WALL_Z;
-        let archers = holder(Vec2::new(120.0, z), Vec2::new(120.0, z));
+        let mut archers = holder(Vec2::new(120.0, z), Vec2::new(120.0, z));
+        archers.floor = terrain.height_at(120.0, z);
         let enemy = |at: Vec2, men: usize, files: u32| {
             let mut e = GroupData::new(1, crate::unit_types::KIND_HEAVY, at, men);
             e.shape = FormShape::Rect;
             e.files = files;
             e.facing = facing_of(-Vec2::Y);
             e.centroid = at;
+            // Its men stand on the ground at its centre, below the wall's
+            // face where a block pressed against it reaches into the wall.
+            e.floor = terrain.ground_at(at.x, at.y);
             e
         };
         for foot in [z + 18.0, z + 13.0, z + 11.0] {
             let e = enemy(Vec2::new(120.0, foot), 300, 26);
             assert!(!on_level_of(&terrain, &archers, &e), "an enemy about z = {foot} at the foot counts");
         }
-        let e = enemy(Vec2::new(100.0, z), 20, 10);
+        let mut e = enemy(Vec2::new(100.0, z), 20, 10);
+        e.floor = terrain.height_at(100.0, z);
         assert!(on_level_of(&terrain, &archers, &e), "an enemy on the walk does not count");
     }
 
@@ -2269,7 +2338,8 @@ mod tests {
     fn a_block_on_the_wall_is_not_near_a_man_at_its_foot() {
         let terrain = build_terrain(MapKind::WallDebug);
         let z = crate::town_layout::WALL_Z;
-        let archers = holder(Vec2::new(120.0, z), Vec2::new(120.0, z));
+        let mut archers = holder(Vec2::new(120.0, z), Vec2::new(120.0, z));
+        archers.floor = terrain.height_at(120.0, z);
         let mut e = GroupData::new(1, crate::unit_types::KIND_HEAVY, Vec2::new(120.0, z + 15.0), 300);
         e.shape = FormShape::Rect;
         e.files = 26;
@@ -2280,6 +2350,8 @@ mod tests {
         friend.files = 20;
         friend.facing = facing_of(-Vec2::Y);
         friend.centroid = Vec2::new(120.0, z + 32.0);
+        e.floor = terrain.height_at(120.0, z + 15.0);
+        friend.floor = terrain.height_at(120.0, z + 32.0);
         let groups = Groups { list: vec![archers, e, friend] };
         let near = clear_blocks_near(&groups, &terrain, &[false, true, false], Vec::new(), 0);
         assert_eq!(near[1].len(), 2, "both blocks of the shooters' side are within reach on the map");

@@ -357,9 +357,11 @@ pub fn closed_rect_at(gd: &GroupData, centre: Vec2) -> BlockRect {
 /// A regiment holding its ground, the kind that opens for a friend
 /// passing through: no order to go anywhere (none, or archers standing
 /// off their target or holding before a block), not in a fight and not
-/// broken.
+/// broken. A regiment holding a drum tower is no block: its men stand at
+/// the drum's places, and none of them can step aside for a friend.
 pub fn holds_ground(gd: &GroupData) -> bool {
     (gd.order.is_none() || gd.standoff || gd.skirmish_hold.is_some())
+        && gd.garrison.is_none()
         && !gd.engaged
         && gd.melee_ticks == 0
         && !gd.state.is_broken()
@@ -488,6 +490,12 @@ pub fn assign_slots(units: &mut Units, g: u32, gd: &mut GroupData) -> Vec<u32> {
     if n == 0 {
         return Vec::new();
     }
+    // A regiment in a tower stands at its places there (garrison.rs).
+    if gd.garrison.is_some() {
+        gd.count_at_reform = n;
+        gd.reform = false;
+        return members.into_iter().map(|m| m.0).collect();
+    }
 
     match gd.shape {
         FormShape::Blob => {
@@ -561,14 +569,32 @@ pub fn assign_slots(units: &mut Units, g: u32, gd: &mut GroupData) -> Vec<u32> {
             for row in members.chunks_mut(files) {
                 row.sort_unstable_by(|a, b| a.2.total_cmp(&b.2));
             }
+            // A lane block's places are about the point it goes to.
+            let at = match gd.order {
+                Some(crate::orders::Order::Move(p)) => p,
+                _ => gd.anchor,
+            };
             for (m, slot) in members.iter().zip(&slots) {
-                units.home[m.0 as usize] = right * slot.x + fwd * slot.y;
+                units.home[m.0 as usize] = if gd.lane { lane_home(at, right, fwd, *slot) } else { right * slot.x + fwd * slot.y };
             }
         }
     }
     gd.count_at_reform = n;
     gd.reform = false;
     members.into_iter().map(|m| m.0).collect()
+}
+
+/// A lane block's place at `slot` (its grid's offset, `slot_offsets`)
+/// about `anchor`, facing `fwd` with `right` along its ranks: where the
+/// ranks run along the walk, the place skips every drum's stretch between
+/// it and the anchor (town_layout.rs `lane_skip`), so a run laid across a
+/// drum stands on both sides of it.
+pub fn lane_home(anchor: Vec2, right: Vec2, fwd: Vec2, slot: Vec2) -> Vec2 {
+    let off = right * slot.x + fwd * slot.y;
+    if right.y.abs() > 1e-3 {
+        return off;
+    }
+    Vec2::new(crate::town_layout::lane_skip(anchor.x, off.x), off.y)
 }
 
 /// Axis-aligned half extents of a regiment block at `facing`: the
@@ -766,14 +792,20 @@ pub fn snap_to_slots(
     g: u32,
     gd: &mut GroupData,
 ) {
+    // A block placed on the wall's walk stands in the lane's places, which
+    // skip the drums and go on past them, as a lane order's do.
+    if terrain.kind.has_wall() && gd.garrison.is_none() {
+        gd.lane = stands_on_lane(gd, &crate::town_layout::walk_lane(terrain.body_radius()));
+    }
     for i in assign_slots(units, g, gd) {
         let i = i as usize;
         // Off blocked ground (a block deployed over a wall's foot): a man
-        // whose centre is on a blocked vertex could never move again.
+        // whose centre is on a blocked vertex could never move again. One
+        // whose place is in stone stands on the block's own floor.
         let p = gd.anchor + units.home[i];
-        let p = terrain.nearest_open(p, 12.0).unwrap_or(p);
+        let p = terrain.nearest_on_floor(p, gd.anchor, 12.0).unwrap_or(p);
         let hh = crate::unit_types::half_height(units.kind[i] as usize);
-        let pos = Vec3::new(p.x, terrain.height_at(p.x, p.y) + hh, p.y);
+        let pos = Vec3::new(p.x, terrain.place_height(p.x, p.y) + hh, p.y);
         units.pos[i] = pos;
         units.pos_prev[i] = pos;
         units.vel[i] = Vec3::ZERO;
@@ -1065,6 +1097,11 @@ fn toggle_archers(cmd: FormCmd, picked: Vec<usize>, groups: &mut Groups) {
 fn apply_reforms(mut units: ResMut<Units>, mut groups: ResMut<Groups>, mut tick: Local<u32>) {
     let _tick_log = crate::frame_log::tick::time(crate::frame_log::tick::Part::Reforms);
     *tick = tick.wrapping_add(1);
+    reform_regiments(&mut units, &mut groups, *tick);
+}
+
+/// One tick of `apply_reforms`, the `tick`th.
+pub(crate) fn reform_regiments(units: &mut Units, groups: &mut Groups, tick: u32) {
     for g in 0..groups.list.len() {
         let gd = &mut groups.list[g];
         // An open regiment that gets an order, fights or breaks closes at
@@ -1084,7 +1121,7 @@ fn apply_reforms(mut units: ResMut<Units>, mut groups: ResMut<Groups>, mut tick:
             && gd.shape == FormShape::Rect
             && !gd.engaged
             && gd.lane_fill.is_none()
-            && (*tick).wrapping_add(g as u32).is_multiple_of(CLOSE_RANKS_PERIOD)
+            && tick.wrapping_add(g as u32).is_multiple_of(CLOSE_RANKS_PERIOD)
         {
             let lost = gd.count_at_reform.saturating_sub(gd.count);
             if lost >= 8.max((gd.count_at_reform as f32 * CLOSE_RANKS_FRAC) as usize) {
@@ -1099,7 +1136,7 @@ fn apply_reforms(mut units: ResMut<Units>, mut groups: ResMut<Groups>, mut tick:
         }
         if do_reform {
             let gd = &mut groups.list[g];
-            assign_slots(&mut units, g as u32, gd);
+            assign_slots(units, g as u32, gd);
         }
     }
 }
@@ -1111,6 +1148,7 @@ pub(crate) fn stands_on_lane(gd: &GroupData, lane: &crate::town_layout::Lane) ->
     gd.count > 0
         && gd.shape == FormShape::Rect
         && !gd.state.is_broken()
+        && gd.garrison.is_none()
         && match gd.order {
             Some(crate::orders::Order::Move(p)) => lane.contains(p),
             Some(crate::orders::Order::Attack(_)) => gd.lane && lane.contains(gd.centroid),
@@ -1127,23 +1165,48 @@ pub(crate) fn stands_on_lane(gd: &GroupData, lane: &crate::town_layout::Lane) ->
 /// places, so nobody has to pass anybody along a walk too narrow to
 /// pass on. Every tick the men of a regiment whose block is the lane's
 /// who stand on the lane then share out the places they hold by the
-/// order they stand in (`deal_lane_places`). One test per man still on
+/// order they stand in (`deal_lane_places`), until every living man of
+/// it stands on his place (`GroupData::lane_settled`): from then on each
+/// keeps his, and a man pushed off it walks back to it, until its order's
+/// point, its files or its living men change. One test per man still on
 /// his way, one pass over the men and one sort of each regiment's men on
-/// the lane per tick; a new order or a fight ends the arrivals.
+/// the lane per tick; a new order or a fight ends the arrivals. First the
+/// garrisons' dead are replaced from their reserves (garrison.rs `refill`).
 fn fill_lane_slots(mut units: ResMut<Units>, mut groups: ResMut<Groups>, terrain: Res<crate::terrain::Terrain>) {
     if !terrain.kind.has_wall() {
         return;
     }
     let lane = crate::town_layout::walk_lane(terrain.body_radius());
+    crate::garrison::refill(&mut units, &mut groups);
     for g in 0..groups.list.len() {
         let gd = &mut groups.list[g];
         // Every order comes through here, whoever gave it, so a regiment
-        // sent off the lane dresses back to its field pitch.
+        // sent off the lane dresses back to its field pitch, and one that
+        // comes onto it with no placement of its own (a march there) is
+        // laid as a click there lays it, its ranks in the walk's free rows
+        // (orders.rs `lane_fit`).
         let on = stands_on_lane(gd, &lane);
         if on != gd.lane {
+            if on {
+                let at = match gd.order {
+                    Some(crate::orders::Order::Move(p)) => p,
+                    _ => gd.anchor,
+                };
+                if let Some((anchor, files)) = crate::orders::lane_fit(&groups, &lane, g, at) {
+                    let gd = &mut groups.list[g];
+                    gd.files = files;
+                    gd.facing = lane.facing();
+                    match gd.order {
+                        Some(crate::orders::Order::Move(_)) => gd.order = Some(crate::orders::Order::Move(anchor)),
+                        _ => gd.anchor = anchor,
+                    }
+                }
+            }
+            let gd = &mut groups.list[g];
             gd.lane = on;
             gd.reform = true;
         }
+        let gd = &mut groups.list[g];
         if gd.lane_fill.is_none() {
             continue;
         }
@@ -1225,24 +1288,51 @@ fn fill_lane_slots(mut units: ResMut<Units>, mut groups: ResMut<Groups>, terrain
     if !dealing.contains(&true) {
         return;
     }
+    let towers = terrain.fine().map_or(&[][..], |f| f.towers());
+    let point = |gd: &GroupData| match gd.order {
+        Some(crate::orders::Order::Move(p)) => p,
+        _ => gd.anchor,
+    };
+    // Its living men, and how many of them stand on their places (an
+    // archer stepping to a battlement's gap beside his stands at his).
+    let mut alive = vec![(0usize, 0usize); groups.list.len()];
     let mut on_lane: Vec<Vec<usize>> = vec![Vec::new(); groups.list.len()];
     for i in 0..units.len() {
         let g = units.group[i] as usize;
-        if g < dealing.len()
-            && dealing[g]
-            && units.death_t[i] == 0
-            && lane.contains(Vec2::new(units.pos[i].x, units.pos[i].z))
-        {
-            on_lane[g].push(i);
+        if g < dealing.len() && dealing[g] && units.death_t[i] == 0 {
+            let at = point(&groups.list[g]);
+            let stands = if !units.bay[i].x.is_nan() { at + units.home[i] } else { units.pos[i].xz() };
+            alive[g].0 += 1;
+            alive[g].1 += usize::from(stands.distance_squared(at + units.home[i]) < crate::sim::soldier::HOLD_DEADZONE * crate::sim::soldier::HOLD_DEADZONE);
+            if lane.contains(Vec2::new(units.pos[i].x, units.pos[i].z)) {
+                on_lane[g].push(i);
+            }
         }
     }
     for (g, men) in on_lane.iter_mut().enumerate() {
-        if men.len() < 2 {
+        if !dealing[g] {
+            // A re-dress lays its places anew.
+            if groups.list[g].reform {
+                groups.list[g].lane_settled = None;
+            }
             continue;
         }
         let gd = &mut groups.list[g];
+        let key = (point(gd), alive[g].0, gd.files);
+        if gd.lane_settled == Some(key) {
+            continue;
+        }
+        gd.lane_settled = None;
+        if alive[g].1 == alive[g].0 {
+            gd.lane_settled = Some(key);
+            info!("regiment {g}: all {} men stand on their places on the walk; each keeps his", alive[g].0);
+            continue;
+        }
+        if men.len() < 2 {
+            continue;
+        }
         let files = (gd.files.max(1) as usize).min(gd.count.max(1));
-        if deal_lane_places(&mut units, men, pitch_of(gd).x, files) {
+        if deal_lane_places(&mut units, men, key.0, pitch_of(gd).x, files, towers) {
             gd.slots_dealt = gd.slots_dealt.wrapping_add(1);
         }
     }
@@ -1260,30 +1350,79 @@ fn fill_lane_slots(mut units: ResMut<Units>, mut groups: ResMut<Groups>, terrain
 /// by side hold places side by side, a man who lags takes a nearer place
 /// than the men ahead of him, and a man beside an empty place farther on
 /// takes it. The files hold fixed numbers of places, so the same men
-/// fall into each file whichever end the count starts from. Whether any
+/// fall into each file whichever end the count starts from. An archer at
+/// a battlement's gap beside his place, stepping to it or back from it
+/// (units.rs `bay`), stands in this order at his place, which stays his: the step
+/// to the gap and back is no move along the lane. `at` is the regiment's
+/// point. A man inside one of the drums `towers` walking to the side of
+/// it his place is on keeps his place when the order would give him one
+/// on the other side, and the others are dealt round it: a hall is no
+/// walk, and men passing him in it both ways moved his rank across the
+/// boundary between the two sides with each passing, so he was turned
+/// round again and again. A man walking the other way, or standing, is
+/// dealt as anyone (the men carried past their places into a hall take
+/// the places beyond it, and the men behind the nearer ones). Whether any
 /// place changed hands.
-fn deal_lane_places(units: &mut Units, men: &mut [usize], pitch_x: f32, files: usize) -> bool {
+fn deal_lane_places(units: &mut Units, men: &mut [usize], at: Vec2, pitch_x: f32, files: usize, towers: &[crate::town_layout::DrumTower]) -> bool {
+    let side = |t: &crate::town_layout::DrumTower, h: Vec2| at.x + h.x > t.centre.x;
+    let stepping = 0.5 * crate::sim::soldier::STEP_PACE;
+    let mut kept: Vec<usize> = Vec::new();
+    loop {
+        let mut dealing: Vec<usize> = men.iter().copied().filter(|i| !kept.contains(i)).collect();
+        let deal = lane_order(units, &mut dealing, at, pitch_x, files);
+        // A man in a drum's hall walking to the side his place is on, whom
+        // the order would give a place on the other side.
+        let turned: Vec<usize> = deal
+            .iter()
+            .filter(|&&(i, h)| {
+                let p = units.pos[i].xz();
+                let v = units.vel[i].x;
+                v.abs() > stepping
+                    && towers.iter().find(|t| t.holds(p)).is_some_and(|t| {
+                        let held = side(t, units.home[i]);
+                        side(t, h) != held && (v > 0.0) == held
+                    })
+            })
+            .map(|&(i, _)| i)
+            .collect();
+        if turned.is_empty() {
+            let mut dealt = false;
+            for (i, h) in deal {
+                if units.home[i] != h {
+                    units.home[i] = h;
+                    dealt = true;
+                }
+            }
+            return dealt;
+        }
+        kept.extend(turned);
+    }
+}
+
+/// The places `men` hold, dealt by the order they stand in
+/// (`deal_lane_places`): each man with the place he gets.
+fn lane_order(units: &Units, men: &mut [usize], at: Vec2, pitch_x: f32, files: usize) -> Vec<(usize, Vec2)> {
+    let anchor_x = at.x;
     let full = (files.max(1) - 1) as f32 * 0.5;
-    let file_of = |h: Vec2| (h.x / pitch_x + full).round() as i32;
+    // The file by the lane's measure from the anchor, the drums the
+    // places skip left out (town_layout.rs `lane_u`).
+    let ua = crate::town_layout::lane_u(anchor_x);
+    let file_of = |h: Vec2| ((crate::town_layout::lane_u(anchor_x + h.x) - ua) / pitch_x + full).round() as i32;
     let mut places: Vec<Vec2> = men.iter().map(|&i| units.home[i]).collect();
     places.sort_unstable_by(|a, b| file_of(*a).cmp(&file_of(*b)).then(a.y.total_cmp(&b.y)));
-    men.sort_unstable_by(|&a, &b| units.pos[a].x.total_cmp(&units.pos[b].x));
-    let mut dealt = false;
+    let stands = |i: usize| if !units.bay[i].x.is_nan() { at + units.home[i] } else { units.pos[i].xz() };
+    men.sort_unstable_by(|&a, &b| stands(a).x.total_cmp(&stands(b).x));
+    let mut out = Vec::with_capacity(men.len());
     let mut k = 0;
     while k < places.len() {
         let f = file_of(places[k]);
         let end = k + places[k..].iter().take_while(|h| file_of(**h) == f).count();
         let file_men = &mut men[k..end];
-        file_men.sort_unstable_by(|&a, &b| units.pos[a].z.total_cmp(&units.pos[b].z));
-        for (&i, &h) in file_men.iter().zip(&places[k..end]) {
-            if units.home[i] != h {
-                units.home[i] = h;
-                dealt = true;
-            }
-        }
+        file_men.sort_unstable_by(|&a, &b| stands(a).y.total_cmp(&stands(b).y));
+        out.extend(file_men.iter().zip(&places[k..end]).map(|(&i, &h)| (i, h)));
         k = end;
     }
-    dealt
+    out
 }
 
 #[cfg(test)]
@@ -1291,7 +1430,9 @@ mod tests {
     use super::*;
 
     /// A regiment of archers on the walk at `at`, man k holding `homes[k]`
-    /// and standing at `stands[k]` (offsets from `at`).
+    /// and standing at `stands[k]` (offsets from `at`). The tests stand it
+    /// at x = 60, on the curtain between the gatehouse and the tower at
+    /// x = 80, where no drum's stretch interrupts the lane.
     fn on_walk(at: Vec2, homes: &[Vec2], stands: &[Vec2]) -> Units {
         let terrain = crate::terrain::build_terrain(crate::terrain::MapKind::WallDebug);
         let mut units = Units::default();
@@ -1312,14 +1453,14 @@ mod tests {
     /// at.
     #[test]
     fn men_on_a_lane_take_the_places_in_the_order_they_stand() {
-        let at = Vec2::new(80.0, crate::town_layout::WALL_Z);
+        let at = Vec2::new(60.0, crate::town_layout::WALL_Z);
         let pitch = lane_pitch(FormSpacing::Normal, crate::unit_types::KIND_ARCHER);
         let stagger = lane_stagger(FormSpacing::Normal, crate::unit_types::KIND_ARCHER);
         for (n, files, stagger) in [(24, 4, stagger), (22, 4, stagger), (22, 4, 0.0), (21, 6, 0.0)] {
             let slots = slot_offsets(n, files, pitch, stagger);
             let mut units = on_walk(at, &slots, &slots);
             let mut men: Vec<usize> = (0..n).collect();
-            assert!(!deal_lane_places(&mut units, &mut men, pitch.x, files), "{n} in {files} files on their places");
+            assert!(!deal_lane_places(&mut units, &mut men, at, pitch.x, files, &[]), "{n} in {files} files on their places");
             assert!((0..n).all(|k| units.home[k] == slots[k]));
         }
         // Files run along the ranks: in 4 files, man 1 stands in the front
@@ -1329,7 +1470,7 @@ mod tests {
         homes.swap(1, 9);
         let mut units = on_walk(at, &homes, &slots);
         let mut men: Vec<usize> = (0..24).collect();
-        assert!(deal_lane_places(&mut units, &mut men, pitch.x, 4));
+        assert!(deal_lane_places(&mut units, &mut men, at, pitch.x, 4, &[]));
         assert!((0..24).all(|k| units.home[k] == slots[k]), "each takes the place he stands at");
     }
 
@@ -1338,7 +1479,7 @@ mod tests {
     /// and he the nearest.
     #[test]
     fn a_man_who_lags_takes_a_nearer_place() {
-        let at = Vec2::new(80.0, crate::town_layout::WALL_Z);
+        let at = Vec2::new(60.0, crate::town_layout::WALL_Z);
         let pitch = lane_pitch(FormSpacing::Normal, crate::unit_types::KIND_ARCHER);
         let slots = slot_offsets(4, 4, pitch, 0.0);
         // Man 0 holds the farthest place and stands a file behind the
@@ -1347,8 +1488,52 @@ mod tests {
         let stands = [slots[0] - Vec2::new(pitch.x, 0.0), slots[0], slots[1], slots[2]];
         let mut units = on_walk(at, &homes, &stands);
         let mut men: Vec<usize> = (0..4).collect();
-        assert!(deal_lane_places(&mut units, &mut men, pitch.x, 4));
+        assert!(deal_lane_places(&mut units, &mut men, at, pitch.x, 4, &[]));
         assert_eq!([units.home[0], units.home[1], units.home[2], units.home[3]], [slots[0], slots[1], slots[2], slots[3]]);
+    }
+
+    /// An archer stepping to a battlement's gap beside his place (units.rs
+    /// `bay`) stands in the deal's order at his place: one rank of four,
+    /// man 1 a little past man 2's place on his way to a gap keeps his own
+    /// place, and so does everyone; without the step he and man 2 trade.
+    #[test]
+    fn a_man_at_a_gap_keeps_his_place_in_the_deal() {
+        let at = Vec2::new(60.0, crate::town_layout::WALL_Z);
+        let pitch = lane_pitch(FormSpacing::Normal, crate::unit_types::KIND_ARCHER);
+        let slots = slot_offsets(4, 4, pitch, 0.0);
+        let mut stands = slots.clone();
+        stands[1] = slots[2] + Vec2::new(0.1, 0.0);
+        stands[2] = slots[2] - Vec2::new(0.05, 0.0);
+        let mut units = on_walk(at, &slots, &stands);
+        units.bay[1] = at + stands[1];
+        let mut men: Vec<usize> = (0..4).collect();
+        assert!(!deal_lane_places(&mut units, &mut men, at, pitch.x, 4, &[]));
+        units.bay[1] = Vec2::NAN;
+        let mut men: Vec<usize> = (0..4).collect();
+        assert!(deal_lane_places(&mut units, &mut men, at, pitch.x, 4, &[]));
+        assert_eq!((units.home[1], units.home[2]), (slots[2], slots[1]));
+    }
+
+    /// Two men in tower 80's hall, one holding a place west of it and one
+    /// east, standing in the other order: the man walking west to his place
+    /// keeps it and the other keeps his; walking east, carried past, he
+    /// takes the place beyond and the other the nearer one.
+    #[test]
+    fn a_man_walking_through_a_hall_to_his_side_keeps_his_place() {
+        let terrain = crate::terrain::build_terrain(crate::terrain::MapKind::WallDebug);
+        let towers = terrain.fine().expect("the wall's stone").towers();
+        let at = Vec2::new(80.0, crate::town_layout::WALL_Z);
+        let pitch = lane_pitch(FormSpacing::Normal, crate::unit_types::KIND_ARCHER);
+        let homes = [Vec2::new(-10.0, 0.0), Vec2::new(10.0, 0.0)];
+        let stands = [Vec2::new(0.5, 0.0), Vec2::new(-0.5, 0.0)];
+        for (v, swaps) in [(-1.0, false), (1.0, true)] {
+            let mut units = on_walk(at, &homes, &stands);
+            units.vel[0] = Vec3::new(v, 0.0, 0.0);
+            let mut men: Vec<usize> = vec![0, 1];
+            assert_eq!(deal_lane_places(&mut units, &mut men, at, pitch.x, 2, towers), swaps, "walking {v}");
+            let want = if swaps { [homes[1], homes[0]] } else { homes };
+            assert_eq!([units.home[0], units.home[1]], want, "walking {v}");
+        }
     }
 
     /// Three files by two ranks with the rank shift: the man holding the
@@ -1358,7 +1543,7 @@ mod tests {
     /// near file's rear; the front rank keeps its places.
     #[test]
     fn a_man_beside_an_empty_place_farther_on_takes_it() {
-        let at = Vec2::new(80.0, crate::town_layout::WALL_Z);
+        let at = Vec2::new(60.0, crate::town_layout::WALL_Z);
         let pitch = lane_pitch(FormSpacing::Normal, crate::unit_types::KIND_ARCHER);
         let stagger = lane_stagger(FormSpacing::Normal, crate::unit_types::KIND_ARCHER);
         // Front rank 0, 1, 2; rear rank 3, 4, 5, from the near end.
@@ -1367,7 +1552,7 @@ mod tests {
         stands[5] = slots[3] - Vec2::new(pitch.x, 0.0);
         let mut units = on_walk(at, &slots, &stands);
         let mut men: Vec<usize> = (0..6).collect();
-        assert!(deal_lane_places(&mut units, &mut men, pitch.x, 3));
+        assert!(deal_lane_places(&mut units, &mut men, at, pitch.x, 3, &[]));
         let homes: Vec<Vec2> = (0..6).map(|k| units.home[k]).collect();
         assert_eq!(homes, vec![slots[0], slots[1], slots[2], slots[4], slots[5], slots[3]]);
     }
@@ -1405,7 +1590,7 @@ mod tests {
     /// pitch.
     #[test]
     fn a_regiment_stands_tighter_on_a_lane_and_only_there() {
-        let lane = crate::town_layout::walk_lane(0.6);
+        let lane = crate::town_layout::walk_lane(0.5 * crate::sim::soldier::ready_body());
         let on_walk = Vec2::new(20.0, crate::town_layout::WALL_Z);
         let mut gd = holder();
         gd.order = Some(crate::orders::Order::Move(on_walk));
@@ -1418,7 +1603,8 @@ mod tests {
         assert_eq!(stagger_of(&gd), 0.5 * tight);
         // A man and either of the two men ahead of him: the rest distance.
         assert!((Vec2::new(0.5 * tight, pitch.y).length() - tight).abs() < 1e-5);
-        assert!(((lane.across.1 - lane.across.0) / pitch.y + 1e-4).floor() as u32 + 1 == 6, "ranks the walk holds");
+        // Five ranks: the floor at the back of the walk holds no place.
+        assert!(((lane.across.1 - lane.across.0) / pitch.y + 1e-4).floor() as u32 + 1 == 5, "ranks the walk holds");
         // Holding there, and told to shoot from there with its men on it.
         gd.order = None;
         gd.anchor = on_walk;

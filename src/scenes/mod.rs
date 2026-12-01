@@ -10,9 +10,12 @@ pub(crate) mod archery;
 pub(crate) mod arena;
 pub(crate) mod charge;
 pub(crate) mod direction;
+pub(crate) mod fight;
 mod form;
 mod front;
 pub(crate) mod join;
+pub(crate) mod battlement;
+pub(crate) mod loops;
 mod logs;
 mod orders;
 pub(crate) mod pass;
@@ -23,6 +26,7 @@ pub(crate) mod retarget;
 pub(crate) mod rout;
 mod shake;
 pub(crate) mod surround;
+pub(crate) mod tower;
 
 use archery::archery_log;
 use arena::arena_log;
@@ -85,6 +89,7 @@ impl Plugin for ScenesPlugin {
                     shake_log,
                     straggler_log,
                     disorder_log,
+                    tower::tower_logs,
                 )
                     .in_set(ScriptSet::Logs),
             );

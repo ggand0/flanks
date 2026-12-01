@@ -103,7 +103,7 @@ pub fn process_deaths(
             }
             if dead {
                 let gd = &groups.list[units.group[i] as usize];
-                if gd.shape == crate::formation::FormShape::Rect && !gd.state.is_broken() {
+                if gd.shape == crate::formation::FormShape::Rect && !gd.state.is_broken() && gd.garrison.is_none() {
                     vacated.push((units.group[i], units.home[i]));
                 }
                 // Leave the body where it fell, frozen in its final topple
@@ -172,6 +172,7 @@ fn swap_remove_man(units: &mut Units, i: usize) {
     units.flash.swap_remove(i);
     units.death_t.swap_remove(i);
     units.home.swap_remove(i);
+    units.place.swap_remove(i);
     units.ammo.swap_remove(i);
     units.out_form.swap_remove(i);
     units.sight.swap_remove(i);
@@ -182,6 +183,7 @@ fn swap_remove_man(units: &mut Units, i: usize) {
     units.aim.swap_remove(i);
     units.imposed.swap_remove(i);
     units.stood.swap_remove(i);
+    units.bay.swap_remove(i);
 }
 
 /// The living per team, from the last count less the kills and the fled

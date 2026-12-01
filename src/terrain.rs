@@ -20,6 +20,10 @@ use crate::units::hash01;
 
 pub const CELL: f32 = 2.0;
 pub const CHUNK_CELLS: usize = 32;
+/// How far under his body's radius a man's room (`Terrain::room_on`) may
+/// read and his body still fit (m): the room read between cells and a
+/// set-off off the stone land a fraction of a millimetre either side of it.
+pub const ROOM_EPS: f32 = 1e-3;
 
 /// The battlefields in the menu's Map row. At launch a setup's map wins
 /// (an `FL_SETUP` file, or the Demo's with `FL_DEMO=1`), then
@@ -400,12 +404,255 @@ impl Terrain {
     /// read: the maps with no blocked ground pass that.
     #[inline]
     pub fn body_free(&self, x: f32, z: f32, r: f32, dx: f32, dz: f32) -> bool {
+        self.body_free_feet(x, z, r, dx, dz, None)
+    }
+
+    /// `body_free` with a man's feet: where his body's edge reaches a
+    /// drum's floor cell, that cell is read at his feet (`blocked_on`).
+    #[inline]
+    fn body_free_feet(&self, x: f32, z: f32, r: f32, dx: f32, dz: f32, feet: Option<f32>) -> bool {
         if self.blocked_at(x, z) {
             return false;
         }
         r == 0.0
-            || ((dx == 0.0 || self.first_blocked(x, z, r, 0, dx).is_none())
-                && (dz == 0.0 || self.first_blocked(x, z, r, 1, dz).is_none()))
+            || ((dx == 0.0 || self.first_blocked(x, z, r, 0, dx, feet).is_none())
+                && (dz == 0.0 || self.first_blocked(x, z, r, 1, dz, feet).is_none()))
+    }
+
+    /// The drum floor cell holding `(x, z)` (town_fill.rs `Floor`): the
+    /// fine ground and the cell's floors. None on every other cell and on
+    /// the maps without the wall, where the floor reads below answer as
+    /// the reads without a man's feet do.
+    #[inline]
+    fn floor_cell(&self, x: f32, z: f32) -> Option<(&crate::town_layout::FineGround, &[crate::town_fill::Floor; 2])> {
+        let f = self.fine.as_deref()?;
+        Some((f, f.floors(x, z)?))
+    }
+
+    /// The floor a man whose feet are at `feet` stands on at `(x, z)`, and
+    /// its distance to stone, each between the four cells' centres around
+    /// the point on his floor, so he rises smoothly up a stair: a corner
+    /// with no floor within a step of his own takes his cell's. None off
+    /// the drums' floor cells.
+    fn floor_read(&self, x: f32, z: f32, feet: f32) -> Option<(f32, f32, crate::town_fill::Floor)> {
+        use crate::town_fill::{pick, steps};
+        let (f, here) = self.floor_cell(x, z)?;
+        let own = *pick(here, feet).or_else(|| here.iter().find(|fl| fl.is_some()))?;
+        let g = (Vec2::new(x, z) - f.origin()) / crate::town_layout::FINE - 0.5;
+        let (i0, k0) = (g.x.floor(), g.y.floor());
+        let (fx, fz) = (g.x - i0, g.y - k0);
+        let (nx, nz) = f.dims();
+        let corner = |di: f32, dk: f32| -> (f32, f32) {
+            let (i, k) = (i0 + di, k0 + dk);
+            if i < 0.0 || k < 0.0 || i as usize >= nx || k as usize >= nz {
+                return (own.h, own.sdf);
+            }
+            let (i, k) = (i as usize, k as usize);
+            match f.cell_floors(i, k) {
+                Some(cf) => match pick(cf, feet) {
+                    Some(c) if steps(c.h, own.h) && c.flags & crate::town_fill::FL_LEDGE == 0 => (c.h, c.sdf),
+                    _ => (own.h, own.sdf),
+                },
+                None => {
+                    let c = f.cell_centre(i, k);
+                    let h = self.height_at(c.x, c.y);
+                    if steps(h, own.h) && !f.solid(c.x, c.y) { (h, own.sdf) } else { (own.h, own.sdf) }
+                }
+            }
+        };
+        let (a, b, c, d) = (corner(0.0, 0.0), corner(1.0, 0.0), corner(0.0, 1.0), corner(1.0, 1.0));
+        let lerp = |a: f32, b: f32, c: f32, d: f32| {
+            let top = a + (b - a) * fx;
+            let bottom = c + (d - c) * fx;
+            top + (bottom - top) * fz
+        };
+        Some((lerp(a.0, b.0, c.0, d.0), lerp(a.1, b.1, c.1, d.1), own))
+    }
+
+    /// The height a man whose feet are at `feet` stands at, at `(x, z)`:
+    /// on a drum's floor cell the floor of his own (town_fill.rs `pick`),
+    /// between the cells around him; elsewhere `height_at`.
+    #[inline]
+    pub fn floor_at(&self, x: f32, z: f32, feet: f32) -> f32 {
+        self.floor_read(x, z, feet).map_or_else(|| self.height_at(x, z), |r| r.0)
+    }
+
+    /// No man whose feet are at `feet` may stand at `(x, z)`: on a drum's
+    /// floor cell, his floor there is missing, too low under its ceiling
+    /// or beside a drop; elsewhere `blocked_at`.
+    #[inline]
+    pub fn blocked_on(&self, x: f32, z: f32, feet: f32) -> bool {
+        match self.fine.as_ref().and_then(|f| f.blocked_on(x, z, feet)) {
+            Some(b) => b,
+            None => self.vertex_blocked_at(x, z),
+        }
+    }
+
+    /// On a drum's floor cell, the step `step` from `(x, z)` turned along
+    /// the stone a man stands against: its part into the stone taken off,
+    /// so he slides round a casing's or a jamb's corner as he does along a
+    /// straight wall. None off the drums' floor cells, or where the step
+    /// does not lead into the stone.
+    pub fn along_stone(&self, x: f32, z: f32, feet: f32, step: Vec2) -> Option<Vec2> {
+        self.floor_cell(x, z)?;
+        let n = self.sdf_slope(x, z, feet).normalize_or_zero();
+        let into = step.dot(n);
+        (n != Vec2::ZERO && into < 0.0).then(|| step - n * into)
+    }
+
+    /// The room a man whose feet are at `feet` has at `(x, z)` on a drum's
+    /// floor: his floor's distance to stone, a drop or a closed ledge
+    /// between the cells' centres around him, as his body reads it
+    /// (`body_free_on`). None off the drums' floor cells.
+    #[inline]
+    pub fn room_on(&self, x: f32, z: f32, feet: f32) -> Option<f32> {
+        self.floor_read(x, z, feet).map(|r| r.1)
+    }
+
+    /// The way his distance to stone grows fastest at `(x, z)` on his
+    /// floor, scaled by how fast: a step either side along each axis.
+    /// A side where he may not stand (stone, a closed ledge, his floor's
+    /// edge over a drop) reads as stone. A side off the drum's cells where
+    /// he may stand is the ground beside it, the walk out of a door: no
+    /// reading, and the slope on that axis is taken from his own spot and
+    /// the other side. Read as stone, the walk beside a doorway turned a
+    /// man sliding round the jamb's corner back into the drum; read by the
+    /// floor of a ledge there, the side of a closed ledge drew a man on
+    /// the roof toward it.
+    pub fn sdf_slope(&self, x: f32, z: f32, feet: f32) -> Vec2 {
+        const E: f32 = crate::town_layout::FINE * 0.5;
+        let s = |dx: f32, dz: f32| match self.floor_cell(x + dx, z + dz) {
+            _ if self.blocked_on(x + dx, z + dz, feet) => Some(0.0),
+            Some(_) => Some(self.floor_read(x + dx, z + dz, feet).map_or(0.0, |r| r.1)),
+            None => None,
+        };
+        let c = self.floor_read(x, z, feet).map_or(0.0, |r| r.1);
+        let axis = |hi: Option<f32>, lo: Option<f32>| match (hi, lo) {
+            (Some(a), Some(b)) => (a - b) / (2.0 * E),
+            (Some(a), None) => (a - c) / E,
+            (None, Some(b)) => (c - b) / E,
+            (None, None) => 0.0,
+        };
+        Vec2::new(axis(s(E, 0.0), s(-E, 0.0)), axis(s(0.0, E), s(0.0, -E)))
+    }
+
+    /// `body_free` for a man whose feet are at `feet`, stepping by
+    /// `(dx, dz)` to `(x, z)`. On a drum's floor cell his centre stands on
+    /// his open floor and his body is clear of the model's stone and of a
+    /// drop: the distance to them there is at least `r`, or no less than
+    /// where the step began, so a man already against stone walks along it
+    /// or away from it, never into it. Elsewhere
+    /// `body_free`, with the drum's cells his edge reaches read at his
+    /// feet.
+    #[inline]
+    pub fn body_free_on(&self, x: f32, z: f32, feet: f32, r: f32, dx: f32, dz: f32) -> bool {
+        if self.floor_cell(x, z).is_none() {
+            return self.body_free_feet(x, z, r, dx, dz, Some(feet));
+        }
+        if self.blocked_on(x, z, feet) {
+            return false;
+        }
+        if r == 0.0 {
+            return true;
+        }
+        let Some((_, sdf, _)) = self.floor_read(x, z, feet) else { return false };
+        sdf >= r || self.floor_read(x - dx, z - dz, feet).is_none_or(|from| sdf >= from.1 - 1e-4)
+    }
+
+    /// `body_overlap` for a man whose feet are at `feet`: on a drum's floor
+    /// cell the shift that takes his body off the model's stone, along the
+    /// way the distance to it grows, by what it lacks of `r`. Elsewhere
+    /// `body_overlap`, with the drum's cells read at his feet.
+    #[inline]
+    pub fn body_overlap_on(&self, x: f32, z: f32, feet: f32, r: f32) -> Vec2 {
+        let Some((_, sdf, _)) = self.floor_read(x, z, feet) else {
+            return self.body_overlap_feet(x, z, r, Some(feet));
+        };
+        if sdf >= r {
+            return Vec2::ZERO;
+        }
+        self.sdf_slope(x, z, feet).normalize_or_zero() * (r - sdf)
+    }
+
+    /// `slope_at` for a man whose feet are at `feet`: on a drum's floor
+    /// cell the rise per metre of his floor (`floor_at`) across a cell
+    /// either side, where a side with no floor of his there (stone, a
+    /// drop) reads as his own floor: a wall beside him is no slope under
+    /// his feet. Elsewhere `slope_at`.
+    #[inline]
+    pub fn slope_on(&self, x: f32, z: f32, feet: f32) -> f32 {
+        let Some((own, _, _)) = self.floor_read(x, z, feet) else {
+            return self.slope_at(x, z);
+        };
+        const E: f32 = crate::town_layout::FINE;
+        let h = |dx: f32, dz: f32| match self.floor_read(x + dx, z + dz, feet) {
+            Some((f, _, _)) if crate::town_fill::steps(f, own) => f,
+            _ => own,
+        };
+        (Vec2::new(h(E, 0.0) - h(-E, 0.0), h(0.0, E) - h(0.0, -E)) / (2.0 * E)).length()
+    }
+
+    /// Where a man placed at `(x, z)` stands, his feet's height: on a
+    /// drum's floor cell the open floor at the walk's height, else its
+    /// lowest open floor; elsewhere `height_at`.
+    pub fn place_height(&self, x: f32, z: f32) -> f32 {
+        let Some((_, fl)) = self.floor_cell(x, z) else { return self.height_at(x, z) };
+        let walk = self.ground_at(x, z) + crate::town_layout::WALK;
+        let open = || fl.iter().filter(|f| f.open());
+        open()
+            .find(|f| crate::town_fill::steps(f.h, walk))
+            .or_else(|| open().next())
+            .map_or_else(|| self.height_at(x, z), |f| f.h)
+    }
+
+    /// Where a man placed at `p` for a regiment standing at `from` stands:
+    /// `p` where he may stand there; else, near the town's pieces, the
+    /// nearest point within `max_r` on the floor `from` stands on (its
+    /// height within a step of `from`'s, `place_height`) that he may stand
+    /// on and walks to straight from `from` on that floor, never a floor
+    /// below or above; elsewhere `nearest_open`. A spot a quarter metre
+    /// apart, nearest first.
+    pub fn nearest_on_floor(&self, p: Vec2, from: Vec2, max_r: f32) -> Option<Vec2> {
+        use crate::town_fill::steps;
+        let Some(fine) = self.fine.as_deref() else { return self.nearest_open(p, max_r) };
+        if !fine.by_a_piece(p.x, p.y) && !fine.by_a_piece(from.x, from.y) {
+            return self.nearest_open(p, max_r);
+        }
+        let floor = self.place_height(from.x, from.y);
+        let stands = |q: Vec2| {
+            let feet = self.place_height(q.x, q.y);
+            steps(feet, floor) && !self.blocked_on(q.x, q.y, feet)
+        };
+        if stands(p) {
+            return Some(p);
+        }
+        // A straight walk on the floor from `from`: every quarter metre a
+        // spot he stands on, a step at most from the one before.
+        let walks = |q: Vec2| {
+            let n = (from.distance(q) / crate::town_layout::FINE).ceil().max(1.0) as usize;
+            let mut last = floor;
+            (0..=n).all(|k| {
+                let s = from.lerp(q, k as f32 / n as f32);
+                let feet = self.place_height(s.x, s.y);
+                let ok = steps(feet, last) && !self.blocked_on(s.x, s.y, feet);
+                last = feet;
+                ok
+            })
+        };
+        let step = crate::town_layout::FINE;
+        let reach = (max_r / step).ceil() as i32;
+        let mut spots: Vec<(f32, Vec2)> = Vec::new();
+        for dz in -reach..=reach {
+            for dx in -reach..=reach {
+                let q = p + Vec2::new(dx as f32, dz as f32) * step;
+                let d = q.distance_squared(p);
+                if d <= max_r * max_r && stands(q) {
+                    spots.push((d, q));
+                }
+            }
+        }
+        spots.sort_by(|a, b| a.0.total_cmp(&b.0));
+        spots.iter().find(|s| walks(s.1)).or(spots.first()).map(|s| s.1)
     }
 
     /// Where a body of radius `r` at `(x, z)` first meets blocked ground
@@ -415,9 +662,13 @@ impl Terrain {
     /// ground every fine cell from the centre to the edge is, since a rail
     /// or a kerb is thinner than a body's radius.
     #[inline]
-    fn first_blocked(&self, x: f32, z: f32, r: f32, axis: usize, sign: f32) -> Option<f32> {
+    fn first_blocked(&self, x: f32, z: f32, r: f32, axis: usize, sign: f32, feet: Option<f32>) -> Option<f32> {
         let c = if axis == 0 { x } else { z };
-        let at = |e: f32| if axis == 0 { self.blocked_at(e, z) } else { self.blocked_at(x, e) };
+        let read = |px: f32, pz: f32| match feet {
+            Some(feet) => self.blocked_on(px, pz, feet),
+            None => self.blocked_at(px, pz),
+        };
+        let at = |e: f32| if axis == 0 { read(e, z) } else { read(x, e) };
         if self.fine.is_some() {
             let step = crate::town_layout::FINE;
             let mut d = step;
@@ -440,8 +691,15 @@ impl Terrain {
     /// its centre. Zero where both sides of an axis are clear, or both
     /// blocked (nothing to move toward). Four mask reads on the vertex
     /// grid.
-    #[inline]
+    #[cfg(test)]
     pub fn body_overlap(&self, x: f32, z: f32, r: f32) -> Vec2 {
+        self.body_overlap_feet(x, z, r, None)
+    }
+
+    /// `body_overlap` with a man's feet: the drum's floor cells his body
+    /// reaches are read at his feet (`blocked_on`).
+    #[inline]
+    fn body_overlap_feet(&self, x: f32, z: f32, r: f32, feet: Option<f32>) -> Vec2 {
         let mut out = Vec2::ZERO;
         for axis in 0..2 {
             let (hi, lo) = if axis == 0 { (x + r, x - r) } else { (z + r, z - r) };
@@ -455,7 +713,7 @@ impl Terrain {
                     (o + (v - 0.5) * CELL, o + (v + 0.5) * CELL)
                 })
             };
-            let shift = match (self.first_blocked(x, z, r, axis, 1.0), self.first_blocked(x, z, r, axis, -1.0)) {
+            let shift = match (self.first_blocked(x, z, r, axis, 1.0, feet), self.first_blocked(x, z, r, axis, -1.0, feet)) {
                 (Some(e), None) => edges(e).0 - hi,
                 (None, Some(e)) => edges(e).1 - lo,
                 _ => 0.0,
@@ -498,12 +756,13 @@ impl Terrain {
     }
 
     /// The radius a soldier's body keeps off blocked ground on this map
-    /// (`body_free`): half the body distance (sim/soldier/body.rs
-    /// `body_distance`, 1.2 m unless `FL_BODY` sets it), or nothing where
-    /// no ground blocks.
+    /// (`body_free`): half the body the contact between two soldiers uses
+    /// (sim/soldier/body.rs `ready_body`, 0.9 m under the friction
+    /// contact), so stone stops a man where another man would, or nothing
+    /// where no ground blocks.
     #[inline]
     pub fn body_radius(&self) -> f32 {
-        if self.kind.has_blocked_ground() { crate::sim::soldier::body_distance() * 0.5 } else { 0.0 }
+        if self.kind.has_blocked_ground() { crate::sim::soldier::ready_body() * 0.5 } else { 0.0 }
     }
 
     /// Wading slow multiplier: WADE_SLOW inside the channel, 1.0 on
@@ -577,6 +836,33 @@ impl Terrain {
                 self.dirty[cz * chunks_x + cx] = true;
             }
         }
+    }
+
+    /// `raycast` with the town models' stone: the ray's first point in a
+    /// stone column near the pieces (town_layout.rs `FineGround::column`,
+    /// slices over the drawn ground) before it meets the surface, else the
+    /// surface's hit. Steps a tenth of a metre near the pieces, a metre
+    /// elsewhere (a piece's block is 4 m).
+    pub fn raycast_stone(&self, ray: Ray3d) -> Option<Vec3> {
+        let hit = self.raycast(ray);
+        let Some(fine) = self.fine.as_ref() else { return hit };
+        let dir = ray.direction.as_vec3();
+        let end = hit.map_or(2000.0, |h| (h - ray.origin).length());
+        let mut t = 0.0f32;
+        while t < end {
+            let p = ray.origin + dir * t;
+            if fine.by_a_piece(p.x, p.z) {
+                let col = fine.column(p.x, p.z);
+                let s = ((p.y - self.ground_at(p.x, p.z)) / crate::town_fill::SLICE).floor();
+                if col != 0 && (0.0..crate::town_fill::SLICES as f32).contains(&s) && (col >> s as u32) & 1 == 1 {
+                    return Some(p);
+                }
+                t += 0.1;
+            } else {
+                t += 1.0;
+            }
+        }
+        hit
     }
 
     /// March a ray to the surface. Returns the hit point.
@@ -1106,7 +1392,7 @@ pub(crate) fn build_terrain(kind: MapKind) -> Terrain {
         let pieces = crate::town_layout::pieces(kind);
         let level = crate::town_layout::level_ground(&mut heights, origin, (verts_x, verts_z), &pieces);
         info!("terrain: the {} map's wall stands at {level:.2} m", kind.label());
-        let sim = crate::town_layout::sim_ground(&heights, origin, (verts_x, verts_z), &pieces);
+        let sim = crate::town_layout::sim_ground(&heights, origin, (verts_x, verts_z), &pieces, &crate::town_fill::models());
         (Some(std::mem::replace(&mut heights, sim.heights)), Some(sim.open))
     } else {
         (None, None)
@@ -1148,7 +1434,8 @@ pub(crate) fn build_terrain(kind: MapKind) -> Terrain {
             vertex_blocked(t.ground_heights(), (t.verts_x, t.verts_z), x, z)
         };
         let pieces = crate::town_layout::pieces(kind);
-        let fine = crate::town_layout::fine_ground(&pieces, |p| t.ground_at(p.x, p.y), natural);
+        let models = crate::town_fill::models();
+        let fine = crate::town_layout::fine_ground(&pieces, &models, |p| t.ground_at(p.x, p.y), natural);
         terrain.fine = Some(std::sync::Arc::new(fine));
     }
     terrain

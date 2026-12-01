@@ -23,8 +23,9 @@ pub(crate) fn body_distance() -> f32 {
 /// pushing into still soldiers when they are at his width with arms and
 /// shield (BRAKE_NEAR, 0.9 m). A ready body wider than that would stand
 /// inside every neighbour at the fighting line, and every turn or death
-/// there would throw the soldiers around it. The wall clearance and the
-/// places on a walk keep reading `body_distance`.
+/// there would throw the soldiers around it. The clearance a body keeps
+/// off stone (terrain.rs `body_radius`) and the places on a walk read it
+/// too.
 #[inline]
 pub(crate) fn ready_body() -> f32 {
     static D: std::sync::OnceLock<f32> = std::sync::OnceLock::new();

@@ -29,7 +29,7 @@ impl Selection {
             .regiments
             .iter()
             .enumerate()
-            .filter(|(g, s)| **s && groups.list[*g].team == PLAYER_TEAM)
+            .filter(|(g, s)| **s && groups.list[*g].commanded())
             .map(|(g, _)| groups.list[g].count)
             .sum();
     }
@@ -43,7 +43,7 @@ impl Selection {
         self.regiments.iter().enumerate().filter_map(move |(g, s)| {
             (*s && {
                 let gd = &groups.list[g];
-                gd.count > 0 && !gd.state.is_broken()
+                gd.count > 0 && !gd.state.is_broken() && gd.commanded()
             })
             .then_some(g)
         })
@@ -111,9 +111,17 @@ fn select_all_on_start(groups: Res<Groups>, mut selection: ResMut<Selection>) {
     selection.regiments.clear();
     selection
         .regiments
-        .extend(groups.list.iter().map(|gd| gd.team == PLAYER_TEAM && gd.count > 0));
+        .extend(groups.list.iter().map(|gd| gd.commanded() && gd.count > 0));
     selection.recount(&groups);
     info!("FL_SELECT_ALL: {} units selected", selection.count_units);
+}
+
+/// Where the cursor's ray first meets the map, the town models' stone
+/// counted (terrain.rs `raycast_stone`).
+pub fn cursor_hit(window: &Window, camera: &Camera, cam_tf: &GlobalTransform, terrain: &Terrain) -> Option<Vec3> {
+    let cursor = window.cursor_position()?;
+    let ray = camera.viewport_to_world(cam_tf, cursor).ok()?;
+    terrain.raycast_stone(ray)
 }
 
 pub fn cursor_ground_point(
@@ -303,7 +311,7 @@ pub fn select_along_line(
 
     // Promote unit hits to whole regiments.
     for (g, group) in groups.list.iter().enumerate() {
-        if group.team != PLAYER_TEAM || group.count == 0 {
+        if !group.commanded() || group.count == 0 {
             continue;
         }
         let threshold = 8.max(group.count * 3 / 100);
@@ -315,13 +323,15 @@ pub fn select_along_line(
 }
 
 /// Regiment under a ground point, if any: nearest live regiment of the
-/// wanted side whose centroid is within the pick radius.
+/// wanted side (on the player's, one he commands) whose centroid is within
+/// the pick radius.
 pub fn regiment_at(groups: &Groups, p: Vec2, enemy: bool) -> Option<u32> {
     groups
         .list
         .iter()
         .enumerate()
-        .filter(|(_, g)| (g.team != PLAYER_TEAM) == enemy && g.count > 0)
+        .filter(|(_, g)| if enemy { g.team != PLAYER_TEAM } else { g.commanded() })
+        .filter(|(_, g)| g.count > 0)
         .map(|(g, gd)| (g, gd.centroid.distance(p)))
         .filter(|(_, d)| *d < crate::orders::ATTACK_PICK_RADIUS)
         .min_by(|a, b| a.1.total_cmp(&b.1))
@@ -397,7 +407,7 @@ fn select_class_keys(
     selection.regiments.clear();
     selection.regiments.resize(groups.list.len(), false);
     for (g, gd) in groups.list.iter().enumerate() {
-        if gd.team == PLAYER_TEAM && gd.count > 0 && wanted.contains(&gd.kind) {
+        if gd.commanded() && gd.count > 0 && wanted.contains(&gd.kind) {
             selection.regiments[g] = true;
         }
     }
