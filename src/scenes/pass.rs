@@ -36,7 +36,9 @@ use crate::units::Units;
 /// every man of A and the passer logged every tick (`[routpass-track]`);
 /// FL_ROUTPASS_FILES=<n> every regiment of the pass that many files wide;
 /// FL_ROUTPASS_PASSER=<men> the passer (and the crossing regiment) that
-/// size instead of A's.
+/// size instead of A's; FL_ROUTPASS_ATTACK=1 (with FL_ROUTPASS_ENEMY=1)
+/// the passer ordered to attack A instead of walking through it, a
+/// charge into a held enemy.
 pub(crate) fn spawn_routpass_test(units: &mut Units, terrain: &Terrain, groups: &mut Groups) {
     let size: Option<usize> = std::env::var("FL_ROUTPASS_SIZE").ok().and_then(|v| v.parse().ok());
     let n = size.unwrap_or(500).max(1);
@@ -100,6 +102,10 @@ pub(crate) fn spawn_routpass_test(units: &mut Units, terrain: &Terrain, groups: 
     }
     if std::env::var("FL_ROUTPASS_AFTER").is_err() {
         list[1].order = Some(crate::orders::Order::Move(goal));
+        list[1].auto_order = true;
+    }
+    if holder_team == 1 && std::env::var("FL_ROUTPASS_ATTACK").is_ok_and(|v| v == "1") {
+        list[1].order = Some(crate::orders::Order::Attack(0));
         list[1].auto_order = true;
     }
     // A small held enemy far off the pass, so the battle does not end
@@ -276,7 +282,10 @@ pub(super) fn routpass_test_log(
         p.auto_order = true;
         info!("[routpass-test] t={t:.2}s the passer is ordered to ({:.1}, {:.1})", goal.x, goal.y);
     }
-    // FL_ROUTPASS_TRACK=1: every man of A and the passer, every tick.
+    // FL_ROUTPASS_TRACK=1: every man of A and the passer, every tick: his
+    // place, speed and facing, his death clock, a key that stays his when
+    // the death sweep moves him to another index (his colour's anim seed),
+    // the width of his body in the contact at his pose, and his swing byte.
     if std::env::var("FL_ROUTPASS_TRACK").is_ok_and(|v| v == "1") {
         for i in 0..units.len() {
             let g = units.group[i];
@@ -285,8 +294,16 @@ pub(super) fn routpass_test_log(
             }
             let (p, v) = (units.pos[i], units.vel[i]);
             info!(
-                "[routpass-track] t={t:.3} g{g} i{i} x {:.3} z {:.3} vx {:.3} vz {:.3} yaw {:.3} dead {}",
-                p.x, p.z, v.x, v.z, units.yaw[i], units.death_t[i]
+                "[routpass-track] t={t:.3} g{g} i{i} x {:.3} z {:.3} vx {:.3} vz {:.3} yaw {:.3} dead {} id {} body {:.3} swing {}",
+                p.x,
+                p.z,
+                v.x,
+                v.z,
+                units.yaw[i],
+                units.death_t[i],
+                units.color[i][3].to_bits(),
+                crate::sim::soldier::widths()[crate::sim::soldier::width_level(units.pose[i])].body,
+                units.swing[i]
             );
         }
     }
