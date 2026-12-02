@@ -38,7 +38,8 @@ use crate::units::Units;
 /// FL_ROUTPASS_PASSER=<men> the passer (and the crossing regiment) that
 /// size instead of A's; FL_ROUTPASS_ATTACK=1 (with FL_ROUTPASS_ENEMY=1)
 /// the passer ordered to attack A instead of walking through it, a
-/// charge into a held enemy.
+/// charge into a held enemy; FL_ROUTPASS_SHIFT=<m> the passer's start and
+/// goal that far to the side (+x), so its files need not line up with A's.
 pub(crate) fn spawn_routpass_test(units: &mut Units, terrain: &Terrain, groups: &mut Groups) {
     let size: Option<usize> = std::env::var("FL_ROUTPASS_SIZE").ok().and_then(|v| v.parse().ok());
     let n = size.unwrap_or(500).max(1);
@@ -78,7 +79,8 @@ pub(crate) fn spawn_routpass_test(units: &mut Units, terrain: &Terrain, groups: 
     let holder_files = files(n);
     let holder_depth = half_depth(n, holder_kind);
     let width = (holder_files - 1) as f32 * crate::formation::gap(holder_kind);
-    spawn_regiment(units, terrain, &mut list, 0, passer_kind, Vec2::new(0.0, z), pn, -1.0);
+    let shift: f32 = crate::util::env_or("FL_ROUTPASS_SHIFT", 0.0);
+    spawn_regiment(units, terrain, &mut list, 0, passer_kind, Vec2::new(shift, z), pn, -1.0);
     // FL_ROUTPASS_STOP=1: the passer's destination is A's own ground, so
     // it stops inside A; at 30 s `routpass_test_log` sends it on past A.
     // The men it leaves behind, and the men of A carried along, are the
@@ -92,7 +94,7 @@ pub(crate) fn spawn_routpass_test(units: &mut Units, terrain: &Terrain, groups: 
     } else if side {
         Vec2::new(-70.0, 0.0)
     } else {
-        Vec2::new(0.0, crate::util::env_or("FL_ROUTPASS_GOAL", -60.0))
+        Vec2::new(shift, crate::util::env_or("FL_ROUTPASS_GOAL", -60.0))
     };
     if side {
         let x = 0.5 * width + gap.unwrap_or(10.0) + half_depth(pn, passer_kind);
@@ -276,7 +278,7 @@ pub(super) fn routpass_test_log(
         && !*ordered
     {
         *ordered = true;
-        let goal = Vec2::new(0.0, crate::util::env_or("FL_ROUTPASS_GOAL", -60.0));
+        let goal = Vec2::new(crate::util::env_or("FL_ROUTPASS_SHIFT", 0.0), crate::util::env_or("FL_ROUTPASS_GOAL", -60.0));
         let p = &mut groups.list[1];
         p.order = Some(crate::orders::Order::Move(goal));
         p.auto_order = true;
