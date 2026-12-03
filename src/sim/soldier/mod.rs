@@ -242,6 +242,10 @@ struct Scanned {
     overlap_vel: Vec2,
     /// His share by weight of a closing speed on them (the shared speed).
     overlap_share: f32,
+    /// The shared speed under the friction contact (`Contact::touch`): what
+    /// he gives up of the closing speed on the bodies he overlaps beyond
+    /// what the setting apart takes, the mean over those bodies.
+    trade: Vec2,
     crowd: f32,
     /// The still men ahead of him (the friction contact's brake): the
     /// neighbours within the spring on the half-plane ahead of his wish,
@@ -284,6 +288,7 @@ impl Scanned {
         overlap_depth: 0.0,
         overlap_vel: Vec2::ZERO,
         overlap_share: 0.0,
+        trade: Vec2::ZERO,
         crowd: 0.0,
         crowd_still: 0.0,
         ahead: 0.0,

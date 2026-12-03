@@ -287,6 +287,9 @@ fn gather_candidates(
 /// his sets him back by the overlap correction, by their masses or under
 /// the friction contact by how braced each man is, and the bodies he
 /// overlaps give the velocity and his share by weight of the shared speed.
+/// Under the friction contact the shared speed is taken body by body: what
+/// he gives up of each overlapping body's closing speed beyond what the
+/// setting apart takes.
 struct Contact<'a> {
     pairs: &'a [PairWidth; WIDTH_LEVELS],
     masses: &'a [(f32, f32); crate::unit_types::NUM_KINDS],
@@ -304,6 +307,11 @@ struct Contact<'a> {
     overlap_vel: Vec2,
     overlap_share: f32,
     overlap: f32,
+    share_on: bool,
+    share_over: f32,
+    my_vel: Vec2,
+    trade: Vec2,
+    closing: u32,
 }
 
 impl<'a> Contact<'a> {
@@ -359,6 +367,13 @@ impl<'a> Contact<'a> {
             overlap_vel: Vec2::ZERO,
             overlap_share: 0.0,
             overlap: 0.0,
+            share_on: friction && friction_share(),
+            share_over: share_over(),
+            // His speed at the tick's start, the one the grid carries for
+            // him, so both soldiers of a pair read the same two speeds.
+            my_vel: s.vel.xz(),
+            trade: Vec2::ZERO,
+            closing: 0,
         }
     }
 
@@ -438,6 +453,18 @@ impl<'a> Contact<'a> {
             self.overlap_vel += n.o_vel * back;
             self.overlap_share += share * back;
             self.overlap += back;
+            // The shared speed under the friction contact: the two close on
+            // each other along the line between them; what they close faster
+            // than the setting apart can take they share by weight, each
+            // giving up his part away from the other.
+            if self.share_on {
+                let line = d * inv_len;
+                let left = (n.o_vel - self.my_vel).dot(line) - self.share_over;
+                if left > 0.0 {
+                    self.trade += line * (left * share);
+                    self.closing += 1;
+                }
+            }
         }
         self.push += d * (w * mw * inv_len);
     }
@@ -451,6 +478,11 @@ impl<'a> Contact<'a> {
         if self.overlap > 0.0 {
             st.scan.overlap_vel = self.overlap_vel / self.overlap;
             st.scan.overlap_share = self.overlap_share / self.overlap;
+        }
+        // The mean over the bodies whose closing speed he shares this
+        // tick (`touch`), so the count of bodies does not multiply it.
+        if self.closing > 0 {
+            st.scan.trade = self.trade / self.closing as f32;
         }
     }
 }

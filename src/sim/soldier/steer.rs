@@ -218,8 +218,8 @@ const WALL_SPEED_FRAC: f32 = 0.72;
 /// his stance against a squeeze, the acceleration and speed caps, and the
 /// shared speed with a body he runs into. Under the friction contact:
 /// the crowd walk and whether he stands, the feet's take and his legs
-/// alone, the damping and the speed cap, and the shared speed with no
-/// grip unless FL_SHARE=0.
+/// alone, the damping and the speed cap, and the shared speed of the
+/// closing faster than the setting apart takes unless FL_SHARE=0.
 #[inline]
 pub(super) fn steer(f: &Field, s: &mut Soldier, st: &mut Step) {
     let Field { speed, orders, wall, charging, fat_speed, fat_nocharge, dt, .. } = *f;
@@ -313,19 +313,25 @@ pub(super) fn steer(f: &Field, s: &mut Soldier, st: &mut Step) {
     // closing speed on the bodies he overlaps, measured against their own
     // movement, and each of the two does the same, so a runner and the man
     // he hits move on together and a shove travels through a press. The
-    // friction contact has it too unless FL_SHARE=0 (`friction_share`).
-    let dir = if friction && !friction_share() { Vec2::ZERO } else { st.scan.overlap_dir };
+    // friction contact shares its own way, below.
+    let dir = if friction { Vec2::ZERO } else { st.scan.overlap_dir };
     if dir != Vec2::ZERO {
         let into = (new_v - st.scan.overlap_vel).dot(-dir);
         if into > 0.0 {
             // A man holding his place loses less of it: his feet take the
-            // first part of the shove. The friction contact has no grip.
+            // first part of the shove.
             let mut lost = into * st.scan.overlap_share;
-            if planted && !friction {
+            if planted {
                 lost = (lost - STAND_GRIP * dt * own_spread(i)).max(0.0);
             }
             new_v += dir * lost;
         }
+    }
+    // The shared speed under the friction contact: his part of the closing
+    // speed on the bodies he overlaps beyond what the setting apart takes
+    // (`Contact::touch`).
+    if st.scan.trade != Vec2::ZERO {
+        new_v += st.scan.trade;
     }
     st.walk.new_v = new_v;
 }
