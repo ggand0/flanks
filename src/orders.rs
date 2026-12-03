@@ -857,9 +857,11 @@ pub fn line_place(gd: &mut GroupData, anchor: Vec2, facing: f32, files: u32) {
 /// One line of the order log: every order the player gives, with the
 /// game clock, the regiment and what it was told, in a form that
 /// turns back into a setup file's timed orders, so a play can be rerun
-/// from its log.
+/// from its log. The play log keeps it in `orders.log` (play_log.rs).
 pub fn log_order(t: f32, g: usize, gd: &GroupData, what: &str) {
-    info!("[order] t={t:.1}s g{g} ({}, {} men): {what}", crate::unit_types::kind_name(gd.kind), gd.count);
+    let line = format!("[order] t={t:.1}s g{g} ({}, {} men): {what}", crate::unit_types::kind_name(gd.kind), gd.count);
+    info!("{line}");
+    crate::play_log::order_line(&line);
 }
 
 /// Lay `picked` regiments along a lane from `a` toward `b` (a click is
