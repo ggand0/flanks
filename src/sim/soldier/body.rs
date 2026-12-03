@@ -398,12 +398,12 @@ pub(super) fn still_brake() -> bool {
 /// Under the friction contact a soldier also shares his closing speed on
 /// the bodies he overlaps by weight, as under the shared contact (`steer`,
 /// the shared speed): a runner and the soldier he hits move on together.
-/// A soldier holding his place has no grip against it. FL_SHARE=1 turns it
-/// on; off by default.
+/// A soldier holding his place has no grip against it. FL_SHARE=0 turns it
+/// off.
 #[inline]
 pub(super) fn friction_share() -> bool {
     static S: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *S.get_or_init(|| friction_contact() && crate::util::env_or("FL_SHARE", 0u32) != 0)
+    *S.get_or_init(|| friction_contact() && crate::util::env_or("FL_SHARE", 1u32) != 0)
 }
 /// A soldier walking to the fight counts a comrade as in his way for his
 /// look within an arm's length (SEP_RADIUS), not a body and a short step
