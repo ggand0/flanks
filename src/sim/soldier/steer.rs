@@ -218,7 +218,8 @@ const WALL_SPEED_FRAC: f32 = 0.72;
 /// his stance against a squeeze, the acceleration and speed caps, and the
 /// shared speed with a body he runs into. Under the friction contact:
 /// the crowd walk and whether he stands, the feet's take and his legs
-/// alone, the damping and the speed cap.
+/// alone, the damping and the speed cap, and with FL_SHARE=1 the shared
+/// speed with no grip.
 #[inline]
 pub(super) fn steer(f: &Field, s: &mut Soldier, st: &mut Step) {
     let Field { speed, orders, wall, charging, fat_speed, fat_nocharge, dt, .. } = *f;
@@ -312,15 +313,15 @@ pub(super) fn steer(f: &Field, s: &mut Soldier, st: &mut Step) {
     // closing speed on the bodies he overlaps, measured against their own
     // movement, and each of the two does the same, so a runner and the man
     // he hits move on together and a shove travels through a press. The
-    // friction contact does not have it.
-    let dir = if friction { Vec2::ZERO } else { st.scan.overlap_dir };
+    // friction contact has it only with FL_SHARE=1 (`friction_share`).
+    let dir = if friction && !friction_share() { Vec2::ZERO } else { st.scan.overlap_dir };
     if dir != Vec2::ZERO {
         let into = (new_v - st.scan.overlap_vel).dot(-dir);
         if into > 0.0 {
             // A man holding his place loses less of it: his feet take the
-            // first part of the shove.
+            // first part of the shove. The friction contact has no grip.
             let mut lost = into * st.scan.overlap_share;
-            if planted {
+            if planted && !friction {
                 lost = (lost - STAND_GRIP * dt * own_spread(i)).max(0.0);
             }
             new_v += dir * lost;
