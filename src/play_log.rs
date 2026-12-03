@@ -183,25 +183,55 @@ fn log_battle_start(
     }
 }
 
-/// One regiment's line (the module docs).
-fn regiment_line(groups: &Groups, units: &Units, g: usize, t: f32) -> String {
-    let gd = &groups.list[g];
-    let goal = groups.goal(g);
-    let at = goal.unwrap_or(gd.anchor);
-    let (mut out_form, mut off_1, mut off_5, mut sum, mut max, mut n) = (0, 0, 0, 0.0f32, 0.0f32, 0usize);
+/// What a regiment's living soldiers add to its line: how many are out of
+/// formation, how many stand off their places and how far.
+#[derive(Clone, Copy, Default)]
+struct Spread {
+    out_form: usize,
+    off_1: usize,
+    off_5: usize,
+    sum: f32,
+    max: f32,
+    n: usize,
+}
+
+/// Every regiment's `Spread`, from one pass over the soldiers.
+fn spreads(groups: &Groups, units: &Units) -> Vec<Spread> {
+    let at: Vec<Vec2> = (0..groups.list.len()).map(|g| groups.goal(g).unwrap_or(groups.list[g].anchor)).collect();
+    let mut all = vec![Spread::default(); at.len()];
     for i in 0..units.len() {
-        if units.group[i] as usize != g || units.death_t[i] != 0 {
+        if units.death_t[i] != 0 {
             continue;
         }
+        let g = units.group[i] as usize;
+        let Some(s) = all.get_mut(g) else { continue };
         let p = Vec2::new(units.pos[i].x, units.pos[i].z);
-        let d = p.distance(at + units.home[i]);
-        out_form += usize::from(units.out_form[i]);
-        off_1 += usize::from(d > 1.0);
-        off_5 += usize::from(d > 5.0);
-        sum += d;
-        max = max.max(d);
-        n += 1;
+        let d = p.distance(at[g] + units.home[i]);
+        s.out_form += usize::from(units.out_form[i]);
+        s.off_1 += usize::from(d > 1.0);
+        s.off_5 += usize::from(d > 5.0);
+        s.sum += d;
+        s.max = s.max.max(d);
+        s.n += 1;
     }
+    all
+}
+
+/// Every regiment's line (the module docs), each with its line end.
+fn regiment_lines(groups: &Groups, units: &Units, t: f32) -> String {
+    let mut text = String::new();
+    for (g, spread) in spreads(groups, units).iter().enumerate() {
+        text.push_str(&regiment_line(groups, g, t, spread));
+        text.push('\n');
+    }
+    text
+}
+
+/// One regiment's line (the module docs).
+fn regiment_line(groups: &Groups, g: usize, t: f32, spread: &Spread) -> String {
+    let gd = &groups.list[g];
+    let goal = groups.goal(g);
+    let Spread { out_form, off_1, off_5, sum, max, n } = *spread;
     let order = match gd.order {
         Some(Order::Move(p)) => format!("move ({:.0}, {:.0})", p.x, p.y),
         Some(Order::Attack(e)) => {
@@ -267,9 +297,7 @@ fn log_regiments(
         log.regs = std::fs::File::create(&path).map_err(|e| warn!("[play-log] {}: {e}", path.display())).ok();
     }
     let Some(file) = log.regs.as_mut() else { return };
-    for g in 0..groups.list.len() {
-        let _ = writeln!(file, "{}", regiment_line(&groups, &units, g, t));
-    }
+    let _ = file.write_all(regiment_lines(&groups, &units, t).as_bytes());
 }
 
 /// F9: `snap-<n>.txt` (the module docs).
@@ -304,9 +332,7 @@ fn snapshot(
         );
     }
     let _ = writeln!(file, "battle time {t:.1} s\n\n# regiments");
-    for g in 0..groups.list.len() {
-        let _ = writeln!(file, "{}", regiment_line(&groups, &units, g, t));
-    }
+    let _ = file.write_all(regiment_lines(&groups, &units, t).as_bytes());
     let _ = writeln!(file, "\n# soldiers: g i x height z place_x place_z vx vz target out_of_formation hp");
     for i in 0..units.len() {
         if units.death_t[i] != 0 {
