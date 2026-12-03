@@ -468,7 +468,7 @@ impl SetupScript {
 /// Give each scripted order once its cue comes, on the battle clock: it
 /// starts when the deployment ends and stops while the game is paused. A
 /// unit that has died or broken drops its order.
-fn run_setup_script(clock: Res<BattleClock>, mut script: ResMut<SetupScript>, mut groups: ResMut<Groups>) {
+pub(crate) fn run_setup_script(clock: Res<BattleClock>, mut script: ResMut<SetupScript>, mut groups: ResMut<Groups>) {
     if script.pending.is_empty() {
         return;
     }
