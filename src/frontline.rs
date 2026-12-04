@@ -688,6 +688,20 @@ pub(crate) fn update_groups(
         open: &open,
         frame_lines: &frame_lines,
     };
+    // For every attacker, whether a living friend stands between it and
+    // its target, by the attack front's own test (orders.rs
+    // `front_on_outline`), on the places as they stood last tick. Only the
+    // no second charge rule reads it.
+    let friend_between: Option<Vec<bool>> = no_second_charge().then(|| {
+        (0..n)
+            .map(|g| match groups.list[g].order {
+                Some(crate::orders::Order::Attack(t)) if (t as usize) < n && groups.list[t as usize].count > 0 => {
+                    groups.front_on_outline(g, t as usize).is_some()
+                }
+                _ => false,
+            })
+            .collect()
+    });
 
     for (g, group) in groups.list.iter_mut().enumerate() {
         if !take_sums(g, group, &tk) {
@@ -697,7 +711,8 @@ pub(crate) fn update_groups(
         let e = engagement(g, group, &tk);
         melee_clock(g, group, &tk, &e, nearest_formed);
         contact_frame(g, group, &tk, &e);
-        charge_phase(g, group, &tk, e.engaged);
+        let friend = friend_between.as_ref().is_some_and(|v| v[g]);
+        charge_phase(g, group, &tk, e.engaged, friend);
     }
 }
 
@@ -1032,10 +1047,34 @@ fn contact_frame(g: usize, group: &mut crate::orders::GroupData, tk: &GroupsTick
     group.engaged = engaged;
 }
 
+/// A regiment whose charge at its attack target has ended starts no new
+/// charge at that target while a living friend stands between it and the
+/// target (`charge_phase`). A second charge with friends between ends in
+/// their backs: its rear ranks run on and flow through the unit ahead. The
+/// first charge, from behind a friend or not, is untouched; a new target
+/// or a clear way lets it charge again, a new order on the same target
+/// does not. FL_CHARGE_AGAIN=1 turns it off.
+#[inline]
+pub(crate) fn no_second_charge() -> bool {
+    static S: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *S.get_or_init(|| crate::util::env_or("FL_CHARGE_AGAIN", 0u32) == 0)
+}
+
 /// The approach speed, the charge and the crash.
 #[inline]
-fn charge_phase(g: usize, group: &mut crate::orders::GroupData, tk: &GroupsTick, engaged: bool) {
+fn charge_phase(
+    g: usize,
+    group: &mut crate::orders::GroupData,
+    tk: &GroupsTick,
+    engaged: bool,
+    friend_between: bool,
+) {
     let GroupsTick { sums, counts, cents, prev_cents, fwd, .. } = *tk;
+    // The spent charge belongs to one target (`no_second_charge`): an
+    // order that names another one, or none, clears it.
+    if !matches!(group.order, Some(crate::orders::Order::Attack(t)) if Some(t) == group.charge_spent_on) {
+        group.charge_spent_on = None;
+    }
     // How fast the regiment's centre closes on its attack target: the
     // mean of its men's velocities toward it, smoothed like adv_speed.
     let toward = match group.order {
@@ -1057,6 +1096,7 @@ fn charge_phase(g: usize, group: &mut crate::orders::GroupData, tk: &GroupsTick,
     // Charge phase: explicit attack order, inside charge range of the
     // target, not yet in contact, and running at it.
     let charging = if engaged || group.state.is_broken() {
+        group.charge_refused = false;
         false
     } else if let Some(crate::orders::Order::Attack(t)) = group.order {
         // An archer regiment with arrows left is VOLLEYING, not
@@ -1074,15 +1114,36 @@ fn charge_phase(g: usize, group: &mut crate::orders::GroupData, tk: &GroupsTick,
         // that run is a charge too.
         let near = cents[t].distance(group.centroid) < CHARGE_RANGE
             || (crate::sim::soldier::friction_contact() && group.hostile_near);
-        counts[t] > 0
+        let start = counts[t] > 0
             && near
             && !(group.kind == crate::unit_types::KIND_ARCHER
                 && group.ammo_left > 0
                 && !group.melee)
-            && running
+            && running;
+        // A regiment whose charge at this target has ended does not start
+        // another at it while a friend stands between (`no_second_charge`);
+        // one already in its charge keeps it.
+        let spent = no_second_charge()
+            && !group.charging
+            && friend_between
+            && group.charge_spent_on == Some(t as u32);
+        // Log only: the first tick of each run of refused starts.
+        if start && spent && !group.charge_refused {
+            info!("regiment {g} DOES NOT CHARGE AGAIN");
+        }
+        group.charge_refused = start && spent;
+        start && !spent
     } else {
+        group.charge_refused = false;
         false
     };
+    // The tick a charge at the attack target ends (CHARGE ENDS below,
+    // engaged or not), that target is spent.
+    if group.charging && !charging {
+        if let Some(crate::orders::Order::Attack(t)) = group.order {
+            group.charge_spent_on = Some(t);
+        }
+    }
     if charging != group.charging {
         info!(
             "regiment {g} {}",
