@@ -1139,10 +1139,11 @@ fn charge_phase(
     };
     // The tick a charge at the attack target ends (CHARGE ENDS below,
     // engaged or not), that target is spent.
-    if group.charging && !charging {
-        if let Some(crate::orders::Order::Attack(t)) = group.order {
-            group.charge_spent_on = Some(t);
-        }
+    if group.charging
+        && !charging
+        && let Some(crate::orders::Order::Attack(t)) = group.order
+    {
+        group.charge_spent_on = Some(t);
     }
     if charging != group.charging {
         info!(
