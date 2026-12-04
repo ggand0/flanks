@@ -186,6 +186,13 @@ pub struct GroupData {
     /// The centroid's speed toward its attack target, smoothed (m/s): a
     /// charge runs only while the regiment closes on its target.
     pub approach_speed: f32,
+    /// The attack target the regiment's last charge ended on: it starts no
+    /// new charge at it while a friend stands between (frontline.rs
+    /// `no_second_charge`). None once its order names another target or none.
+    pub charge_spent_on: Option<u32>,
+    /// Log only: a charge start was refused last tick by the no second
+    /// charge rule alone, so its log line is written once a refusal.
+    pub charge_refused: bool,
     /// Ticks the crash may last at most: the block's depth over the
     /// charge pace, the time its rear needs to arrive.
     pub crash_cap: u16,
@@ -357,6 +364,8 @@ impl GroupData {
             crash_ticks: 0,
             adv_speed: 0.0,
             approach_speed: 0.0,
+            charge_spent_on: None,
+            charge_refused: false,
             crash_cap: 0,
             seen_target: None,
             retarget: false,
