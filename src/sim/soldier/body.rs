@@ -415,6 +415,16 @@ pub(super) fn share_over() -> f32 {
     static S: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
     *S.get_or_init(|| crate::util::env_or("FL_SHARE_OVER", 3.0f32))
 }
+/// A soldier keeps the shared speed that carries him the way he wishes to
+/// go, no faster than he wishes to go. The rest is a push like any other:
+/// his feet take back the first FEET x dt of it on the tick it lands and
+/// the remainder on the ticks after (`steer`, `integrate`).
+/// FL_SHARE_FEET=0 turns it off: his feet then take none of it back.
+#[inline]
+pub(super) fn share_feet() -> bool {
+    static S: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *S.get_or_init(|| crate::util::env_or("FL_SHARE_FEET", 1u32) != 0)
+}
 /// A soldier walking to the fight counts a comrade as in his way for his
 /// look within an arm's length (SEP_RADIUS), not a body and a short step
 /// ahead of him (`look_around`). His stop is the arm's length rule's

@@ -219,7 +219,8 @@ const WALL_SPEED_FRAC: f32 = 0.72;
 /// shared speed with a body he runs into. Under the friction contact:
 /// the crowd walk and whether he stands, the feet's take and his legs
 /// alone, the damping and the speed cap, and the shared speed of the
-/// closing faster than the setting apart takes unless FL_SHARE=0.
+/// closing faster than the setting apart takes unless FL_SHARE=0, of which
+/// his feet take the part he has no wish for (`share_feet`).
 #[inline]
 pub(super) fn steer(f: &Field, s: &mut Soldier, st: &mut Step) {
     let Field { speed, orders, wall, charging, fat_speed, fat_nocharge, dt, .. } = *f;
@@ -331,7 +332,39 @@ pub(super) fn steer(f: &Field, s: &mut Soldier, st: &mut Step) {
     // speed on the bodies he overlaps beyond what the setting apart takes
     // (`Contact::touch`).
     if st.scan.trade != Vec2::ZERO {
-        new_v += st.scan.trade;
+        if share_feet() {
+            let t = st.scan.trade;
+            let tl = t.length();
+            let u = t / tl; // away from the bodies he closes on
+            // His own speed toward them at the tick's start, the speed the
+            // trade was worked out from (`Contact::touch`, `my_vel`).
+            let approach = (-s.vel.xz().dot(u)).max(0.0);
+            // What only stops his own approach is his to give up. What is
+            // beyond that is speed a body that ran into him hands him.
+            let handed = u * (tl - approach).max(0.0);
+            // The part of it that carries him the way he wishes to go, no
+            // faster than he wishes to go, is his to keep. `desired` is his
+            // wish as his legs steer to it this tick (after the brake's
+            // fade, the paces, the stagger's zero).
+            let wl = desired.length();
+            let wished = if wl > 1e-3 {
+                let wd = desired / wl;
+                wd * handed.dot(wd).clamp(0.0, wl)
+            } else {
+                Vec2::ZERO
+            };
+            let unwished = handed - wished;
+            let ul = unwished.length();
+            // His feet hold the first FEET x dt of the speed he has no wish for.
+            let held = if ul > 1e-9 { unwished * (ul.min(FEET * dt) / ul) } else { Vec2::ZERO };
+            new_v += t - held;
+            // What is left of it is speed the contacts put into him, which
+            // his feet keep taking back like any push (`integrate`,
+            // `held_total`).
+            st.walk.trade = unwished - held;
+        } else {
+            new_v += st.scan.trade;
+        }
     }
     st.walk.new_v = new_v;
 }
@@ -630,7 +663,15 @@ pub(super) fn slide(f: &Field, i: usize, st: &mut Step) {
             (true, true)
         };
         if edge_stop() {
-            st.walk.new_v = stopped_velocity(new_v, step, stop_x, stop_z);
+            let stopped = stopped_velocity(new_v, step, stop_x, stop_z);
+            // On an axis the edge stopped, the shared speed his feet were
+            // to take back is gone with the rest of his speed on it.
+            let t = st.walk.trade;
+            st.walk.trade = Vec2::new(
+                if stopped.x != new_v.x { 0.0 } else { t.x },
+                if stopped.y != new_v.y { 0.0 } else { t.y },
+            );
+            st.walk.new_v = stopped;
         }
     }
     // An edge across his motion over blocked ground (a crowd pushed him
@@ -663,12 +704,15 @@ pub(super) fn integrate(f: &Field, s: &mut Soldier, st: &mut Step) {
     // the setting apart, the field's edge and the step off blocked ground
     // did to it beyond his legs' speed is added to the total his feet take
     // back. His legs' speed is the one `slide` left, after an edge he could
-    // not pass stopped it, so a rail's stop is not a push his feet take back.
+    // not pass stopped it, so a rail's stop is not a push his feet take back,
+    // less the shared speed `steer` left for his feet to take back
+    // (`Walk::trade`).
     if friction_contact() && dt > 0.0 {
         let p = pos_prev[s.i];
         let kept = (next - Vec2::new(p.x, p.z)) / dt;
         *s.vel = Vec3::new(kept.x, 0.0, kept.y);
-        *s.imposed = held_total(*s.imposed, kept, new_v);
+        let legs_v = new_v - st.walk.trade;
+        *s.imposed = held_total(*s.imposed, kept, legs_v);
     }
 }
 
