@@ -219,8 +219,8 @@ const WALL_SPEED_FRAC: f32 = 0.72;
 /// shared speed with a body he runs into. Under the friction contact:
 /// the crowd walk and whether he stands, the feet's take and his legs
 /// alone, the damping and the speed cap, and the shared speed of the
-/// closing faster than the setting apart takes unless FL_SHARE=0, of which
-/// his feet take the part he has no wish for (`share_feet`).
+/// closing above `share_over` unless FL_SHARE=0, of which his feet take
+/// the part he has no wish for (`share_feet`).
 #[inline]
 pub(super) fn steer(f: &Field, s: &mut Soldier, st: &mut Step) {
     let Field { speed, orders, wall, charging, fat_speed, fat_nocharge, dt, .. } = *f;
@@ -329,8 +329,7 @@ pub(super) fn steer(f: &Field, s: &mut Soldier, st: &mut Step) {
         }
     }
     // The shared speed under the friction contact: his part of the closing
-    // speed on the bodies he overlaps beyond what the setting apart takes
-    // (`Contact::touch`).
+    // speed on the bodies he overlaps above `share_over` (`Contact::touch`).
     if st.scan.trade != Vec2::ZERO {
         if share_feet() {
             let t = st.scan.trade;

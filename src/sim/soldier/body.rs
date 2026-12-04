@@ -396,24 +396,23 @@ pub(super) fn still_brake() -> bool {
     *S.get_or_init(|| friction_contact() && !std::env::var("FL_BRAKE").is_ok_and(|v| v == "density"))
 }
 /// Under the friction contact two soldiers whose bodies overlap share the
-/// part of their closing speed that the setting apart cannot take
-/// (`share_over`), by weight, along the line between the two bodies
-/// (`Contact::touch`): a runner and the soldier he hits move on together,
-/// and a walker leaning on a soldier hands him nothing. FL_SHARE=0 turns it
-/// off.
+/// part of their closing speed above `share_over` (all of it by default),
+/// by weight, along the line between the two bodies (`Contact::touch`): a
+/// runner and the soldier he hits move on together, and a walker leaning
+/// on a soldier hands him his share too. FL_SHARE=0 turns it off.
 #[inline]
 pub(super) fn friction_share() -> bool {
     static S: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *S.get_or_init(|| friction_contact() && crate::util::env_or("FL_SHARE", 1u32) != 0)
 }
-/// The closing speed the setting apart takes by itself, m/s: it moves a
-/// body 10 cm a tick at most, 3 m/s. Two overlapping bodies share only
-/// what they close faster than this (`friction_share`). FL_SHARE_OVER sets
-/// it.
+/// Two overlapping bodies share their closing speed above this, m/s
+/// (`friction_share`): 0 by default, so every touch shares. FL_SHARE_OVER
+/// sets it; 3.0 is what the setting apart takes by itself (it moves a body
+/// 10 cm a tick at most).
 #[inline]
 pub(super) fn share_over() -> f32 {
     static S: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
-    *S.get_or_init(|| crate::util::env_or("FL_SHARE_OVER", 3.0f32))
+    *S.get_or_init(|| crate::util::env_or("FL_SHARE_OVER", 0.0f32))
 }
 /// A soldier keeps the shared speed that carries him the way he wishes to
 /// go, no faster than he wishes to go. The rest is a push like any other:
