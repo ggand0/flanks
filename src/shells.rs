@@ -68,6 +68,7 @@ impl PluginGroup for ViewPlugins {
             .add(crate::frame_log::FrameLogPlugin)
             .add(crate::play_log::PlayLogViewPlugin)
             .add(crate::sprite_bake::SpriteBakePlugin)
+            .add(crate::pose_log::PoseLogPlugin)
             .add(crate::shots::ShotsPlugin)
             .add(crate::video::VideoPlugin)
             .add(crate::start_hold::StartHoldPlugin)
