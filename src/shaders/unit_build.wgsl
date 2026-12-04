@@ -662,7 +662,10 @@ fn is_cut(kind: u32, swing: u32) -> bool {
 // one play per the ground it covers, so his feet keep to the ground.
 // A play starts and ends in the ready pose, so he changes clip only
 // there. When he stops or speeds up into his gait, the foot in the air
-// lands at the clip's own pace and he settles into his stance. Returns
+// lands at the clip's own pace and he settles into his stance. It lands
+// the nearer way: a foot barely lifted is put back down where it stood,
+// so a man nudged for a moment does not play a whole step on the spot;
+// one past the middle of its step is set down ahead. Returns
 // the record's fourth position float: the clip slot, plus 4 times the
 // place in the play and 4096 times his weight in it, both in 1023rds.
 fn steps(sm: ptr<function, Smooth>, kind: u32, vel: vec2<f32>, yaw: f32, alive: bool) -> f32 {
@@ -687,10 +690,14 @@ fn steps(sm: ptr<function, Smooth>, kind: u32, vel: vec2<f32>, yaw: f32, alive: 
         (*sm).step_w = min((*sm).step_w + ease, 1.0);
     } else {
         // A step is half a play: one foot moves. The foot in the air
-        // lands, then he settles.
+        // lands the nearer way, then he settles.
         let half = x * 2.0;
-        if half - floor(half) > 0.0 {
-            x = min(x + params.dt / max(params.step_len[kind][(*sm).step_clip], 0.01), (floor(half) + 1.0) * 0.5);
+        let f = half - floor(half);
+        let pace = params.dt / max(params.step_len[kind][(*sm).step_clip], 0.01);
+        if f > 0.0 && f < 0.5 {
+            x = max(x - pace, floor(half) * 0.5);
+        } else if f > 0.0 {
+            x = min(x + pace, (floor(half) + 1.0) * 0.5);
         } else {
             (*sm).step_w = max((*sm).step_w - ease, 0.0);
         }
