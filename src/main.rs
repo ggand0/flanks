@@ -26,6 +26,7 @@ mod orders;
 mod overlay;
 mod picker;
 mod play_log;
+mod pose_log;
 mod regiments;
 mod render_units;
 mod render_units_gpu;
