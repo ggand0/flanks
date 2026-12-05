@@ -236,6 +236,10 @@ pub(super) fn steer(f: &Field, s: &mut Soldier, st: &mut Step) {
     let mut desired = st.desired;
     let friction = friction_contact();
     crowd_walk(f, st, friction, &mut desired);
+    if st.tr.on {
+        st.tr.desired_in = st.desired;
+        st.tr.way = on_his_way(s, st);
+    }
     if friction {
         keep_stood(s, st, desired);
     }
@@ -265,8 +269,18 @@ pub(super) fn steer(f: &Field, s: &mut Soldier, st: &mut Step) {
         // Thrown clear of the bodies he catches his footing
         // (`catch_footing`). A staggered soldier reels and does not.
         if st.scan.corr.length_squared() < 1e-12 && *s.swing & crate::units::SWING_STAGGERED == 0 {
-            v -= catch_footing(v, desired, cut.length(), dt);
+            let foot = catch_footing(v, desired, cut.length(), dt);
+            v -= foot;
+            if st.tr.on {
+                st.tr.foot = foot;
+            }
         }
+        if st.tr.on {
+            st.tr.cut = cut;
+        }
+    }
+    if st.tr.on {
+        st.tr.v_feet = v;
     }
     // Jammed units stop shoving entirely: at full jam the crowd is
     // quasi-static and overlap resolution is purely positional — force-based
@@ -303,6 +317,10 @@ pub(super) fn steer(f: &Field, s: &mut Soldier, st: &mut Step) {
     // Viscous damping in the press: bleeds the spring energy that otherwise
     // ping-pongs between neighbors every tick.
     new_v *= 1.0 - 0.4 * st.walk.body_jam;
+    if st.tr.on {
+        st.tr.legs = accel * dt;
+        st.tr.damp = 1.0 - 0.4 * st.walk.body_jam;
+    }
     // Slight overspeed under crowd pressure; a man squeezing through a
     // crack goes at a walk at most.
     let vmax = if squeezing(*s.stuck) { SQUEEZE_CAP } else { speed[i] * 1.15 };
@@ -360,6 +378,9 @@ pub(super) fn steer(f: &Field, s: &mut Soldier, st: &mut Step) {
             // His feet hold the first FEET x dt of the speed he has no wish for.
             let held = if ul > 1e-9 { unwished * (ul.min(FEET * dt) / ul) } else { Vec2::ZERO };
             new_v += t - held;
+            if st.tr.on {
+                st.tr.share = t - held;
+            }
             // What is left of it is speed the contacts put into him, which
             // his feet keep taking back like any push (`integrate`,
             // `held_total`).
