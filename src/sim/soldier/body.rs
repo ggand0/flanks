@@ -395,6 +395,16 @@ pub(super) fn still_brake() -> bool {
     static S: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *S.get_or_init(|| friction_contact() && !std::env::var("FL_BRAKE").is_ok_and(|v| v == "density"))
 }
+/// Once his regiment charges, each soldier keeps running in until he
+/// himself is stopped by the men ahead of him, has an enemy within his
+/// reach, is at his place or leaves his rank, even after the regiment's
+/// crash has ended (motion.rs `keep_running_in`). FL_RUN_IN=0 ends
+/// every soldier's run with his regiment's crash.
+#[inline]
+pub(super) fn run_in_on() -> bool {
+    static S: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *S.get_or_init(|| crate::util::env_or("FL_RUN_IN", 1u8) != 0)
+}
 /// Under the friction contact two soldiers whose bodies overlap share the
 /// part of their closing speed above `share_over` (all of it by default),
 /// by weight, along the line between the two bodies (`Contact::touch`): a

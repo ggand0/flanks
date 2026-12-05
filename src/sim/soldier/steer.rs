@@ -223,7 +223,7 @@ const WALL_SPEED_FRAC: f32 = 0.72;
 /// the part he has no wish for (`share_feet`).
 #[inline]
 pub(super) fn steer(f: &Field, s: &mut Soldier, st: &mut Step) {
-    let Field { speed, orders, wall, charging, fat_speed, fat_nocharge, dt, .. } = *f;
+    let Field { speed, orders, wall, fat_speed, dt, .. } = *f;
     let i = s.i;
     let gi = st.gi;
     let dying = st.dying;
@@ -235,7 +235,7 @@ pub(super) fn steer(f: &Field, s: &mut Soldier, st: &mut Step) {
     let jam = st.walk.jam;
     let mut desired = st.desired;
     let friction = friction_contact();
-    crowd_walk(f, st, friction, &mut desired);
+    crowd_walk(st, friction, &mut desired);
     if st.tr.on {
         st.tr.desired_in = st.desired;
         st.tr.way = on_his_way(s, st);
@@ -248,7 +248,7 @@ pub(super) fn steer(f: &Field, s: &mut Soldier, st: &mut Step) {
     // from both states by construction.
     if wall[gi] != 0 {
         desired *= WALL_SPEED_FRAC;
-    } else if charging[gi] && !dying && !routed && !fat_nocharge[gi] {
+    } else if st.runs_in && !dying && !routed {
         desired *= CHARGE_SPEED_BOOST;
     }
     desired *= fat_speed[gi];
@@ -395,9 +395,7 @@ pub(super) fn steer(f: &Field, s: &mut Soldier, st: &mut Step) {
 /// The crowd walk (`steer`, CROWD_WALK): his wish cut to a walk when
 /// bodies press on all four sides of him.
 #[inline]
-fn crowd_walk(f: &Field, st: &mut Step, friction: bool, desired: &mut Vec2) {
-    let Field { charging, fat_nocharge, .. } = *f;
-    let gi = st.gi;
+fn crowd_walk(st: &mut Step, friction: bool, desired: &mut Vec2) {
     let dying = st.dying;
     let routed = st.routed;
     // The crowd walk under the friction contact: with bodies overlapping
@@ -408,8 +406,8 @@ fn crowd_walk(f: &Field, st: &mut Step, friction: bool, desired: &mut Vec2) {
     // cut to the walk, and both parts by the same share, as if it had been
     // cut before the brake: the brake and the standing test (`keep_stood`)
     // see the walk. A routed soldier flees, a dying one is not steering, and a
-    // regiment in its charge runs by order.
-    let charge_run = charging[gi] && !fat_nocharge[gi];
+    // soldier running in from his regiment's charge runs (`keep_running_in`).
+    let charge_run = st.runs_in;
     if friction && !dying && !routed && !charge_run {
         let whole = *desired + st.walk.fade;
         let p4 = st.scan.press4;

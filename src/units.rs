@@ -150,6 +150,11 @@ pub struct Units {
     /// (sim/soldier/body.rs `BRACE`), a walking one only against the other side
     /// (`BRACE_BASIC`).
     pub stood: Column<bool>,
+    /// He is still running in from his regiment's charge (sim/soldier/
+    /// `keep_running_in`): set while his regiment charges or crashes, kept
+    /// after that until the men ahead have stopped him, an enemy is in his
+    /// reach, he is at his place or he is out of his rank.
+    pub run_in: Column<bool>,
     /// Bumped every time a battle rebuilds this world. A sim tick job
     /// computed from an older world carries indices that mean nothing
     /// here: sim/mod.rs drops it instead of installing it.
@@ -318,4 +323,5 @@ pub fn push_unit(
     units.aim.push(Vec2::NAN);
     units.imposed.push(Vec2::ZERO);
     units.stood.push(true);
+    units.run_in.push(false);
 }

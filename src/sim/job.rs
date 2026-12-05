@@ -143,6 +143,7 @@ pub struct TickJob {
     pub(crate) aim_in: Arc<Vec<Vec2>>,
     pub(crate) imposed_in: Arc<Vec<Vec2>>,
     pub(crate) stood_in: Arc<Vec<bool>>,
+    pub(crate) run_in_in: Arc<Vec<bool>>,
     pub(crate) quarry_in: Arc<Vec<u32>>,
     // Read only to pack the render snapshot.
     pub(crate) pos_prev_in: Arc<Vec<Vec3>>,
@@ -174,9 +175,13 @@ pub struct TickJob {
     pub(crate) aim: Vec<Vec2>,
     pub(crate) imposed: Vec<Vec2>,
     pub(crate) stood: Vec<bool>,
+    pub(crate) run_in: Vec<bool>,
     pub(crate) quarry: Vec<u32>,
     // Per-regiment command snapshot, taken at prep.
     pub(crate) orders: Vec<Option<Vec2>>,
+    /// Per regiment: where its charge and its crash take it (`run_goals`),
+    /// for its soldiers still running in after the crash has ended.
+    pub(crate) run_goal: Vec<Option<Vec2>>,
     pub(crate) anchors: Vec<Vec2>,
     pub(crate) reg_broken: Vec<bool>,
     pub(crate) press: Vec<bool>,
@@ -338,6 +343,7 @@ impl TickJob {
         self.aim_in = Default::default();
         self.imposed_in = Default::default();
         self.stood_in = Default::default();
+        self.run_in_in = Default::default();
         self.quarry_in = Default::default();
         self.pos_prev_in = Default::default();
         self.color_in = Default::default();
@@ -434,6 +440,7 @@ pub(crate) fn prepare_tick(
     );
     let t3 = std::time::Instant::now();
     job.orders = resolve_orders(groups, routes);
+    job.run_goal = run_goals(groups, routes);
     routes.fill_job(&mut job.plan_requests, &mut job.routes, &mut job.nav, groups.list.len());
     snapshot_regiments(job, groups, terrain);
     let t4 = std::time::Instant::now();
@@ -527,6 +534,7 @@ fn share_columns(job: &mut TickJob, units: &Units) {
     job.aim_in = units.aim.share();
     job.imposed_in = units.imposed.share();
     job.stood_in = units.stood.share();
+    job.run_in_in = units.run_in.share();
     job.quarry_in = units.quarry.share();
     job.pos_prev_in = units.pos_prev.share();
     job.color_in = units.color.share();
@@ -555,6 +563,7 @@ fn share_columns(job: &mut TickJob, units: &Units) {
     fit(&mut job.aim, n);
     fit(&mut job.imposed, n);
     fit(&mut job.stood, n);
+    fit(&mut job.run_in, n);
     fit(&mut job.quarry, n);
 }
 
@@ -2048,6 +2057,28 @@ fn resolve_orders(groups: &Groups, routes: &crate::sim::route::Routes) -> Vec<Op
         })
         .collect();
     orders
+}
+
+/// Where each regiment's charge and crash take it this tick: an attack
+/// order's target's current centroid, on the regiment's route
+/// (orders.rs `goal` in the charge), whether or not the regiment holds a
+/// contact frame. None for a regiment with no attack order on a living
+/// target, or one standing off to shoot. Its soldiers still running in
+/// after the crash has ended head there (sim/soldier/ `keep_running_in`).
+fn run_goals(groups: &Groups, routes: &crate::sim::route::Routes) -> Vec<Option<Vec2>> {
+    (0..groups.list.len())
+        .map(|g| {
+            let gd = &groups.list[g];
+            match gd.order {
+                Some(crate::orders::Order::Attack(t))
+                    if groups.list[t as usize].count > 0 && !gd.standoff && gd.skirmish_hold.is_none() =>
+                {
+                    Some(routes.frame(g, groups.list[t as usize].centroid))
+                }
+                _ => None,
+            }
+        })
+        .collect()
 }
 
 /// The per-regiment state the kernel reads, snapshotted into the job,

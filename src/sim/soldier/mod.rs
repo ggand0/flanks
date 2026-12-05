@@ -105,6 +105,9 @@ pub(crate) struct Field<'a> {
     pub form_face: &'a [Vec2],
     pub wall: &'a [u8],
     pub charging: &'a [bool],
+    /// Per regiment: where its charge and crash take it (sim/job.rs
+    /// `run_goals`).
+    pub run_goal: &'a [Option<Vec2>],
     pub fat_speed: &'a [f32],
     pub fat_nocharge: &'a [bool],
     pub shoot_at: &'a [Option<crate::sim::job::ShootAt>],
@@ -165,6 +168,10 @@ pub(crate) struct Soldier<'a> {
     pub imposed: &'a mut Vec2,
     /// He stood last tick (`steer`); read by the scan, then written anew.
     pub stood: &'a mut bool,
+    /// He is still running in from his regiment's charge
+    /// (`keep_running_in`); read at the tick's start (`begin`), then written
+    /// anew after the scan.
+    pub run_in: &'a mut bool,
 }
 
 /// The rows of one chunk of soldiers, in index order.
@@ -190,6 +197,7 @@ pub(crate) struct Rows<'a> {
     pub aim: &'a mut [Vec2],
     pub imposed: &'a mut [Vec2],
     pub stood: &'a mut [bool],
+    pub run_in: &'a mut [bool],
 }
 
 /// What a chunk emits beside its rows: landed swings, loosed arrows, and
@@ -228,6 +236,16 @@ struct Step {
     /// From his wish to his step (`drive`, `yield_to_crowd`, `try_a_side`,
     /// `steer`, `slide`).
     walk: Walk,
+    /// He runs in this tick (`keep_running_in`): his regiment charges or
+    /// crashes, or he is still running in from its charge. He does not
+    /// slow for his place (`drive`), the men ahead do not fade his wish
+    /// (`yield_to_crowd`), he keeps the charge pace (`steer`) and he is
+    /// not cut to the crowd walk (`crowd_walk`).
+    runs_in: bool,
+    /// He is still running in from his regiment's charge after its crash
+    /// has ended (`keep_running_in`): he heads where the crash took him
+    /// (`drive`), and he has no mark to keep (`look_around`).
+    runs_on: bool,
     /// FL_TRACE's record of this tick (trace.rs); read by nothing else.
     tr: trace::Rec,
 }
@@ -489,19 +507,21 @@ pub(crate) fn tick_chunk(f: &Field, rows: Rows, out: &mut ChunkOut) {
             aim: &mut rows.aim[j],
             imposed: &mut rows.imposed[j],
             stood: &mut rows.stood[j],
+            run_in: &mut rows.run_in[j],
         };
         let tr = trace::open(f, &s);
         let mut st = begin(f, &mut s);
         st.tr = tr;
         drive(f, &mut s, &mut st, out.asks);
         scan(f, &mut s, &mut st, out, &mut cands);
+        keep_running_in(f, &mut s, &mut st);
         look_around(f, &mut s, &mut st);
         choose_opening(f, &mut s, &mut st);
         hold_the_frame(f, &mut st);
         acquire(f, &mut s, &mut st);
         decide_to_join(f, &mut s, &mut st);
         swing(f, &mut s, &mut st, out);
-        yield_to_crowd(f, &mut st);
+        yield_to_crowd(&mut st);
         keep_arm_length(&mut st);
         step_into_opening(&mut st);
         try_a_side(f, &mut s, &mut st);
@@ -568,6 +588,7 @@ fn begin(f: &Field, s: &mut Soldier) -> Step {
     }
     let committed = *s.out_form;
     let join_fp = if in_melee { fight_point[gi] } else { None };
+    let (runs_in, runs_on) = running_in(f, gi, *s.run_in, dying, routed);
     Step {
         p,
         gi,
@@ -591,6 +612,8 @@ fn begin(f: &Field, s: &mut Soldier) -> Step {
             face_target: None,
         },
         walk: Walk::NONE,
+        runs_in,
+        runs_on,
         tr: trace::Rec::default(),
     }
 }
