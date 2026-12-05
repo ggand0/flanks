@@ -331,7 +331,7 @@ pub(super) fn steer(f: &Field, s: &mut Soldier, st: &mut Step) {
     // The shared speed under the friction contact: his part of the closing
     // speed on the bodies he overlaps above `share_over` (`Contact::touch`).
     if st.scan.trade != Vec2::ZERO {
-        if share_feet() {
+        if share_feet() != 0 {
             let t = st.scan.trade;
             let tl = t.length();
             let u = t / tl; // away from the bodies he closes on
@@ -344,9 +344,12 @@ pub(super) fn steer(f: &Field, s: &mut Soldier, st: &mut Step) {
             // The part of it that carries him the way he wishes to go, no
             // faster than he wishes to go, is his to keep. `desired` is his
             // wish as his legs steer to it this tick (after the brake's
-            // fade, the paces, the stagger's zero).
+            // fade, the paces, the stagger's zero). With FL_SHARE_FEET=2 he
+            // keeps none of it.
             let wl = desired.length();
-            let wished = if wl > 1e-3 {
+            let wished = if share_feet() == 2 {
+                Vec2::ZERO
+            } else if wl > 1e-3 {
                 let wd = desired / wl;
                 wd * handed.dot(wd).clamp(0.0, wl)
             } else {
