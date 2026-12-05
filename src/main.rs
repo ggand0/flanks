@@ -41,6 +41,7 @@ mod shots;
 mod sim;
 mod spatial;
 mod sprite_bake;
+mod start_hold;
 mod terrain;
 mod town;
 mod town_layout;
@@ -51,6 +52,7 @@ mod unit_types;
 mod units;
 mod util;
 mod vegetation;
+mod video;
 mod water;
 mod window_icon;
 
@@ -132,12 +134,12 @@ fn main() -> AppExit {
     cli::init();
     let mut app = App::new();
     let args = cli::args();
-    if args.headless && args.shots.is_none() {
+    if !args.draws() {
         shells::headless(&mut app, task_pool_options());
         app.add_systems(Startup, log_task_pools);
     } else {
-        // The windowed game, or with --headless --shots the same game
-        // drawing into an image with no window.
+        // The windowed game, or with --headless --shots or --video the
+        // same game drawing into an image with no window.
         with_view(&mut app, !args.headless);
         if args.headless {
             shells::headless_render(&mut app);
@@ -145,6 +147,12 @@ fn main() -> AppExit {
     }
     let exit = app.run();
     shells::remove_status();
+    // Once the app has quit, the video's file is written out before the
+    // process ends.
+    if let Err(e) = video::finish() {
+        error!("--video: {e}");
+        return AppExit::from_code(1);
+    }
     exit
 }
 

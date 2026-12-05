@@ -12,6 +12,11 @@
 //!               tick (shots.rs); with --headless the run carries the
 //!               renderer, with no window
 //!   --shots-dir DIR  the pictures' folder
+//!   --video FILE  write an mp4 of the battle from its first tick to the
+//!               run's end, at 1x game speed (video.rs); with --headless
+//!               the run carries the renderer, with no window
+//!   --video-fps F  the video's frame rate, a whole multiple of the tick
+//!               rate (default the largest one up to 60)
 //!   --max-men N a headless run refuses a battle of more than N soldiers
 //!               (exit 75), for runs beside a running game
 //!
@@ -38,9 +43,36 @@ pub struct Args {
     pub shots_dir: Option<std::path::PathBuf>,
     /// The most soldiers a headless run takes on.
     pub max_men: Option<usize>,
+    /// The video's file.
+    pub video: Option<std::path::PathBuf>,
+    /// The video's frames a second as given; `video_fps` adds the default.
+    pub video_fps: Option<u32>,
+}
+
+/// The sim's ticks a second as a whole number, which the video's frame rate
+/// is a multiple of.
+pub fn tick_rate() -> u32 {
+    let hz = crate::game_state::SIM_HZ;
+    debug_assert!(hz.fract() == 0.0, "the video needs a whole tick rate");
+    hz as u32
+}
+
+impl Args {
+    /// The video's frames a second: `--video-fps`, else the largest
+    /// multiple of the tick rate up to 60.
+    pub fn video_fps(&self) -> u32 {
+        self.video_fps.unwrap_or((60 / tick_rate()).max(1) * tick_rate())
+    }
+
+    /// A run that draws: the windowed game, or a headless run with
+    /// pictures or a video.
+    pub fn draws(&self) -> bool {
+        !self.headless || self.shots.is_some() || self.video.is_some()
+    }
 }
 
 const USAGE: &str = "usage: flanks [--ticks N] [--seed N] [--headless [--max-men N] | --speed X] [--shots N [--shots-dir DIR]]
+              [--video FILE [--video-fps F]]
   --ticks N   run N sim ticks of the battle, print its hash at tick N, then quit
   --seed N    fix the spawn offsets (as FL_SEED=N) and the enemy army's roll
   --headless  run the sim with no window as fast as it goes; needs --ticks,
@@ -49,8 +81,13 @@ const USAGE: &str = "usage: flanks [--ticks N] [--seed N] [--headless [--max-men
   --shots N   save a picture every N sim ticks and at the run's last tick, as
               tick-000150.png and so on; --headless then carries the renderer
   --shots-dir DIR  the pictures' folder (default tmp/runs/shots/<start time>/)
-  --max-men N with --headless and no --shots: quit with exit code 75 before the
-              first tick when the battle holds more than N soldiers";
+  --video FILE  write an mp4 (H.264, through ffmpeg on PATH) of the battle from
+              its first tick to the run's end, playing at 1x game speed however
+              fast the run goes; --headless then carries the renderer
+  --video-fps F  the video's frames a second, a whole multiple of the 30 sim
+              ticks a second (default 60); each tick is drawn F/30 times
+  --max-men N with --headless and no --shots or --video: quit with exit code 75
+              before the first tick when the battle holds more than N soldiers";
 
 static ARGS: std::sync::OnceLock<Args> = std::sync::OnceLock::new();
 
@@ -59,6 +96,10 @@ static ARGS: std::sync::OnceLock<Args> = std::sync::OnceLock::new();
 pub fn init() {
     match parse(std::env::args().skip(1)) {
         Ok(mut args) => {
+            if let Err(e) = crate::video::check_launch(&args) {
+                eprintln!("flanks: {e}\n{USAGE}");
+                std::process::exit(2);
+            }
             // A headless run always repeats: its seed is FL_SEED's when no
             // --seed is given, the army rolls included.
             if args.headless && args.seed.is_none() {
@@ -92,6 +133,8 @@ fn parse(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
             "--shots" => args.shots = Some(number("--shots")?.max(1)),
             "--max-men" => args.max_men = Some(number("--max-men")? as usize),
             "--shots-dir" => args.shots_dir = Some(it.next().ok_or("--shots-dir needs a folder")?.into()),
+            "--video" => args.video = Some(it.next().ok_or("--video needs a file")?.into()),
+            "--video-fps" => args.video_fps = Some(number("--video-fps")?),
             "--speed" => {
                 let v = it.next().ok_or("--speed needs a number")?;
                 match v.parse::<f64>() {
@@ -109,8 +152,17 @@ fn parse(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
     if args.headless && args.ticks.is_none() {
         return Err("--headless needs --ticks".into());
     }
-    if args.max_men.is_some() && (!args.headless || args.shots.is_some()) {
-        return Err("--max-men is for a headless run without --shots".into());
+    if args.max_men.is_some() && args.draws() {
+        return Err("--max-men is for a headless run without --shots or --video".into());
+    }
+    if args.video_fps.is_some() && args.video.is_none() {
+        return Err("--video-fps needs --video".into());
+    }
+    let hz = tick_rate();
+    if let Some(fps) = args.video_fps
+        && (fps == 0 || !fps.is_multiple_of(hz))
+    {
+        return Err(format!("--video-fps needs a whole multiple of the {hz} sim ticks a second, got {fps}"));
     }
     if args.shots_dir.is_some() && args.shots.is_none() {
         return Err("--shots-dir needs --shots".into());
@@ -277,5 +329,16 @@ mod tests {
         assert!(parsed("--max-men 500").is_err(), "the limit is for headless runs");
         assert!(parsed("--headless --ticks 9 --shots 3 --max-men 500").is_err(), "not with the renderer");
         assert!(parsed("--headless --ticks 9 --max-men x").is_err());
+        assert_eq!(
+            parsed("--headless --ticks 9 --video a.mp4"),
+            Ok(Args { ticks: Some(9), headless: true, video: Some("a.mp4".into()), ..default() })
+        );
+        assert_eq!(parsed("--video a.mp4").map(|a| a.video_fps()), Ok(60));
+        assert_eq!(parsed("--video a.mp4 --video-fps 90").map(|a| a.video_fps()), Ok(90));
+        assert!(parsed("--video").is_err());
+        assert!(parsed("--video-fps 60").is_err(), "a frame rate needs --video");
+        assert!(parsed("--video a.mp4 --video-fps 45").is_err(), "not a multiple of the tick rate");
+        assert!(parsed("--video a.mp4 --video-fps 0").is_err());
+        assert!(parsed("--headless --ticks 9 --video a.mp4 --max-men 500").is_err(), "not with the renderer");
     }
 }

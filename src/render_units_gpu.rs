@@ -646,7 +646,11 @@ fn build_frame_params(
     ),
     groups: Res<crate::orders::Groups>,
     time: Res<Time>,
-    (fixed_time, shots): (Res<Time<Fixed>>, Option<Res<crate::shots::Shots>>),
+    (fixed_time, shots, video): (
+        Res<Time<Fixed>>,
+        Option<Res<crate::shots::Shots>>,
+        Option<Res<crate::video::Video>>,
+    ),
     lod_cfg: Res<LodConfig>,
     camera: Query<(Entity, &Camera, &Projection, &Transform), With<Camera3d>>,
     lights: Query<(
@@ -721,7 +725,7 @@ fn build_frame_params(
         *plane = half_space.normal_d();
     }
     p.cam_pos = cam_tf.translation;
-    p.alpha = crate::shots::Shots::render_alpha(shots.as_deref(), &fixed_time);
+    p.alpha = crate::shots::render_alpha(shots.as_deref(), video.as_deref(), &fixed_time);
     p.k_walk = (dt / 0.25).min(1.0);
     p.k_band = (dt / 0.35).min(1.0);
     p.k_wall = (dt / 0.5).min(1.0);
@@ -2538,7 +2542,7 @@ fn prepare_pose_groups(
 
 /// Group 3 of every pulled bucket, rebuilt when the shared buffers moved.
 #[allow(clippy::too_many_arguments, clippy::type_complexity)] // bevy system params
-fn prepare_pull_bind_groups(
+pub(crate) fn prepare_pull_bind_groups(
     mut commands: Commands,
     buffers: Res<GpuUnitBuffers>,
     custom_pipeline: Res<CustomPipeline>,
@@ -2631,6 +2635,65 @@ fn prepare_pull_bind_groups(
     }
 }
 
+/// What the compute passes run with: the build's three pipelines and its
+/// bind group, and with the pose pass on, the pose pipeline and its groups.
+struct BuildPass<'a> {
+    alloc: &'a UnitAlloc,
+    bind_group: &'a BindGroup,
+    build: &'a ComputePipeline,
+    finalize: &'a ComputePipeline,
+    scatter: &'a ComputePipeline,
+    pose: Option<(&'a ComputePipeline, &'a BindGroup, &'a BindGroup)>,
+}
+
+/// The compute passes' pipelines and bind groups, once every one of them
+/// is ready; none before.
+fn build_pass<'a>(
+    buffers: &'a GpuUnitBuffers,
+    pipelines: &GpuUnitPipelines,
+    pipeline_cache: &'a PipelineCache,
+) -> Option<BuildPass<'a>> {
+    let (Some(alloc), Some(bind_group)) = (&buffers.alloc, &buffers.bind_group) else {
+        return None;
+    };
+    let pose = match buffers.pose_pass {
+        true => match (
+            pipeline_cache.get_compute_pipeline(pipelines.pose),
+            &buffers.pose_group,
+            &buffers.empty_group,
+        ) {
+            (Some(pose), Some(group), Some(empty)) if buffers.kind_groups.len() == NUM_KINDS => {
+                Some((pose, group, empty))
+            }
+            _ => return None,
+        },
+        false => None,
+    };
+    Some(BuildPass {
+        alloc,
+        bind_group,
+        build: pipeline_cache.get_compute_pipeline(pipelines.build)?,
+        finalize: pipeline_cache.get_compute_pipeline(pipelines.finalize)?,
+        scatter: pipeline_cache.get_compute_pipeline(pipelines.scatter)?,
+        pose,
+    })
+}
+
+/// The soldiers can be drawn on the GPU path this frame: the compute
+/// passes run, and every bucket has its draw's bind group for the current
+/// buffers, bound to its own atlas (render_units.rs `UnitDrawReady`).
+pub(crate) fn gpu_units_ready(
+    buffers: &GpuUnitBuffers,
+    pipelines: &GpuUnitPipelines,
+    pipeline_cache: &PipelineCache,
+    buckets: &Query<(&PullMeshGpu, Option<&PulledBucketGpu>)>,
+) -> bool {
+    build_pass(buffers, pipelines, pipeline_cache).is_some()
+        && buckets
+            .iter()
+            .all(|(_, b)| b.is_some_and(|b| b.generation == buffers.generation && b.atlas_settled))
+}
+
 /// The compute passes, recorded into the frame's encoder before the sun's
 /// shadow pass and the main passes of the view: clear the counters, build
 /// every soldier, turn the counts into draw arguments, place each drawn
@@ -2645,28 +2708,10 @@ pub(crate) fn run_unit_build_pass(
     pipeline_cache: Res<PipelineCache>,
     mut ctx: RenderContext,
 ) {
-    let (Some(alloc), Some(bind_group)) = (&buffers.alloc, &buffers.bind_group) else {
+    let Some(BuildPass { alloc, bind_group, build, finalize, scatter, pose }) =
+        build_pass(&buffers, &pipelines, &pipeline_cache)
+    else {
         return;
-    };
-    let (Some(build), Some(finalize), Some(scatter)) = (
-        pipeline_cache.get_compute_pipeline(pipelines.build),
-        pipeline_cache.get_compute_pipeline(pipelines.finalize),
-        pipeline_cache.get_compute_pipeline(pipelines.scatter),
-    ) else {
-        return;
-    };
-    let pose = match buffers.pose_pass {
-        true => match (
-            pipeline_cache.get_compute_pipeline(pipelines.pose),
-            &buffers.pose_group,
-            &buffers.empty_group,
-        ) {
-            (Some(pose), Some(group), Some(empty)) if buffers.kind_groups.len() == NUM_KINDS => {
-                Some((pose, group, empty))
-            }
-            _ => return,
-        },
-        false => None,
     };
     let diagnostics = ctx.diagnostic_recorder();
     let diagnostics = diagnostics.as_deref();

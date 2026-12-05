@@ -538,6 +538,7 @@ impl Plugin for UnitRenderPlugin {
             .init_resource::<SpecializedMeshPipelines<CustomPipeline>>()
             .init_resource::<SpecializedRenderPipelines<CustomPipeline>>()
             .init_resource::<SpriteFallenPipelines>()
+            .init_resource::<UnitDrawReady>()
             .add_systems(
                 RenderStartup,
                 init_custom_pipeline.after(MeshPipelineSystems),
@@ -549,9 +550,45 @@ impl Plugin for UnitRenderPlugin {
                     prepare_instance_buffers.in_set(RenderSystems::PrepareResources),
                     prepare_rig_buffers.in_set(RenderSystems::PrepareResources),
                     prepare_bucket_bind_groups.in_set(RenderSystems::PrepareBindGroups),
+                    note_draw_ready
+                        .in_set(RenderSystems::PrepareBindGroups)
+                        .after(prepare_bucket_bind_groups)
+                        .after(crate::render_units_gpu::prepare_pull_bind_groups),
                 ),
             );
     }
+}
+
+/// Render world: this frame's draw has everything the soldiers' meshes
+/// need besides their pipelines, which the pipeline cache tracks. On the
+/// GPU path that is the compute passes and every bucket's bind group; on
+/// the CPU path, the instance buffer and bind group of every bucket with
+/// soldiers in view. Each bind group is bound to its bucket's atlas, if it
+/// has one. A run that takes pictures holds its first tick until a frame
+/// is drawn with it (start_hold.rs).
+#[derive(Resource, Default)]
+pub(crate) struct UnitDrawReady(pub bool);
+
+#[allow(clippy::type_complexity)] // bevy system params
+fn note_draw_ready(
+    mut ready: ResMut<UnitDrawReady>,
+    input: Res<GpuUnitInput>,
+    buffers: Res<GpuUnitBuffers>,
+    pipelines: Option<Res<crate::render_units_gpu::GpuUnitPipelines>>,
+    pipeline_cache: Res<PipelineCache>,
+    pulled: Query<(&PullMeshGpu, Option<&PulledBucketGpu>)>,
+    instanced: Query<
+        (&ExtractedInstances, Option<&InstanceBuffer>, Option<&BucketBindGroup>),
+        (With<ExtractedBucket>, Without<PullMeshGpu>),
+    >,
+) {
+    ready.0 = if input.enabled {
+        pipelines.is_some_and(|p| crate::render_units_gpu::gpu_units_ready(&buffers, &p, &pipeline_cache, &pulled))
+    } else {
+        instanced
+            .iter()
+            .all(|(data, buffer, group)| data.0.is_empty() || (buffer.is_some() && group.is_some_and(|g| g.settled)))
+    };
 }
 
 fn setup_unit_mesh(
@@ -919,7 +956,11 @@ fn sync_instance_data(
     hover: Res<crate::orders::Hover>,
     groups: Res<crate::orders::Groups>,
     time: Res<Time>,
-    (fixed_time, shots): (Res<Time<Fixed>>, Option<Res<crate::shots::Shots>>),
+    (fixed_time, shots, video): (
+        Res<Time<Fixed>>,
+        Option<Res<crate::shots::Shots>>,
+        Option<Res<crate::video::Video>>,
+    ),
     lod_cfg: Res<LodConfig>,
     corpses: Res<Corpses>,
     camera: Query<(&Camera, &Projection, &Transform), With<Camera3d>>,
@@ -958,7 +999,7 @@ fn sync_instance_data(
     let clip_from_world = projection.get_clip_from_view() * cam_tf.to_matrix().inverse();
     let frustum = Frustum(ViewFrustum::from_clip_from_world(&clip_from_world));
     let cull = !*no_cull.get_or_insert_with(|| std::env::var("FL_NO_CULL").is_ok());
-    let alpha = crate::shots::Shots::render_alpha(shots.as_deref(), &fixed_time);
+    let alpha = crate::shots::render_alpha(shots.as_deref(), video.as_deref(), &fixed_time);
     // Detail levels: a soldier of height H at distance d covers
     // H * px_per_unit / d pixels, from the live field of view and
     // viewport height. Euclidean distance to the camera, not view depth:
