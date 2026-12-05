@@ -69,9 +69,10 @@ struct Smooth {
     drift_x: f32,
     drift_z: f32,
     // A skinned soldier's steps, which the CPU path does not play
-    // (`steps`): where he is in the step clip, in plays, its slot from
-    // the left step, and how far he is in it rather than in his stance or
-    // his gait, 0 to 1.
+    // (`steps`): where he is in the step clip, in plays, which step it is
+    // (0 left, 1 right, 2 forward, 3 back, 4 half left, 5 half right),
+    // and how far he is in it rather than in his stance or his gait, 0
+    // to 1.
     step: f32,
     step_clip: u32,
     step_w: f32,
@@ -118,6 +119,10 @@ struct Params {
     // and right with FL_STEP_SIDE=0), and its length in seconds.
     step_travel: array<vec4<f32>, 4>,
     step_len: array<vec4<f32>, 4>,
+    // Per kind, the half steps to the left and to the right: x and y the
+    // ground one play covers (0 without the clip, with FL_STEP_HALF=0 or
+    // with FL_STEP_SIDE=0), z and w its length in seconds.
+    step_half: array<vec4<f32>, 4>,
     // soldier/steer.rs STEP_FACE_SPEED, render_units.rs STEP_SETTLE_S, and in
     // z which kinds have a bow rig: bit k for kind k.
     steps: vec4<f32>,
@@ -665,9 +670,12 @@ fn is_cut(kind: u32, swing: u32) -> bool {
 // lands at the clip's own pace and he settles into his stance. It lands
 // the nearer way: a foot barely lifted is put back down where it stood,
 // so a man nudged for a moment does not play a whole step on the spot;
-// one past the middle of its step is set down ahead. Returns
-// the record's fourth position float: the clip slot, plus 4 times the
-// place in the play and 4096 times his weight in it, both in 1023rds.
+// one past the middle of its step is set down ahead. To the side, a man
+// slower than the half step's own pace takes the half step, a short
+// stride with the body kept up, and a faster man the full one
+// (`step_choice`). Returns the record's fourth position float: the step
+// (0 to 5, as Smooth.step_clip), plus 8 times the place in the play and
+// 8192 times his weight in it, both in 1023rds.
 fn steps(sm: ptr<function, Smooth>, kind: u32, vel: vec2<f32>, yaw: f32, alive: bool) -> f32 {
     let travel = params.step_travel[kind];
     let fwd = vec2<f32>(sin(yaw), cos(yaw));
@@ -681,19 +689,19 @@ fn steps(sm: ptr<function, Smooth>, kind: u32, vel: vec2<f32>, yaw: f32, alive: 
         && travel[pick] > 0.0;
     if (*sm).step_w <= 0.0 {
         (*sm).step = 0.0;
-        (*sm).step_clip = pick;
+        (*sm).step_clip = step_choice(sm, kind, pick);
     }
     let ease = params.dt / params.steps.y;
     var x = (*sm).step;
     if want {
-        x += speed * params.dt / max(travel[(*sm).step_clip], 0.01);
+        x += speed * params.dt / max(step_travel_of(kind, (*sm).step_clip), 0.01);
         (*sm).step_w = min((*sm).step_w + ease, 1.0);
     } else {
         // A step is half a play: one foot moves. The foot in the air
         // lands the nearer way, then he settles.
         let half = x * 2.0;
         let f = half - floor(half);
-        let pace = params.dt / max(params.step_len[kind][(*sm).step_clip], 0.01);
+        let pace = params.dt / max(step_len_of(kind, (*sm).step_clip), 0.01);
         if f > 0.0 && f < 0.5 {
             x = max(x - pace, floor(half) * 0.5);
         } else if f > 0.0 {
@@ -705,11 +713,43 @@ fn steps(sm: ptr<function, Smooth>, kind: u32, vel: vec2<f32>, yaw: f32, alive: 
     if x >= 1.0 {
         x -= floor(x);
         if want {
-            (*sm).step_clip = pick;
+            (*sm).step_clip = step_choice(sm, kind, pick);
         }
     }
     (*sm).step = x;
-    return f32((*sm).step_clip) + 4.0 * round(x * 1023.0) + 4096.0 * round((*sm).step_w * 1023.0);
+    return f32((*sm).step_clip) + 8.0 * round(x * 1023.0) + 8192.0 * round((*sm).step_w * 1023.0);
+}
+
+// The step a soldier of `kind` takes when his motion picks `pick` (0
+// left, 1 right, 2 forward, 3 back). To the side, while his smoothed
+// speed is under the half step's own pace, the ground one play covers
+// over its length, he takes the half step (4 left, 5 right); a kind
+// without the half steps, and a faster man, takes the full one.
+fn step_choice(sm: ptr<function, Smooth>, kind: u32, pick: u32) -> u32 {
+    if pick < 2u {
+        let half = params.step_half[kind];
+        let travel = half[pick];
+        if travel > 0.0 && (*sm).walk < travel / max(half[pick + 2u], 0.01) {
+            return pick + 4u;
+        }
+    }
+    return pick;
+}
+
+// The ground one play of step `c` (0 to 5, as Smooth.step_clip) covers.
+fn step_travel_of(kind: u32, c: u32) -> f32 {
+    if c >= 4u {
+        return params.step_half[kind][c - 4u];
+    }
+    return params.step_travel[kind][c];
+}
+
+// The length in seconds of one play of step `c`.
+fn step_len_of(kind: u32, c: u32) -> f32 {
+    if c >= 4u {
+        return params.step_half[kind][c - 2u];
+    }
+    return params.step_len[kind][c];
 }
 
 // Seconds a blow of this swing byte takes to come back once it lands, as

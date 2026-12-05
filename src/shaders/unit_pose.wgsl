@@ -52,11 +52,11 @@ struct Skel {
     // Per clip: x = its first vec4 in `clips`, y = its samples, w = 1 when
     // it loops. A sample is the root's offset from rest, then one
     // quaternion per joint relative to its parent.
-    clips: array<vec4<u32>, 19>,
+    clips: array<vec4<u32>, 21>,
     // Per clip: x = samples per second, y = its length in seconds, z =
     // when its blow lands, or when a draw nocks its arrow, in seconds, -1
     // without one, w = how far one play carries the soldier.
-    rates: array<vec4<f32>, 19>,
+    rates: array<vec4<f32>, 21>,
     // The joints the gait, the arm sway and the attack write: (pelvis,
     // chest, head, weapon), then (upper arm, forearm, hand, coat) of the
     // weapon side and of the shield side, then (thigh, shin, foot) of
@@ -684,6 +684,9 @@ const CLIP_MELEE_READY: u32 = 17u;
 // An archer's run with his knife out: the whole body, looping, its
 // phase the gait's at the gait's rate (unit_build.wgsl).
 const CLIP_MELEE_RUN: u32 = 18u;
+// The half steps to the left and to the right (unit_glb.rs
+// SKEL_CLIP_HALF_STEPS).
+const CLIP_SHUFFLE_LEFT_HALF: u32 = 19u;
 
 // The share of knife-out archers who run in the charge pose over the
 // gait, arms trailing, as all of them did before the run clip: kept for
@@ -870,9 +873,12 @@ fn pose_begin(pos_scale: vec4<f32>, color: vec4<f32>, anim: vec4<f32>, anim2: ve
     var step_w = 0.0;
     if skel && (!bow_rig || knife) {
         let q = u32(select(max(inst.pos_scale.w, 0.0), -1.0 - inst.pos_scale.w, knife) + 0.5);
-        step_clip = CLIP_SHUFFLE_LEFT + (q & 3u);
-        step_x = f32((q >> 2u) & 1023u) / 1023.0;
-        step_w = f32(q >> 12u) / 1023.0;
+        // Choices 0 to 3 are the left, right, forward and back steps,
+        // 4 and 5 the half steps to the left and to the right.
+        let c = q & 7u;
+        step_clip = select(CLIP_SHUFFLE_LEFT + c, CLIP_SHUFFLE_LEFT_HALF + c - 4u, c >= 4u);
+        step_x = f32((q >> 3u) & 1023u) / 1023.0;
+        step_w = f32(q >> 13u) / 1023.0;
     }
     let walking = 1.0 - step_w;
     let moving = walk_gate(speed) * walking;

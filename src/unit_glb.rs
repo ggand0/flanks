@@ -1065,7 +1065,7 @@ pub fn clips_on() -> bool {
 /// empty and the player does without it. Slots 10 to 13 are an archer's
 /// shot: the draw from ready to the level aim, its release, the raise from
 /// the level aim to the high one, and its release.
-const SKEL_CLIPS: [&str; 19] = [
+const SKEL_CLIPS: [&str; 21] = [
     "stand",
     "ready",
     "shuffle_left",
@@ -1091,11 +1091,20 @@ const SKEL_CLIPS: [&str; 19] = [
     // An archer's run with his knife out: the whole body, at the gait's
     // phase (unit_pose.wgsl CLIP_MELEE_RUN).
     "melee_run",
+    // The half steps to the left and to the right: the same footwork as
+    // the side steps, a shorter stride with the body kept up (unit_pose.wgsl
+    // CLIP_SHUFFLE_LEFT_HALF).
+    "shuffle_left_half",
+    "shuffle_right_half",
 ];
 const SKEL_CLIPS_NEEDED: usize = 2;
 /// The slot of the first step clip: left, right, forward and backward
 /// follow in that order (unit_pose.wgsl CLIP_SHUFFLE_LEFT).
 pub(crate) const SKEL_CLIP_STEPS: usize = 2;
+/// The slot of the half step to the left; the half step to the right
+/// follows (unit_pose.wgsl CLIP_SHUFFLE_LEFT_HALF).
+pub(crate) const SKEL_CLIP_HALF_STEPS: usize = 19;
+const _: () = assert!(SKEL_CLIPS[SKEL_CLIP_HALF_STEPS].len() == 17 && SKEL_CLIPS[SKEL_CLIP_HALF_STEPS + 1].len() == 18);
 /// The slots of the block and the parry (unit_pose.wgsl CLIP_BLOCK,
 /// CLIP_PARRY).
 pub(crate) const SKEL_CLIP_BLOCK: usize = 14;
