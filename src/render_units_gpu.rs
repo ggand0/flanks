@@ -224,8 +224,8 @@ pub struct BuildParams {
     cut_windup: Vec4,
     cut_return: Vec4,
     /// Per kind, the step clips left, right, forward and backward: the
-    /// ground one play covers in metres (0 without the clip), and its
-    /// length in seconds.
+    /// ground one play covers in metres (0 without the clip, and for left
+    /// and right with `FL_STEP_SIDE=0`), and its length in seconds.
     step_travel: [Vec4; NUM_KINDS],
     step_len: [Vec4; NUM_KINDS],
     /// soldier/steer.rs STEP_FACE_SPEED, render_units.rs STEP_SETTLE_S.
@@ -767,7 +767,7 @@ fn build_frame_params(
             }
         }
         for (k, slot) in (crate::unit_glb::SKEL_CLIP_STEPS..).take(4).enumerate() {
-            if skel.clips[slot][1] > 1 {
+            if skel.clips[slot][1] > 1 && (k >= 2 || side_steps()) {
                 p.step_travel[kind][k] = skel.rates[slot][3];
                 p.step_len[kind][k] = skel.rates[slot][1];
             }
@@ -1291,6 +1291,14 @@ const MAX_GROUP: u32 = 64;
 fn depth_order() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| crate::util::env_or("FL_UNIT_ORDER", 1_u32) != 0)
+}
+
+/// Soldiers play the left and right step clips. Read once: `FL_STEP_SIDE=0`
+/// gives every kind no side step, so a soldier moving slowly to the side
+/// keeps his stance.
+fn side_steps() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::util::env_or("FL_STEP_SIDE", 1_u32) != 0)
 }
 
 /// The welded, grouped draw is on. Read once: `FL_UNIT_WELD=0` turns it off.

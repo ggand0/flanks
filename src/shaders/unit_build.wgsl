@@ -114,8 +114,8 @@ struct Params {
     cut_windup: vec4<f32>,
     cut_return: vec4<f32>,
     // Per kind, the step clips left, right, forward and backward: the
-    // ground one play covers in metres (0 without the clip), and its
-    // length in seconds.
+    // ground one play covers in metres (0 without the clip, and for left
+    // and right with FL_STEP_SIDE=0), and its length in seconds.
     step_travel: array<vec4<f32>, 4>,
     step_len: array<vec4<f32>, 4>,
     // soldier/steer.rs STEP_FACE_SPEED, render_units.rs STEP_SETTLE_S, and in
