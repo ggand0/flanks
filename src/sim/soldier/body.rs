@@ -467,6 +467,14 @@ pub(super) fn elbow_room() -> bool {
     static S: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *S.get_or_init(|| still_brake() && crate::util::env_or("FL_ROOM", 1u32) != 0)
 }
+/// A soldier walking to the fight who stands with a body pressed into his
+/// front, on the side ahead of his wish, stays standing whatever his wish
+/// (`keep_stood`). FL_STAND_PRESSED=0 turns it off.
+#[inline]
+pub(super) fn stand_pressed() -> bool {
+    static S: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *S.get_or_init(|| crate::util::env_or("FL_STAND_PRESSED", 1u32) != 0)
+}
 /// A soldier walking to the fight who stands behind comrades steps into
 /// an opening among the bodies just ahead of him that fits him
 /// (`look_around`, `opening_ahead`, `step_into_opening`). FL_JOIN_OPEN=0
