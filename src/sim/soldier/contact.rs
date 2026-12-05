@@ -903,16 +903,23 @@ impl<'a> Obstacles<'a> {
         st.open.sep0 = sep0;
         st.open.saw = self.row_at.is_finite();
         if self.open_on && st.open.saw {
-            let (pref, coin) = side_pref(s.i, *s.stuck);
-            let (p, wd) = (st.p, self.wish_dir);
-            let perp = Vec2::new(-wd.y, wd.x);
-            let free = |lat: f32, along: f32| way_free(self.terrain, p, wd * along + perp * lat);
-            let (aim_lat, aim_along, fit, span) =
-                openings(&self.row, self.row_at, OPEN_SEE, self.body0, SQUEEZE_DEPTH, false, pref, coin, free);
-            st.open.near = (aim_lat, aim_along, fit);
-            st.open.near_span = span;
+            self.near_opening(s, st);
         }
         st.open.between = self.side_left && self.side_right;
+    }
+
+    /// The opening he found among the obstacles he saw (`hand_on`).
+    #[cold]
+    #[inline(never)]
+    fn near_opening(&self, s: &Soldier, st: &mut Step) {
+        let (pref, coin) = side_pref(s.i, *s.stuck);
+        let (p, wd) = (st.p, self.wish_dir);
+        let perp = Vec2::new(-wd.y, wd.x);
+        let free = |lat: f32, along: f32| way_free(self.terrain, p, wd * along + perp * lat);
+        let (aim_lat, aim_along, fit, span) =
+            openings(&self.row, self.row_at, OPEN_SEE, self.body0, SQUEEZE_DEPTH, false, pref, coin, free);
+        st.open.near = (aim_lat, aim_along, fit);
+        st.open.near_span = span;
     }
 }
 

@@ -100,19 +100,36 @@ pub(super) fn open(f: &Field, s: &Soldier) -> Option<Box<Rec>> {
     if !traced(f, s.i) {
         return None;
     }
+    Some(record(s))
+}
+
+/// A traced soldier's record at the tick's start (`open`).
+#[cold]
+#[inline(never)]
+fn record(s: &Soldier) -> Box<Rec> {
     let yaw = *s.yaw;
-    Some(Box::new(Rec {
+    Box::new(Rec {
         vel0: s.vel.xz(),
         imposed0: *s.imposed,
         stood0: *s.stood,
         face: Vec2::new(yaw.sin(), yaw.cos()),
         ..Rec::default()
-    }))
+    })
 }
 
-/// After `integrate`: one line.
-pub(super) fn close(f: &Field, s: &Soldier, st: &Step) {
-    let Some(r) = st.tr.as_deref() else { return };
+/// After `integrate`: one line for a traced soldier, whose record it
+/// takes out of his step.
+#[inline(always)]
+pub(super) fn close(f: &Field, s: &Soldier, st: &mut Step) {
+    if let Some(r) = st.tr.take() {
+        write_line(f, s, st, &r);
+    }
+}
+
+/// The line of `close`.
+#[cold]
+#[inline(never)]
+fn write_line(f: &Field, s: &Soldier, st: &Step, r: &Rec) {
     let Some(c) = config() else { return };
     let p = st.p;
     let mv = st.walk.next - p;

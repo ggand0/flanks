@@ -310,7 +310,7 @@ pub(super) fn keep_arm_length(st: &mut Step) {
 }
 
 /// A broken man's flight (`drive`): his wish toward his own map edge.
-#[inline]
+#[inline(never)]
 fn flee(f: &Field, i: usize, p: Vec2) -> Vec2 {
     let Field { terrain, speed, team, paths, .. } = *f;
     // Broken: flee toward the own map edge with a per-unit lateral
@@ -342,38 +342,55 @@ fn flee(f: &Field, i: usize, p: Vec2) -> Vec2 {
 /// (`asks`, sim/route.rs `WayAsk`).
 #[inline]
 fn follow_route(f: &Field, s: &mut Soldier, st: &Step, goal: Vec2, asks: &mut Vec<crate::sim::route::WayAsk>) -> (Vec2, bool) {
-    let Field { orders, anchors, paths, .. } = *f;
+    let Field { paths, .. } = *f;
+    // On a route, a man whose straight way to his slot is blocked
+    // follows the route instead (sim/route.rs); short of the last leg
+    // he keeps his pace.
+    match (paths.routes.get(st.gi).and_then(Option::as_ref), paths.nav) {
+        (Some(route), Some(nav)) => on_route(f, s, st, goal, asks, route, nav),
+        _ => {
+            *s.way = Vec2::NAN;
+            (goal, false)
+        }
+    }
+}
+
+/// `follow_route` for a man whose regiment has a route `route` on the
+/// planner's grid `nav`. He reads the route every LOOK_TICKS, when he
+/// reaches the point he chose, or when he has none, and walks on what he
+/// chose between reads.
+#[inline(never)]
+fn on_route(
+    f: &Field,
+    s: &mut Soldier,
+    st: &Step,
+    goal: Vec2,
+    asks: &mut Vec<crate::sim::route::WayAsk>,
+    route: &crate::sim::route::RouteView,
+    nav: &crate::nav::NavGrid,
+) -> (Vec2, bool) {
+    let Field { orders, anchors, .. } = *f;
     let i = s.i;
     let p = st.p;
     let gi = st.gi;
     let mut goal = goal;
-    // On a route, a man whose straight way to his slot is blocked
-    // follows the route instead (sim/route.rs); short of the last leg
-    // he keeps his pace. He reads the route every LOOK_TICKS, when he
-    // reaches the point he chose, or when he has none, and walks on
-    // what he chose between reads.
-    let mut through = false;
-    match (paths.routes.get(gi).and_then(Option::as_ref), paths.nav) {
-        (Some(route), Some(nav)) => {
-            let frame = orders[gi].unwrap_or(anchors[gi]);
-            let way = *s.way;
-            let kept = !way.x.is_nan();
-            let at_way = kept && way.x.is_finite() && p.distance_squared(way) < 4.0;
-            if !kept || at_way || (i as u32).wrapping_add(f.tick).is_multiple_of(LOOK_TICKS) {
-                let aim = crate::sim::route::man_target(nav, route, frame, p, goal, way.is_finite().then_some(way), i);
-                if aim.ask {
-                    asks.push(crate::sim::route::WayAsk { g: gi as u32, p, goal: frame });
-                }
-                let (t, th) = (aim.at, aim.through);
-                *s.way = if t == goal && !th { Vec2::INFINITY } else if t == goal { Vec2::NEG_INFINITY } else { t };
-                (goal, through) = (t, th);
-            } else if way.x.is_infinite() {
-                through = way.x < 0.0;
-            } else {
-                (goal, through) = (way, true);
-            }
+    let through;
+    let frame = orders[gi].unwrap_or(anchors[gi]);
+    let way = *s.way;
+    let kept = !way.x.is_nan();
+    let at_way = kept && way.x.is_finite() && p.distance_squared(way) < 4.0;
+    if !kept || at_way || (i as u32).wrapping_add(f.tick).is_multiple_of(LOOK_TICKS) {
+        let aim = crate::sim::route::man_target(nav, route, frame, p, goal, way.is_finite().then_some(way), i);
+        if aim.ask {
+            asks.push(crate::sim::route::WayAsk { g: gi as u32, p, goal: frame });
         }
-        _ => *s.way = Vec2::NAN,
+        let (t, th) = (aim.at, aim.through);
+        *s.way = if t == goal && !th { Vec2::INFINITY } else if t == goal { Vec2::NEG_INFINITY } else { t };
+        (goal, through) = (t, th);
+    } else if way.x.is_infinite() {
+        through = way.x < 0.0;
+    } else {
+        (goal, through) = (way, true);
     }
     (goal, through)
 }

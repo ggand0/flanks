@@ -532,7 +532,7 @@ pub(crate) fn tick_chunk(f: &Field, rows: Rows, out: &mut ChunkOut) {
         slide(f, s.i, &mut st);
         face(f, &mut s, &mut st);
         integrate(f, &mut s, &mut st);
-        trace::close(f, &s, &st);
+        trace::close(f, &s, &mut st);
     }
 }
 
