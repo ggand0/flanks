@@ -1,8 +1,9 @@
 //! FL_TRACE=<file>: a read-only per-soldier trace of one soldier's tick,
 //! from his position at the tick's start to the move he made, for the
 //! regiments in FL_TRACE_UNITS (comma list), ticks FL_TRACE_FROM to
-//! FL_TRACE_TO, every FL_TRACE_EVERY-th soldier by index. It reads the
-//! tick's values and writes nothing the sim reads.
+//! FL_TRACE_TO, every FL_TRACE_STEP-th tick of them, every
+//! FL_TRACE_EVERY-th soldier by index. It reads the tick's values and
+//! writes nothing the sim reads.
 
 use std::io::Write;
 
@@ -16,6 +17,7 @@ struct Config {
     units: Vec<usize>,
     from: u32,
     to: u32,
+    step: u32,
     every: usize,
 }
 
@@ -42,6 +44,7 @@ fn config() -> Option<&'static Config> {
             units,
             from: crate::util::env_or("FL_TRACE_FROM", 0u32),
             to: crate::util::env_or("FL_TRACE_TO", u32::MAX),
+            step: crate::util::env_or("FL_TRACE_STEP", 1u32).max(1),
             every: crate::util::env_or("FL_TRACE_EVERY", 1usize).max(1),
         })
     })
@@ -49,7 +52,8 @@ fn config() -> Option<&'static Config> {
 }
 
 /// Whether soldier `i` is traced on this tick: his regiment is listed, the
-/// tick is in range and his index is a multiple of FL_TRACE_EVERY.
+/// tick is in range and a multiple of FL_TRACE_STEP, and his index is a
+/// multiple of FL_TRACE_EVERY.
 #[inline]
 pub(super) fn traced(f: &Field, i: usize) -> bool {
     match config() {
@@ -57,6 +61,7 @@ pub(super) fn traced(f: &Field, i: usize) -> bool {
         Some(c) => {
             f.tick >= c.from
                 && f.tick <= c.to
+                && f.tick.is_multiple_of(c.step)
                 && i.is_multiple_of(c.every)
                 && c.units.contains(&(f.group[i] as usize))
         }
