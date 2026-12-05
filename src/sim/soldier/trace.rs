@@ -69,9 +69,8 @@ pub(super) fn traced(f: &Field, i: usize) -> bool {
 }
 
 /// What the trace keeps of one tick of one soldier.
-#[derive(Default, Clone, Copy)]
+#[derive(Default)]
 pub(super) struct Rec {
-    pub on: bool,
     pub vel0: Vec2,
     pub imposed0: Vec2,
     pub stood0: bool,
@@ -94,29 +93,26 @@ pub(super) struct Rec {
     pub way: bool,
 }
 
-/// At the tick's start, before `begin`.
+/// At the tick's start, before `begin`: a record for a traced soldier,
+/// None for any other.
 #[inline]
-pub(super) fn open(f: &Field, s: &Soldier) -> Rec {
+pub(super) fn open(f: &Field, s: &Soldier) -> Option<Box<Rec>> {
     if !traced(f, s.i) {
-        return Rec::default();
+        return None;
     }
     let yaw = *s.yaw;
-    Rec {
-        on: true,
+    Some(Box::new(Rec {
         vel0: s.vel.xz(),
         imposed0: *s.imposed,
         stood0: *s.stood,
         face: Vec2::new(yaw.sin(), yaw.cos()),
         ..Rec::default()
-    }
+    }))
 }
 
 /// After `integrate`: one line.
 pub(super) fn close(f: &Field, s: &Soldier, st: &Step) {
-    let r = &st.tr;
-    if !r.on {
-        return;
-    }
+    let Some(r) = st.tr.as_deref() else { return };
     let Some(c) = config() else { return };
     let p = st.p;
     let mv = st.walk.next - p;

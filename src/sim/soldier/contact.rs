@@ -315,17 +315,11 @@ struct Contact<'a> {
     my_vel: Vec2,
     trade: Vec2,
     closing: u32,
-    /// FL_TRACE (trace.rs): the setting apart split by the bodies ahead of
+    /// FL_TRACE (trace.rs): a traced soldier's record, held here through
+    /// the scan, which takes the setting apart split by the bodies ahead of
     /// his facing and behind it, their count and the deepest overlap on
-    /// each side; filled only for a traced soldier.
-    tr: bool,
-    face: Vec2,
-    corr_behind: Vec2,
-    corr_ahead: Vec2,
-    n_behind: u32,
-    n_ahead: u32,
-    deep_behind: f32,
-    deep_ahead: f32,
+    /// each side. None for any other soldier.
+    tr: Option<Box<super::trace::Rec>>,
 }
 
 impl<'a> Contact<'a> {
@@ -335,7 +329,7 @@ impl<'a> Contact<'a> {
     fn new(
         f: &Field<'a>,
         s: &Soldier,
-        st: &Step,
+        st: &mut Step,
         my_level: usize,
         pose_lv: usize,
         friction: bool,
@@ -391,14 +385,7 @@ impl<'a> Contact<'a> {
             my_vel: s.vel.xz(),
             trade: Vec2::ZERO,
             closing: 0,
-            tr: st.tr.on,
-            face: st.tr.face,
-            corr_behind: Vec2::ZERO,
-            corr_ahead: Vec2::ZERO,
-            n_behind: 0,
-            n_ahead: 0,
-            deep_behind: 0.0,
-            deep_ahead: 0.0,
+            tr: st.tr.take(),
         }
     }
 
@@ -475,17 +462,17 @@ impl<'a> Contact<'a> {
                 None => back,
             };
             self.corr += d * (set * inv_len);
-            if self.tr {
+            if let Some(tr) = self.tr.as_deref_mut() {
                 // `d` points from the body to him: a body ahead of his facing
                 // lies along it, one behind against it.
-                if (-d).dot(self.face) > 0.0 {
-                    self.corr_ahead += d * (set * inv_len);
-                    self.n_ahead += 1;
-                    self.deep_ahead = self.deep_ahead.max(hard - len);
+                if (-d).dot(tr.face) > 0.0 {
+                    tr.corr_ahead += d * (set * inv_len);
+                    tr.n_ahead += 1;
+                    tr.deep_ahead = tr.deep_ahead.max(hard - len);
                 } else {
-                    self.corr_behind += d * (set * inv_len);
-                    self.n_behind += 1;
-                    self.deep_behind = self.deep_behind.max(hard - len);
+                    tr.corr_behind += d * (set * inv_len);
+                    tr.n_behind += 1;
+                    tr.deep_behind = tr.deep_behind.max(hard - len);
                 }
             }
             self.overlap_vel += n.o_vel * back;
@@ -522,18 +509,13 @@ impl<'a> Contact<'a> {
     /// The push and the correction, and the overlap's velocity and share as
     /// means over the overlap.
     #[inline]
-    fn hand_on(&self, st: &mut Step) {
+    fn hand_on(&mut self, st: &mut Step) {
         st.scan.push = self.push;
         st.scan.corr = self.corr;
-        if self.tr {
-            st.tr.corr_raw = self.corr;
-            st.tr.corr_behind = self.corr_behind;
-            st.tr.corr_ahead = self.corr_ahead;
-            st.tr.n_behind = self.n_behind;
-            st.tr.n_ahead = self.n_ahead;
-            st.tr.deep_behind = self.deep_behind;
-            st.tr.deep_ahead = self.deep_ahead;
-            st.tr.brace = self.my_brace_same;
+        if let Some(mut tr) = self.tr.take() {
+            tr.corr_raw = self.corr;
+            tr.brace = self.my_brace_same;
+            st.tr = Some(tr);
         }
         if self.overlap > 0.0 {
             st.scan.overlap_vel = self.overlap_vel / self.overlap;
