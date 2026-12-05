@@ -247,8 +247,9 @@ struct Step {
     /// has ended (`keep_running_in`): he heads where the crash took him
     /// (`drive`), and he has no mark to keep (`look_around`).
     runs_on: bool,
-    /// FL_TRACE's record of this tick (trace.rs); read by nothing else.
-    tr: trace::Rec,
+    /// FL_TRACE's record of this tick (trace.rs), for a traced soldier
+    /// only; read by nothing else.
+    tr: Option<Box<trace::Rec>>,
 }
 
 /// What the scan measured around him.
@@ -615,6 +616,6 @@ fn begin(f: &Field, s: &mut Soldier) -> Step {
         walk: Walk::NONE,
         runs_in,
         runs_on,
-        tr: trace::Rec::default(),
+        tr: None,
     }
 }

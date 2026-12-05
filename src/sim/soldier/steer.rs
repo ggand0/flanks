@@ -236,9 +236,10 @@ pub(super) fn steer(f: &Field, s: &mut Soldier, st: &mut Step) {
     let mut desired = st.desired;
     let friction = friction_contact();
     crowd_walk(st, friction, &mut desired);
-    if st.tr.on {
-        st.tr.desired_in = st.desired;
-        st.tr.way = on_his_way(s, st);
+    if let Some(mut tr) = st.tr.take() {
+        tr.desired_in = st.desired;
+        tr.way = on_his_way(s, st);
+        st.tr = Some(tr);
     }
     if friction {
         keep_stood(s, st, desired);
@@ -271,16 +272,16 @@ pub(super) fn steer(f: &Field, s: &mut Soldier, st: &mut Step) {
         if st.scan.corr.length_squared() < 1e-12 && *s.swing & crate::units::SWING_STAGGERED == 0 {
             let foot = catch_footing(v, desired, cut.length(), dt);
             v -= foot;
-            if st.tr.on {
-                st.tr.foot = foot;
+            if let Some(tr) = st.tr.as_deref_mut() {
+                tr.foot = foot;
             }
         }
-        if st.tr.on {
-            st.tr.cut = cut;
+        if let Some(tr) = st.tr.as_deref_mut() {
+            tr.cut = cut;
         }
     }
-    if st.tr.on {
-        st.tr.v_feet = v;
+    if let Some(tr) = st.tr.as_deref_mut() {
+        tr.v_feet = v;
     }
     // Jammed units stop shoving entirely: at full jam the crowd is
     // quasi-static and overlap resolution is purely positional — force-based
@@ -317,9 +318,9 @@ pub(super) fn steer(f: &Field, s: &mut Soldier, st: &mut Step) {
     // Viscous damping in the press: bleeds the spring energy that otherwise
     // ping-pongs between neighbors every tick.
     new_v *= 1.0 - 0.4 * st.walk.body_jam;
-    if st.tr.on {
-        st.tr.legs = accel * dt;
-        st.tr.damp = 1.0 - 0.4 * st.walk.body_jam;
+    if let Some(tr) = st.tr.as_deref_mut() {
+        tr.legs = accel * dt;
+        tr.damp = 1.0 - 0.4 * st.walk.body_jam;
     }
     // Slight overspeed under crowd pressure; a man squeezing through a
     // crack goes at a walk at most.
@@ -378,8 +379,8 @@ pub(super) fn steer(f: &Field, s: &mut Soldier, st: &mut Step) {
             // His feet hold the first FEET x dt of the speed he has no wish for.
             let held = if ul > 1e-9 { unwished * (ul.min(FEET * dt) / ul) } else { Vec2::ZERO };
             new_v += t - held;
-            if st.tr.on {
-                st.tr.share = t - held;
+            if let Some(tr) = st.tr.as_deref_mut() {
+                tr.share = t - held;
             }
             // What is left of it is speed the contacts put into him, which
             // his feet keep taking back like any push (`integrate`,
