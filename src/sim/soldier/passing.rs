@@ -58,8 +58,6 @@ pub(super) fn side_pref(i: usize, stuck: u16) -> (f32, f32) {
 /// fighting men keep their own footwork.
 #[inline]
 pub(super) fn choose_opening(f: &Field, s: &mut Soldier, st: &mut Step) {
-    let Field { orders, tick, anchors, home, .. } = *f;
-    let i = s.i;
     let going = st.open.open_on && st.foe.best_idx == u32::MAX && !st.foe.memo_valid;
     let ring_flag = *s.sight & SIGHT_RING != 0;
     *s.sight &= !SIGHT_RING;
@@ -70,6 +68,16 @@ pub(super) fn choose_opening(f: &Field, s: &mut Soldier, st: &mut Step) {
         }
         return;
     }
+    aim_at_opening(f, s, st, ring_flag);
+}
+
+/// The choice of opening of a man going somewhere (`choose_opening`), with
+/// the ring bit his sight held at the tick's start (`ring_flag`).
+#[cold]
+#[inline(never)]
+fn aim_at_opening(f: &Field, s: &mut Soldier, st: &mut Step, ring_flag: bool) {
+    let Field { orders, tick, anchors, home, .. } = *f;
+    let i = s.i;
     let p = st.p;
     let want = st.desired.length();
     let wd = st.desired / want;
@@ -374,7 +382,7 @@ fn room_fit(st: &Step) -> Option<f32> {
 /// opening fits a walker to the fight when the bodies beside his aim would
 /// stand no nearer to him than the room he has now less half ROOM_GIVE,
 /// and a body that near to his aim has taken it.
-#[inline]
+#[inline(never)]
 pub(super) fn opening_ahead(f: &Field, i: usize, st: &Step, wd: Vec2, body: f32) -> Option<Vec2> {
     if wd == Vec2::ZERO {
         return None;
@@ -618,6 +626,7 @@ pub(super) fn look_around(f: &Field, s: &mut Soldier, st: &mut Step) {
 /// SEP_RADIUS of him, within 45 degrees of his wish `wish_dir`
 /// (`join_touch`). `look_around` asks it only of a soldier the bodies have
 /// stopped: his own speed under a step's pace.
+#[inline(never)]
 fn touched(f: &Field, i: usize, st: &Step, wish_dir: Vec2) -> bool {
     let p = st.p;
     let my_team_bit = st.scan.my_team_bit;
@@ -660,7 +669,7 @@ struct OnHisWay {
 /// the fight (toward it in the melee; out of his rank and moving with no
 /// melee, which he watches only when the battle's set-up turns on
 /// "Auto-engage nearby units").
-#[inline]
+#[inline(never)]
 fn look_on_his_way(f: &Field, i: usize, st: &Step, ways: &OnHisWay) -> u16 {
     let Field { grid, .. } = *f;
     let OnHisWay { memo_dir, side_dir, slot_dir, look_lanes, watch_go, slot_on, way_r } = *ways;
@@ -719,7 +728,7 @@ fn look_on_his_way(f: &Field, i: usize, st: &Step, ways: &OnHisWay) -> u16 {
 /// The room he has to fight the enemy in reach (`look_around`): the
 /// sight bits of a comrade close to either side of his way to the enemy
 /// and of any man close behind him.
-#[inline]
+#[inline(never)]
 fn look_at_the_room(f: &Field, i: usize, st: &Step, fight_dir: Vec2, side_dir: Vec2) -> u16 {
     let Field { grid, .. } = *f;
     let p = st.p;

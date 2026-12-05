@@ -387,7 +387,7 @@ pub(super) fn swing(f: &Field, s: &mut Soldier, st: &mut Step, out: &mut ChunkOu
 /// Drawing the bow at the man he picked, with his feet planted, and the
 /// loose when the draw is done; with the target gone or his knife out he
 /// lets the draw go. Returns where he looks.
-#[inline]
+#[inline(never)]
 fn draw(f: &Field, s: &mut Soldier, st: &Step, out: &mut ChunkOut, desired: &mut Vec2) -> Option<Vec2> {
     let Field { pos_prev, shoot_at, .. } = *f;
     let gi = st.gi;
