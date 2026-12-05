@@ -414,6 +414,17 @@ pub(super) fn share_over() -> f32 {
     static S: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
     *S.get_or_init(|| crate::util::env_or("FL_SHARE_OVER", 0.0f32))
 }
+/// Two overlapping bodies share only the part of their closing speed that
+/// the setting apart is not already undoing this tick (`Contact::touch`).
+/// Each of the two is moved CORR_GAIN of the overlap a tick, so the pair
+/// parts at 2 x CORR_GAIN x overlap / dt: nothing is shared in a steady
+/// press, and nearly all of a hit at its first touch. FL_SHARE_SOFT=1
+/// turns it on (0 by default), and then `share_over` is not read.
+#[inline]
+pub(super) fn share_soft() -> bool {
+    static S: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *S.get_or_init(|| crate::util::env_or("FL_SHARE_SOFT", 0u32) != 0)
+}
 /// What a soldier's feet do with the shared speed a body hands him
 /// (`steer`, `integrate`), from FL_SHARE_FEET. 0: his feet take none of
 /// it back. 1 (the default): he keeps the part that carries him the way
