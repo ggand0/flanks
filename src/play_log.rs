@@ -15,7 +15,8 @@
 //! - `orders.log`: every `[order]` line (orders.rs `log_order`) as it is
 //!   given, and a line `[battle] <n> started t=<game clock>` on each
 //!   battle's first tick, so the orders read by battle and against its
-//!   start.
+//!   start, with a `[physics]` line after it for the contact in force
+//!   (sim/soldier/ `physics_line`).
 //! - `setup-<n>.yaml`, written on the first tick of the launch's battle
 //!   number n: its setup as Begin Battle saves it to `last_setup.yaml`,
 //!   under a comment with the spawn seed, so `FL_SETUP` with that seed
@@ -170,6 +171,7 @@ fn log_battle_start(
     // The orders' clock (orders.rs, the player's orders), so their times
     // read against this line.
     order_line(&format!("[battle] {n} started t={:.1}s", time.elapsed_secs()));
+    order_line(&format!("[physics] {}", crate::sim::soldier::physics_line()));
     let Some(dir) = dir() else { return };
     let path = dir.join(format!("setup-{n}.yaml"));
     let seed = crate::cli::args().seed.unwrap_or_else(|| crate::util::env_or("FL_SEED", 0u32));

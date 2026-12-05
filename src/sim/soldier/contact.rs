@@ -288,7 +288,8 @@ fn gather_candidates(
 /// the friction contact by how braced each man is, and the bodies he
 /// overlaps give the velocity and his share by weight of the shared speed.
 /// Under the friction contact the shared speed is taken body by body: what
-/// he gives up of each overlapping body's closing speed above `share_over`.
+/// he gives up of the closing speed he shares with each overlapping body
+/// (`touch`).
 struct Contact<'a> {
     pairs: &'a [PairWidth; WIDTH_LEVELS],
     masses: &'a [(f32, f32); crate::unit_types::NUM_KINDS],
@@ -491,13 +492,13 @@ impl<'a> Contact<'a> {
             self.overlap_share += share * back;
             self.overlap += back;
             // The shared speed under the friction contact: the two close on
-            // each other along the line between them; what they close faster
-            // than `share_over` (all of it by default) they share by weight,
-            // each giving up his part away from the other. With `share_soft`
-            // they share only what they close faster than the setting apart
-            // parts them this tick: each of the two is moved CORR_GAIN of the
-            // overlap. With `share_hit` they share all of it when they close
-            // faster than that speed, and nothing when slower.
+            // each other along the line between them. When they close faster
+            // than `share_hit` they share all of it by weight, each giving
+            // up his part away from the other, and nothing when slower. With
+            // `share_hit` at 0 they share what they close faster than
+            // `share_over`, or with `share_soft` only what they close faster
+            // than the setting apart parts them this tick: each of the two
+            // is moved CORR_GAIN of the overlap.
             if self.share_on {
                 let line = d * inv_len;
                 let closing = (n.o_vel - self.my_vel).dot(line);
