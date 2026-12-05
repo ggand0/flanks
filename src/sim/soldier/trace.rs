@@ -35,7 +35,7 @@ fn config() -> Option<&'static Config> {
             "tick i gi kind px pz vx vz wishx wishz desx desz jam bjam still stood0 stood1 pose brace \
              melee joining committed way corrx corrz rawx rawz behx behz ahdx ahdz nbeh nahd deepbeh deepahd \
              tradex tradez imp0x imp0z imp1x imp1z cutx cutz footx footz vfx vfz legx legz damp sharex sharez \
-             backx backz newvx newvz movex movez facex facez"
+             backx backz newvx newvz movex movez facex facez run press0 foe"
         );
         Some(Config {
             file: std::sync::Mutex::new(file),
@@ -116,7 +116,7 @@ pub(super) fn close(f: &Field, s: &Soldier, st: &Step) {
     let p = st.p;
     let mv = st.walk.next - p;
     let line = format!(
-        "{} {} {} {} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.3} {:.3} {:.3} {} {} {} {} {} {} {} {} {:.5} {:.5} {:.5} {:.5} {:.5} {:.5} {:.5} {:.5} {} {} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.5} {:.5} {:.3} {:.3}\n",
+        "{} {} {} {} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.3} {:.3} {:.3} {} {} {} {} {} {} {} {} {:.5} {:.5} {:.5} {:.5} {:.5} {:.5} {:.5} {:.5} {} {} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.5} {:.5} {:.3} {:.3} {} {:.4} {}\n",
         f.tick,
         s.i,
         st.gi,
@@ -177,6 +177,9 @@ pub(super) fn close(f: &Field, s: &Soldier, st: &Step) {
         mv.y,
         r.face.x,
         r.face.y,
+        *s.run_in as u8,
+        st.scan.press4[0],
+        (st.foe.best_idx != u32::MAX) as u8,
     );
     if let Ok(mut file) = c.file.lock() {
         let _ = file.write_all(line.as_bytes());

@@ -514,8 +514,9 @@ pub(super) fn look_around(f: &Field, s: &mut Soldier, st: &mut Step) {
     };
     // The blocking test toward a holding man's own mark. A man walking to
     // the fight (`joining`) has his slot wish kept apart; the test reads
-    // that, so it stays about his mark.
-    let slot_dir = if orders[gi].is_none() && engaged[gi] && !routed {
+    // that, so it stays about his mark. A soldier still running in after
+    // his regiment's crash has ended (`Step::runs_on`) has no mark to keep.
+    let slot_dir = if orders[gi].is_none() && engaged[gi] && !routed && !st.runs_on {
         if st.fight.joining { st.fight.slot_wish.normalize_or_zero() } else { desired.normalize_or_zero() }
     } else {
         Vec2::ZERO
