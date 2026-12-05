@@ -455,8 +455,15 @@ fn keep_stood(s: &mut Soldier, st: &Step, desired: Vec2) {
         // under the speed of a step: the brake or his arm's length
         // (`keep_arm_length`) has taken it. Not keeping his elbow room
         // (`elbow_room`), he stands too once the still men ahead have
-        // stopped him behind a comrade in his way.
-        under || (!elbow_room() && st.sight.way_blocked && stands(true, Vec2::ZERO, desired - side))
+        // stopped him behind a comrade in his way. A soldier who stands
+        // with a body pressed into his front, on the side ahead of his
+        // wish (`press4`), stays standing whatever his wish
+        // (`stand_pressed`): the man in front leaves him no room to walk,
+        // and his wish rising while that man shifts does not make him a
+        // walker and drop his brace against his friends.
+        under
+            || (stand_pressed() && *s.stood && st.scan.press4[0] > 0.0)
+            || (!elbow_room() && st.sight.way_blocked && stands(true, Vec2::ZERO, desired - side))
     } else {
         under
     };
