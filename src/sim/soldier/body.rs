@@ -425,6 +425,17 @@ pub(super) fn share_soft() -> bool {
     static S: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *S.get_or_init(|| crate::util::env_or("FL_SHARE_SOFT", 0u32) != 0)
 }
+/// With FL_SHARE_HIT set to a speed in m/s, two overlapping bodies share
+/// their whole closing speed when they close faster than that speed, and
+/// nothing when they close slower (`Contact::touch`): a walking-pace touch
+/// is then left to the setting apart alone, as with the shared speed off.
+/// 0 by default, off. When it is set, `share_over` and `share_soft` are
+/// not read.
+#[inline]
+pub(super) fn share_hit() -> f32 {
+    static S: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *S.get_or_init(|| crate::util::env_or("FL_SHARE_HIT", 0.0f32))
+}
 /// What a soldier's feet do with the shared speed a body hands him
 /// (`steer`, `integrate`), from FL_SHARE_FEET. 0: his feet take none of
 /// it back. 1 (the default): he keeps the part that carries him the way
