@@ -15,6 +15,7 @@ mod fight;
 mod motion;
 mod passing;
 mod steer;
+mod trace;
 
 use body::*;
 use contact::*;
@@ -227,6 +228,8 @@ struct Step {
     /// From his wish to his step (`drive`, `yield_to_crowd`, `try_a_side`,
     /// `steer`, `slide`).
     walk: Walk,
+    /// FL_TRACE's record of this tick (trace.rs); read by nothing else.
+    tr: trace::Rec,
 }
 
 /// What the scan measured around him.
@@ -487,7 +490,9 @@ pub(crate) fn tick_chunk(f: &Field, rows: Rows, out: &mut ChunkOut) {
             imposed: &mut rows.imposed[j],
             stood: &mut rows.stood[j],
         };
+        let tr = trace::open(f, &s);
         let mut st = begin(f, &mut s);
+        st.tr = tr;
         drive(f, &mut s, &mut st, out.asks);
         scan(f, &mut s, &mut st, out, &mut cands);
         look_around(f, &mut s, &mut st);
@@ -505,6 +510,7 @@ pub(crate) fn tick_chunk(f: &Field, rows: Rows, out: &mut ChunkOut) {
         slide(f, s.i, &mut st);
         face(f, &mut s, &mut st);
         integrate(f, &mut s, &mut st);
+        trace::close(f, &s, &st);
     }
 }
 
@@ -585,5 +591,6 @@ fn begin(f: &Field, s: &mut Soldier) -> Step {
             face_target: None,
         },
         walk: Walk::NONE,
+        tr: trace::Rec::default(),
     }
 }
