@@ -19,6 +19,8 @@
 //!               rate (default the largest one up to 60)
 //!   --max-men N a headless run refuses a battle of more than N soldiers
 //!               (exit 75), for runs beside a running game
+//!   --physics M how bodies in contact act on each other: hybrid (the
+//!               default), friction or old (`Physics`)
 //!
 //! Every FL_ switch keeps working beside these. An unknown flag prints the
 //! usage and quits with exit code 2.
@@ -26,6 +28,22 @@
 use bevy::prelude::*;
 
 use crate::game_state::{BattleClock, SimSet};
+
+/// How bodies in contact act on each other, from `--physics`
+/// (sim/soldier/ `friction_contact`, `friction_share`).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum Physics {
+    /// The shared contact: a soldier and the body he runs into share their
+    /// closing speed by weight at any speed, and a spring keeps bodies
+    /// apart.
+    Old,
+    /// The friction contact with no shared speed.
+    Friction,
+    /// The friction contact, and two bodies that close faster than
+    /// SHARE_HIT share their closing speed by weight.
+    #[default]
+    Hybrid,
+}
 
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct Args {
@@ -47,6 +65,8 @@ pub struct Args {
     pub video: Option<std::path::PathBuf>,
     /// The video's frames a second as given; `video_fps` adds the default.
     pub video_fps: Option<u32>,
+    /// How bodies in contact act on each other.
+    pub physics: Physics,
 }
 
 /// The sim's ticks a second as a whole number, which the video's frame rate
@@ -72,7 +92,7 @@ impl Args {
 }
 
 const USAGE: &str = "usage: flanks [--ticks N] [--seed N] [--headless [--max-men N] | --speed X] [--shots N [--shots-dir DIR]]
-              [--video FILE [--video-fps F]]
+              [--video FILE [--video-fps F]] [--physics hybrid|friction|old]
   --ticks N   run N sim ticks of the battle, print its hash at tick N, then quit
   --seed N    fix the spawn offsets (as FL_SEED=N) and the enemy army's roll
   --headless  run the sim with no window as fast as it goes; needs --ticks,
@@ -87,7 +107,12 @@ const USAGE: &str = "usage: flanks [--ticks N] [--seed N] [--headless [--max-men
   --video-fps F  the video's frames a second, a whole multiple of the 30 sim
               ticks a second (default 60); each tick is drawn F/30 times
   --max-men N with --headless and no --shots or --video: quit with exit code 75
-              before the first tick when the battle holds more than N soldiers";
+              before the first tick when the battle holds more than N soldiers
+  --physics M how bodies in contact act on each other:
+              hybrid    the friction contact, and bodies that close faster than
+                        3 m/s share their speed (the default)
+              friction  the friction contact with no shared speed
+              old       the shared contact";
 
 static ARGS: std::sync::OnceLock<Args> = std::sync::OnceLock::new();
 
@@ -141,6 +166,15 @@ fn parse(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
                     Ok(x) if x > 0.0 && x.is_finite() => args.speed = Some(x),
                     _ => return Err(format!("--speed needs a number above 0, got {v:?}")),
                 }
+            }
+            "--physics" => {
+                let v = it.next().ok_or("--physics needs hybrid, friction or old")?;
+                args.physics = match v.as_str() {
+                    "hybrid" => Physics::Hybrid,
+                    "friction" => Physics::Friction,
+                    "old" => Physics::Old,
+                    _ => return Err(format!("--physics needs hybrid, friction or old, got {v:?}")),
+                };
             }
             "-h" | "--help" => {
                 println!("{USAGE}");
@@ -217,7 +251,7 @@ pub struct CliPlugin;
 
 impl Plugin for CliPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<RunState>().add_systems(Startup, log_seed);
+        app.init_resource::<RunState>().add_systems(Startup, (log_seed, log_physics));
         if args().ticks.is_none() {
             return;
         }
@@ -241,6 +275,12 @@ fn log_seed() {
             crate::util::env_or("FL_SEED", 0u32)
         ),
     }
+}
+
+/// The contact in force in the log, as `--physics` and the FL_ switches
+/// leave it.
+fn log_physics() {
+    info!("[physics] {}", crate::sim::soldier::physics_line());
 }
 
 /// Ends a `--ticks` run at its limit, or on the tick after the battle was
@@ -340,5 +380,10 @@ mod tests {
         assert!(parsed("--video a.mp4 --video-fps 45").is_err(), "not a multiple of the tick rate");
         assert!(parsed("--video a.mp4 --video-fps 0").is_err());
         assert!(parsed("--headless --ticks 9 --video a.mp4 --max-men 500").is_err(), "not with the renderer");
+        assert_eq!(parsed("--physics hybrid"), Ok(Args::default()));
+        assert_eq!(parsed("--physics friction"), Ok(Args { physics: Physics::Friction, ..default() }));
+        assert_eq!(parsed("--physics old"), Ok(Args { physics: Physics::Old, ..default() }));
+        assert!(parsed("--physics").is_err());
+        assert!(parsed("--physics spring").is_err());
     }
 }

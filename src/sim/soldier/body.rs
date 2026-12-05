@@ -249,14 +249,16 @@ pub(crate) fn mass_pairs() -> &'static [[(f32, f32); crate::unit_types::NUM_KIND
         })
     })
 }
-/// The friction contact, on by default; FL_CONTACT=share turns it off for
-/// the shared contact, where a man and the body he runs into share the
-/// closing speed by weight (half each between equal men), so a shove
-/// travels through a press and a deep mass pushes a line. Under the
-/// friction contact there is no spring between men, no grip, no
-/// stance and no contact speed. The setting apart moves him, his kept
-/// speed is where he ended up, and what the contacts put into that speed
-/// his feet take back at FEET (`steer`, `integrate`).
+/// The friction contact, on by default; `--physics old` (cli.rs) or
+/// FL_CONTACT=share turns it off for the shared contact, where a man and
+/// the body he runs into share the closing speed by weight (half each
+/// between equal men), so a shove travels through a press and a deep mass
+/// pushes a line. Under the friction contact there is no spring between
+/// men, no grip, no stance and no contact speed. The setting apart moves
+/// him, his kept speed is where he ended up, and what the contacts put
+/// into that speed his feet take back at FEET (`steer`, `integrate`). Two
+/// bodies that close fast share their closing speed all the same while
+/// `friction_share` is on.
 /// The one thing that stands in for a stance is the bracing: in the
 /// setting apart a man braced against a push (`brace_pairs`) holds his
 /// ground, and the man who walks into him takes most of it, for the first
@@ -265,7 +267,27 @@ pub(crate) fn mass_pairs() -> &'static [[(f32, f32); crate::unit_types::NUM_KIND
 #[inline]
 pub(crate) fn friction_contact() -> bool {
     static S: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *S.get_or_init(|| !std::env::var("FL_CONTACT").is_ok_and(|v| v == "share"))
+    *S.get_or_init(|| {
+        crate::cli::args().physics != crate::cli::Physics::Old
+            && !std::env::var("FL_CONTACT").is_ok_and(|v| v == "share")
+    })
+}
+/// The contact in force as one line for the log: `--physics` as the FL_
+/// switches leave it.
+pub(crate) fn physics_line() -> String {
+    if !friction_contact() {
+        "old: the shared contact".into()
+    } else if !friction_share() {
+        "friction: the friction contact, no shared speed".into()
+    } else if share_hit() > 0.0 {
+        format!("hybrid: the friction contact, bodies closing faster than {} m/s share their speed", share_hit())
+    } else if share_soft() {
+        "hybrid: the friction contact, bodies share the closing speed the setting apart leaves".into()
+    } else if share_over() > 0.0 {
+        format!("hybrid: the friction contact, bodies share their closing speed above {} m/s", share_over())
+    } else {
+        "hybrid: the friction contact, bodies share their closing speed at every touch".into()
+    }
 }
 /// Under the friction contact, how many times his weight a man braced
 /// against a push counts for when two bodies are set apart: his feet are
@@ -405,46 +427,54 @@ pub(super) fn run_in_on() -> bool {
     static S: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *S.get_or_init(|| crate::util::env_or("FL_RUN_IN", 1u8) != 0)
 }
-/// Under the friction contact two soldiers whose bodies overlap share the
-/// part of their closing speed above `share_over` (all of it by default),
-/// by weight, along the line between the two bodies (`Contact::touch`): a
-/// runner and the soldier he hits move on together, and a walker leaning
-/// on a soldier hands him his share too. FL_SHARE=0 turns it off.
+/// The shared speed under the friction contact: two soldiers whose bodies
+/// overlap and who close faster than `share_hit` share their closing speed
+/// by weight, along the line between the two bodies (`Contact::touch`), so
+/// a runner and the soldier he hits move on together. On under `--physics
+/// hybrid`, the default (cli.rs), and off under `--physics friction`;
+/// FL_SHARE=0 or 1 sets it under either of the two.
 #[inline]
 pub(super) fn friction_share() -> bool {
     static S: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *S.get_or_init(|| friction_contact() && crate::util::env_or("FL_SHARE", 1u32) != 0)
+    *S.get_or_init(|| {
+        let hybrid = crate::cli::args().physics == crate::cli::Physics::Hybrid;
+        friction_contact() && crate::util::env_or("FL_SHARE", hybrid as u32) != 0
+    })
 }
-/// Two overlapping bodies share their closing speed above this, m/s
-/// (`friction_share`): 0 by default, so every touch shares. FL_SHARE_OVER
-/// sets it; 3.0 is what the setting apart takes by itself (it moves a body
-/// 10 cm a tick at most).
+/// With FL_SHARE_HIT=0, two overlapping bodies share their closing speed
+/// above this, m/s (`friction_share`): 0 unless FL_SHARE_OVER sets it, so
+/// every touch shares, and a walker leaning on a soldier hands him his
+/// share too. 3.0 is what the setting apart takes by itself (it moves a
+/// body 10 cm a tick at most).
 #[inline]
 pub(super) fn share_over() -> f32 {
     static S: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
     *S.get_or_init(|| crate::util::env_or("FL_SHARE_OVER", 0.0f32))
 }
-/// Two overlapping bodies share only the part of their closing speed that
-/// the setting apart is not already undoing this tick (`Contact::touch`).
-/// Each of the two is moved CORR_GAIN of the overlap a tick, so the pair
-/// parts at 2 x CORR_GAIN x overlap / dt: nothing is shared in a steady
-/// press, and nearly all of a hit at its first touch. FL_SHARE_SOFT=1
-/// turns it on (0 by default), and then `share_over` is not read.
+/// With FL_SHARE_HIT=0 and FL_SHARE_SOFT=1, two overlapping bodies share
+/// only the part of their closing speed that the setting apart is not
+/// already undoing this tick (`Contact::touch`). Each of the two is moved
+/// CORR_GAIN of the overlap a tick, so the pair parts at
+/// 2 x CORR_GAIN x overlap / dt: nothing is shared in a steady press, and
+/// nearly all of a hit at its first touch. 0 by default; when it is on,
+/// `share_over` is not read.
 #[inline]
 pub(super) fn share_soft() -> bool {
     static S: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *S.get_or_init(|| crate::util::env_or("FL_SHARE_SOFT", 0u32) != 0)
 }
-/// With FL_SHARE_HIT set to a speed in m/s, two overlapping bodies share
-/// their whole closing speed when they close faster than that speed, and
-/// nothing when they close slower (`Contact::touch`): a walking-pace touch
-/// is then left to the setting apart alone, as with the shared speed off.
-/// 0 by default, off. When it is set, `share_over` and `share_soft` are
-/// not read.
+/// Two overlapping bodies share their whole closing speed when they close
+/// faster than this, m/s, and nothing when they close slower
+/// (`Contact::touch`): a touch at a walking pace is left to the setting
+/// apart alone, as with the shared speed off, and a runner's hit is
+/// shared.
+const SHARE_HIT: f32 = 3.0;
+/// `SHARE_HIT`, or the speed FL_SHARE_HIT sets. FL_SHARE_HIT=0 turns the
+/// rule off: `share_over` and `share_soft` are read in its place.
 #[inline]
 pub(super) fn share_hit() -> f32 {
     static S: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
-    *S.get_or_init(|| crate::util::env_or("FL_SHARE_HIT", 0.0f32))
+    *S.get_or_init(|| crate::util::env_or("FL_SHARE_HIT", SHARE_HIT))
 }
 /// What a soldier's feet do with the shared speed a body hands him
 /// (`steer`, `integrate`), from FL_SHARE_FEET. 0: his feet take none of

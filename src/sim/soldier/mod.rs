@@ -25,7 +25,8 @@ use passing::*;
 use steer::*;
 
 pub(crate) use body::{
-    body_distance, crowd_brake, friction_contact, pose_level, ready_body, sep_ease, turn_level, width_level, widths,
+    body_distance, crowd_brake, friction_contact, physics_line, pose_level, ready_body, sep_ease, turn_level,
+    width_level, widths,
     POSE_READY, SEP_RADIUS, STANCE_EASE, STANCE_FIGHT, STANCE_READY,
 };
 pub(crate) use contact::{levels_apart, KNIFE_EDGE};
@@ -264,8 +265,8 @@ struct Scanned {
     /// His share by weight of a closing speed on them (the shared speed).
     overlap_share: f32,
     /// The shared speed under the friction contact (`Contact::touch`): what
-    /// he gives up of the closing speed on the bodies he overlaps above
-    /// `share_over`, the mean over those bodies.
+    /// he gives up of the closing speed he shares with the bodies he
+    /// overlaps, the mean over those bodies.
     trade: Vec2,
     crowd: f32,
     /// The still men ahead of him (the friction contact's brake): the
