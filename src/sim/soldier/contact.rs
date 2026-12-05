@@ -308,6 +308,8 @@ struct Contact<'a> {
     overlap: f32,
     share_on: bool,
     share_over: f32,
+    share_soft: bool,
+    inv_dt: f32,
     my_vel: Vec2,
     trade: Vec2,
     closing: u32,
@@ -368,6 +370,8 @@ impl<'a> Contact<'a> {
             overlap: 0.0,
             share_on: friction && friction_share(),
             share_over: share_over(),
+            share_soft: share_soft(),
+            inv_dt: 1.0 / f.dt,
             // His speed at the tick's start, the one the grid carries for
             // him, so both soldiers of a pair read the same two speeds.
             my_vel: s.vel.xz(),
@@ -455,10 +459,19 @@ impl<'a> Contact<'a> {
             // The shared speed under the friction contact: the two close on
             // each other along the line between them; what they close faster
             // than `share_over` (all of it by default) they share by weight,
-            // each giving up his part away from the other.
+            // each giving up his part away from the other. With `share_soft`
+            // they share only what they close faster than the setting apart
+            // parts them this tick: each of the two is moved CORR_GAIN of the
+            // overlap.
             if self.share_on {
                 let line = d * inv_len;
-                let left = (n.o_vel - self.my_vel).dot(line) - self.share_over;
+                let closing = (n.o_vel - self.my_vel).dot(line);
+                let left = if self.share_soft {
+                    let sep = 2.0 * CORR_GAIN * (hard - len) * self.inv_dt;
+                    closing - sep
+                } else {
+                    closing - self.share_over
+                };
                 if left > 0.0 {
                     self.trade += line * (left * share);
                     self.closing += 1;
