@@ -228,6 +228,10 @@ pub struct BuildParams {
     /// and right with `FL_STEP_SIDE=0`), and its length in seconds.
     step_travel: [Vec4; NUM_KINDS],
     step_len: [Vec4; NUM_KINDS],
+    /// Per kind, the half steps to the left and to the right: x and y the
+    /// ground one play covers (0 without the clip, with `FL_STEP_HALF=0` or
+    /// with `FL_STEP_SIDE=0`), z and w its length in seconds.
+    step_half: [Vec4; NUM_KINDS],
     /// soldier/steer.rs STEP_FACE_SPEED, render_units.rs STEP_SETTLE_S.
     steps: Vec4,
     /// draw_ticks, death_ticks, hit_stagger_ticks, celebrate_base
@@ -772,6 +776,12 @@ fn build_frame_params(
                 p.step_len[kind][k] = skel.rates[slot][1];
             }
         }
+        for (k, slot) in (crate::unit_glb::SKEL_CLIP_HALF_STEPS..).take(2).enumerate() {
+            if skel.clips[slot][1] > 1 && side_steps() && half_steps() {
+                p.step_half[kind][k] = skel.rates[slot][3];
+                p.step_half[kind][k + 2] = skel.rates[slot][1];
+            }
+        }
     }
     p.steps = Vec4::new(crate::sim::soldier::STEP_FACE_SPEED, STEP_SETTLE_S, bow_kinds as f32, 0.0);
     p.consts = Vec4::new(
@@ -1294,11 +1304,19 @@ fn depth_order() -> bool {
 }
 
 /// Soldiers play the left and right step clips. Read once: `FL_STEP_SIDE=0`
-/// gives every kind no side step, so a soldier moving slowly to the side
-/// keeps his stance.
+/// gives every kind no side step, full or half, so a soldier moving slowly
+/// to the side keeps his stance.
 fn side_steps() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| crate::util::env_or("FL_STEP_SIDE", 1_u32) != 0)
+}
+
+/// A soldier slower to the side than the half step's own pace plays the
+/// half step (unit_build.wgsl `step_choice`). Read once: `FL_STEP_HALF=0`
+/// plays the full side step at every speed.
+fn half_steps() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::util::env_or("FL_STEP_HALF", 1_u32) != 0)
 }
 
 /// The welded, grouped draw is on. Read once: `FL_UNIT_WELD=0` turns it off.

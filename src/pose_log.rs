@@ -80,7 +80,8 @@ The file is a run of tick blocks:
     18 i16  band * 10000 (Smooth.band)
     20 u16  step * 65535 (Smooth.step, 0..1)
     22 u16  step_w * 65535 (Smooth.step_w, 0..1)
-    24 u8   step_clip (Smooth.step_clip; 0 left, 1 right, 2 forward, 3 back)
+    24 u8   step_clip (Smooth.step_clip; 0 left, 1 right, 2 forward, 3 back,
+            4 half left, 5 half right)
     25 u8   held level (Smooth.lod & LOD_MASK) in the low 4 bits, the level the
             camera draws him at in the high 4 bits (15: not drawn)
     26 u8   flags: 1 skeleton-posed and drawn, pose read (the pelvis fields hold
