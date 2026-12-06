@@ -31,7 +31,7 @@ use direction::dir_test_log;
 use form::test_form_script;
 use front::test_front_script;
 use join::join_test_log;
-use logs::{cross_log, disorder_log, melee_diag_log, room_log, straggler_log};
+use logs::{cross_log, disorder_log, melee_diag_log, room_log, straggler_log, track_log};
 use orders::test_orders_script;
 use pass::{pass_line_script, routpass_test_log};
 use pile::pile_test_log;
@@ -84,7 +84,7 @@ impl Plugin for ScenesPlugin {
                     room_log,
                     shake_log,
                     straggler_log,
-                    (disorder_log, cross_log),
+                    (disorder_log, cross_log, track_log),
                 )
                     .in_set(ScriptSet::Logs),
             );

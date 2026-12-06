@@ -1,5 +1,5 @@
 //! The diagnostic logs of any battle: FL_LOG_STRAGGLER, FL_DIAG_MELEE,
-//! FL_LOG_ROOM, FL_LOG_DISORDER and FL_LOG_CROSS.
+//! FL_LOG_ROOM, FL_LOG_DISORDER, FL_LOG_CROSS and FL_TRACK.
 
 use bevy::prelude::*;
 
@@ -376,6 +376,37 @@ pub(super) fn room_log(
         "[room] t={t:.0}s stepping back from an enemy inside the fighting distance: {back} man-ticks in 5 s, {:.1} men a tick",
         back as f32 / 150.0
     );
+}
+
+/// FL_TRACK=1: every soldier of the battle, every tick, in the line of the
+/// pass scene's track (pass.rs `routpass_test_log`, FL_ROUTPASS_TRACK) with
+/// his side added: his regiment and index, his place, speed and facing, his
+/// death clock, a key that stays his when the death sweep moves him to
+/// another index (his colour's anim seed), the width of his body in the
+/// contact at his pose, his swing byte and his team. A man is logged until
+/// the sweep takes him out, his death clock running.
+pub(super) fn track_log(units: Res<Units>, clock: Res<BattleClock>) {
+    if !std::env::var("FL_TRACK").is_ok_and(|v| v == "1") {
+        return;
+    }
+    let t = clock.secs();
+    for i in 0..units.len() {
+        let (p, v) = (units.pos[i], units.vel[i]);
+        info!(
+            "[track] t={t:.3} g{} i{i} x {:.3} z {:.3} vx {:.3} vz {:.3} yaw {:.3} dead {} id {} body {:.3} swing {} team {}",
+            units.group[i],
+            p.x,
+            p.z,
+            v.x,
+            v.z,
+            units.yaw[i],
+            units.death_t[i],
+            units.color[i][3].to_bits(),
+            crate::sim::soldier::widths()[crate::sim::soldier::width_level(units.pose[i])].body,
+            units.swing[i],
+            units.team[i]
+        );
+    }
 }
 
 /// FL_LOG_DISORDER=1: every 4 s while anyone fights, the mean
