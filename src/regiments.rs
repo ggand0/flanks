@@ -369,7 +369,12 @@ pub fn do_spawn_battle(
                     }
                 }
             }
-            spawn_regiment(units, terrain, &mut list, team, kind, anchor, size, dir);
+            // A setup's unit of its own size (battle_setup.rs `Placement::men`).
+            let k = list.iter().filter(|g| g.team == team && g.kind == kind).count();
+            let men = crate::battle_setup::for_battle(config.scenario)
+                .and_then(|s| s.men_of(team, kind, k))
+                .unwrap_or(size);
+            spawn_regiment(units, terrain, &mut list, team, kind, anchor, men, dir);
         }
     }
     if moved > 0 {

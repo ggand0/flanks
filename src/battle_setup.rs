@@ -88,6 +88,10 @@ pub struct Placement {
     /// a unit that waits for the player's orders.
     #[serde(default)]
     pub script: Option<Scripted>,
+    /// Soldiers in the unit when it is not the setup's `reg_size`: a unit
+    /// of its own size (regiments.rs `do_spawn_battle`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub men: Option<usize>,
 }
 
 /// A scripted order: when it is given, and what it is.
@@ -152,10 +156,18 @@ impl BattleSetup {
                     fire_at_will: g.fire_at_will,
                     skirmish: g.skirmish,
                     script: None,
+                    men: (g.count != config.reg_size).then_some(g.count),
                 })
                 .collect(),
             orders: Vec::new(),
         }
+    }
+
+    /// The soldiers of the `k`-th unit of `team` and `kind` in the list, the
+    /// one `place` stands the `k`-th spawned unit of that team and kind on,
+    /// when the file gives it its own size.
+    pub fn men_of(&self, team: u8, kind: u8, k: usize) -> Option<usize> {
+        self.units.iter().filter(|p| p.team == team && p.kind == kind).nth(k)?.men
     }
 
     /// Units of `team` per kind.
@@ -370,6 +382,7 @@ fn demo_setup() -> BattleSetup {
             fire_at_will: true,
             skirmish: false,
             script,
+            men: None,
         });
     };
     let counter = Some(Scripted { when: When::EnemyWithin(DEMO_COUNTER_WITHIN), then: Then::Charge });
