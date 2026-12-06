@@ -281,10 +281,6 @@ pub(crate) fn physics_line() -> String {
         "friction: the friction contact, no shared speed".into()
     } else if share_hit() > 0.0 {
         format!("hybrid: the friction contact, bodies closing faster than {} m/s share their speed", share_hit())
-    } else if share_soft() {
-        "hybrid: the friction contact, bodies share the closing speed the setting apart leaves".into()
-    } else if share_over() > 0.0 {
-        format!("hybrid: the friction contact, bodies share their closing speed above {} m/s", share_over())
     } else {
         "hybrid: the friction contact, bodies share their closing speed at every touch".into()
     }
@@ -441,52 +437,29 @@ pub(super) fn friction_share() -> bool {
         friction_contact() && crate::util::env_or("FL_SHARE", hybrid as u32) != 0
     })
 }
-/// With FL_SHARE_HIT=0, two overlapping bodies share their closing speed
-/// above this, m/s (`friction_share`): 0 unless FL_SHARE_OVER sets it, so
-/// every touch shares, and a walker leaning on a soldier hands him his
-/// share too. 3.0 is what the setting apart takes by itself (it moves a
-/// body 10 cm a tick at most).
-#[inline]
-pub(super) fn share_over() -> f32 {
-    static S: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
-    *S.get_or_init(|| crate::util::env_or("FL_SHARE_OVER", 0.0f32))
-}
-/// With FL_SHARE_HIT=0 and FL_SHARE_SOFT=1, two overlapping bodies share
-/// only the part of their closing speed that the setting apart is not
-/// already undoing this tick (`Contact::touch`). Each of the two is moved
-/// CORR_GAIN of the overlap a tick, so the pair parts at
-/// 2 x CORR_GAIN x overlap / dt: nothing is shared in a steady press, and
-/// nearly all of a hit at its first touch. 0 by default; when it is on,
-/// `share_over` is not read.
-#[inline]
-pub(super) fn share_soft() -> bool {
-    static S: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *S.get_or_init(|| crate::util::env_or("FL_SHARE_SOFT", 0u32) != 0)
-}
 /// Two overlapping bodies share their whole closing speed when they close
 /// faster than this, m/s, and nothing when they close slower
 /// (`Contact::touch`): a touch at a walking pace is left to the setting
 /// apart alone, as with the shared speed off, and a runner's hit is
 /// shared.
 const SHARE_HIT: f32 = 3.0;
-/// `SHARE_HIT`, or the speed FL_SHARE_HIT sets. FL_SHARE_HIT=0 turns the
-/// rule off: `share_over` and `share_soft` are read in its place.
+/// `SHARE_HIT`, or the speed FL_SHARE_HIT sets, never below 0. With
+/// FL_SHARE_HIT=0 every touch that closes shares.
 #[inline]
 pub(super) fn share_hit() -> f32 {
     static S: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
-    *S.get_or_init(|| crate::util::env_or("FL_SHARE_HIT", SHARE_HIT))
+    *S.get_or_init(|| crate::util::env_or("FL_SHARE_HIT", SHARE_HIT).max(0.0))
 }
 /// What a soldier's feet do with the shared speed a body hands him
-/// (`steer`, `integrate`), from FL_SHARE_FEET. 0: his feet take none of
-/// it back. 1 (the default): he keeps the part that carries him the way
-/// he wishes to go, no faster than he wishes to go, and his feet take
-/// back the rest like any push: the first FEET x dt of it on the tick it
-/// lands, the remainder on the ticks after. 2: he keeps none of it, and
-/// his feet take back all of it. Values above 2 count as 2.
+/// (`steer`, `integrate`). On by default: he keeps the part that carries
+/// him the way he wishes to go, no faster than he wishes to go, and his
+/// feet take back the rest like any push: the first FEET x dt of it on
+/// the tick it lands, the remainder on the ticks after. FL_SHARE_FEET=0
+/// turns it off, and his feet then take none of it back.
 #[inline]
-pub(super) fn share_feet() -> u32 {
-    static S: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *S.get_or_init(|| crate::util::env_or("FL_SHARE_FEET", 1u32).min(2))
+pub(super) fn share_feet() -> bool {
+    static S: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *S.get_or_init(|| crate::util::env_or("FL_SHARE_FEET", 1u32) != 0)
 }
 /// A soldier walking to the fight counts a comrade as in his way for his
 /// look within an arm's length (SEP_RADIUS), not a body and a short step
