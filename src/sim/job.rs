@@ -117,6 +117,8 @@ pub(crate) struct Sidearm {
 /// the buffers the install releases become the next tick's outputs.
 #[derive(Default)]
 pub struct TickJob {
+    /// The crowd's pressure, kept from tick to tick (pressure.rs).
+    pub(crate) pressure: super::pressure::CrowdPressure,
     // Shared inputs: the live columns at the kick. `pos_in` is the
     // kernel's `pos_prev`.
     pub(crate) pos_in: Arc<Vec<Vec3>>,
@@ -269,6 +271,8 @@ pub struct TickJob {
     /// Per chunk, its cut-off men's asks for a way (sim/route.rs `WayAsk`),
     /// handed to the routes at the install.
     pub(crate) way_asks: Vec<Vec<crate::sim::route::WayAsk>>,
+    /// Per chunk: the soldiers of a mass (pressure.rs `take_pressed`).
+    pub(crate) pressed: Vec<[Vec<super::pressure::Pressed>; super::pressure::BANDS]>,
     pub(crate) terrain: Option<std::sync::Arc<Terrain>>,
     pub(crate) dt: f32,
     pub(crate) combat_scale: f32,
@@ -451,6 +455,9 @@ pub(crate) fn prepare_tick(
     }
     if job.arrow_spawns.len() < n_chunks {
         job.arrow_spawns.resize_with(n_chunks, Vec::new);
+    }
+    if job.pressed.len() < n_chunks {
+        job.pressed.resize_with(n_chunks, Default::default);
     }
     if job.way_asks.len() < n_chunks {
         job.way_asks.resize_with(n_chunks, Vec::new);

@@ -67,6 +67,8 @@ pub(crate) const SIGHT_KNIFE: u16 = 1 << 15;
 #[derive(Clone, Copy)]
 pub(crate) struct Field<'a> {
     pub grid: &'a SpatialGrid,
+    /// The crowd's pressure (sim/pressure.rs).
+    pub pressure: &'a crate::sim::pressure::CrowdPressure,
     pub terrain: &'a Terrain,
     /// Positions at the tick's start.
     pub pos_prev: &'a [Vec3],
@@ -208,6 +210,8 @@ pub(crate) struct ChunkOut<'a> {
     pub events: &'a mut Vec<DamageEvent>,
     pub arrows: &'a mut Vec<crate::arrows::ArrowSpawn>,
     pub asks: &'a mut Vec<crate::sim::route::WayAsk>,
+    /// The soldiers of a mass (`scan`, sim/pressure.rs).
+    pub pressed: &'a mut [Vec<crate::sim::pressure::Pressed>; crate::sim::pressure::BANDS],
 }
 
 /// What one stage of a soldier's tick hands the next: who he is and his
@@ -269,6 +273,11 @@ struct Scanned {
     /// he gives up of the closing speed he shares with the bodies he
     /// overlaps, the mean over those bodies.
     trade: Vec2,
+    /// The crowd's pressure on him (sim/pressure.rs `out`): down its slope,
+    /// as long as the share of the pressure that acts here, 1 at most.
+    press: Vec2,
+    /// How deep the deepest living body is in his own (m).
+    deep: f32,
     crowd: f32,
     /// The still men ahead of him (the friction contact's brake): the
     /// neighbours within the spring on the half-plane ahead of his wish,
@@ -313,6 +322,8 @@ impl Scanned {
         overlap_share: 0.0,
         trade: Vec2::ZERO,
         crowd: 0.0,
+        press: Vec2::ZERO,
+        deep: 0.0,
         crowd_still: 0.0,
         ahead: 0.0,
         press4: [0.0; 4],
@@ -524,6 +535,7 @@ pub(crate) fn tick_chunk(f: &Field, rows: Rows, out: &mut ChunkOut) {
         decide_to_join(f, &mut s, &mut st);
         swing(f, &mut s, &mut st, out);
         yield_to_crowd(&mut st);
+        yield_to_pressure(f, &mut st);
         keep_arm_length(&mut st);
         step_into_opening(&mut st);
         try_a_side(f, &mut s, &mut st);

@@ -25,6 +25,7 @@ pub mod contact_viz;
 pub mod damage;
 mod diag;
 pub mod job;
+pub(crate) mod pressure;
 pub mod route;
 pub mod soldier;
 
@@ -313,7 +314,15 @@ fn run_tick_job(job: &mut TickJob) {
     let terrain_arc = job.terrain.clone().expect("terrain snapshot set at prep");
     let terrain: &Terrain = &terrain_arc;
     let t2 = rebuild_beside_products(job);
+    {
+        let _span = info_span!("crowd_pressure").entered();
+        let (lo, hi) = (job.bounds_min, job.bounds_max);
+        let tick = job.tick;
+        let n = job.pos_in.len();
+        job.pressure.rebuild(n, terrain, (lo, hi), tick);
+    }
     integrate_chunks(job, terrain);
+    job.pressure.take_pressed(&job.pressed);
     job.step_ms = t2.elapsed().as_secs_f32() * 1000.0;
     let TickJob { tick, pos_in, grid, plan_requests, plans, nav, audit, .. } = job;
     // The routes asked for at the kick, planned now that the soldiers are
@@ -500,12 +509,13 @@ fn integrate_chunks(job: &mut TickJob, terrain: &Terrain) {
         reg_broken, press, moving, passing, stance, focus, engaged, contact, fight_point, fight_line,
         melee_ticks, hold, wall_archers, threat, form_face, wall, charging, fat_speed, fat_nocharge, shoot_at, blocks,
         target_members, search_blocks, sidearm, clear_members, dead, at_edge, grid, events, arrow_spawns,
-        way_asks, routes, nav, ..
+        way_asks, pressed, routes, nav, pressure, ..
     } = job;
     let team = &team[..];
     let death_t_in = &death_t_in[..];
     let field = soldier::Field {
         grid: &*grid,
+        pressure: &*pressure,
         terrain,
         pos_prev: &pos_in[..],
         speed: &speed[..],
@@ -591,7 +601,7 @@ fn integrate_chunks(job: &mut TickJob, terrain: &Terrain) {
             .zip(death_t.chunks_mut(CHUNK))
             .zip(events.iter_mut())
             .zip(ammo.chunks_mut(CHUNK))
-            .zip(arrow_spawns.iter_mut().zip(way_asks.iter_mut()))
+            .zip(arrow_spawns.iter_mut().zip(way_asks.iter_mut().zip(pressed.iter_mut())))
             .zip(out_form.chunks_mut(CHUNK))
             .zip(sight.chunks_mut(CHUNK))
             .zip(way.chunks_mut(CHUNK))
@@ -606,7 +616,7 @@ fn integrate_chunks(job: &mut TickJob, terrain: &Terrain) {
             .enumerate()
         {
             let ((((((((((((((((((((((pos, vel), yaw), yaw_prev), target), swing), swing_t), flash),
-                death_t), events), ammo), (arrows, asks)), out_form), sight), way), chain), pose), quarry), stuck), aim),
+                death_t), events), ammo), (arrows, (asks, pressed))), out_form), sight), way), chain), pose), quarry), stuck), aim),
                 imposed), stood), run_in) = chunk;
             let start = ci * CHUNK;
             scope.spawn(async move {
@@ -637,7 +647,8 @@ fn integrate_chunks(job: &mut TickJob, terrain: &Terrain) {
                 ins.copy_into(&mut rows);
                 events.clear();
                 asks.clear();
-                let mut out = soldier::ChunkOut { events, arrows, asks };
+                pressed.iter_mut().for_each(Vec::clear);
+                let mut out = soldier::ChunkOut { events, arrows, asks, pressed };
                 soldier::tick_chunk(f, rows, &mut out);
                 sweep_candidates(start, pos, death_t, team, edge_lo, edge_hi)
             });

@@ -570,6 +570,32 @@ pub(super) fn yield_to_crowd(st: &mut Step) {
     st.desired = desired;
 }
 
+/// The crowd's pressure against his own step (sim/pressure.rs): in a mass
+/// of soldiers pressed into each other, the part of his wish that leads up
+/// the pressure's slope, deeper into the mass, is held by the mass, in
+/// full where the pressure acts in full, as far as it is faster than the
+/// soldiers ahead of him there move that way (`held_step`, `flow`). The
+/// part along the mass or out of it is his. It counts as taken by the
+/// crowd's brake (`Walk::fade`), so he is a walker held, not a soldier who
+/// stands. A soldier of a regiment in its charge is held like any other:
+/// the speed he arrives with still lands on the bodies he runs into
+/// (`Contact::touch`), and only his legs' drive into a mass that is
+/// already pressed and does not move on is taken.
+#[inline]
+pub(super) fn yield_to_pressure(f: &Field, st: &mut Step) {
+    let out = st.scan.press;
+    if out == Vec2::ZERO || st.dying || st.routed {
+        return;
+    }
+    let up = -out.normalize();
+    if st.desired.dot(up) <= 0.0 {
+        return;
+    }
+    let held = crate::sim::pressure::held_step(st.desired, out, f.pressure.flow(st.p, up), crate::sim::pressure::hold());
+    st.desired -= held;
+    st.walk.fade += held;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

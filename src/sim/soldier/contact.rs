@@ -91,6 +91,11 @@ fn braced_set(over: f32, brace: f32, plain: f32) -> f32 {
     (over.min(STANCE) * brace + (over - STANCE).max(0.0) * plain) * CORR_GAIN
 }
 pub(super) const CORR_MAX: f32 = 0.1;
+/// How deep a body on his side down the pressure's slope is in his own
+/// when it leaves him no room to give ground that way (m).
+const LEAN_ROOM: f32 = 0.2;
+/// The tick's length the lean's step is held to a step's pace by (s).
+const LEAN_DT: f32 = 1.0 / crate::game_state::SIM_HZ as f32;
 /// The count an enemy close to him sets: 31 steps of four ticks, about
 /// 4 s at 30 ticks a second, before he puts the knife away.
 const KNIFE_HOLD: u16 = 31;
@@ -185,6 +190,18 @@ pub(super) fn scan(f: &Field, s: &mut Soldier, st: &mut Step, out: &mut ChunkOut
     st.scan.brake = (mine.slow, mine.stop);
     draw_knife(f, s, st, reach.best_idx);
     contact.hand_on(st);
+    // Pressed into a body deeper than a lean, or standing in a mass: he
+    // is part of what the crowd's pressure is made of next tick
+    // (sim/pressure.rs).
+    let pressed = (st.scan.deep - crate::sim::pressure::depth()).max(0.0);
+    if !dying && (pressed > 0.0 || st.scan.press != Vec2::ZERO) && crate::sim::pressure::on() {
+        let e = crate::sim::pressure::Pressed { p, deep: pressed, vel: s.vel.xz() };
+        let (first, second) = f.pressure.bands_of(p);
+        out.pressed[first].push(e);
+        if let Some(second) = second {
+            out.pressed[second].push(e);
+        }
+    }
     crowd.hand_on(st);
     reach.hand_on(st);
     arm.hand_on(st);
@@ -312,6 +329,20 @@ struct Contact<'a> {
     my_vel: Vec2,
     trade: Vec2,
     closing: u32,
+    /// The crowd's pressure on him (sim/pressure.rs `lean`): down its
+    /// slope, the share of a pair's setting apart he takes on top of his
+    /// own from a body up the slope from him.
+    lean: Vec2,
+    /// One over the length of `lean`, 0 with no pressure on him.
+    inv_lean: f32,
+    /// What that share adds to his setting apart, before `blocked`.
+    lean_set: Vec2,
+    /// How deep the deepest living body is in his own.
+    deep: f32,
+    /// How deep the deepest body on his side down the slope is in his own,
+    /// 1 at `LEAN_ROOM`: with a body there he has no room to give ground
+    /// that way, and takes no more than his own share.
+    blocked: f32,
     /// FL_TRACE (trace.rs): a traced soldier's record, held here through
     /// the scan, which takes the setting apart split by the bodies ahead of
     /// his facing and behind it, their count and the deepest overlap on
@@ -355,6 +386,13 @@ impl<'a> Contact<'a> {
         } else {
             (0, 0)
         };
+        // The ground he gives to the pressure he gives in steps of his own
+        // (`step_share`), not in a creep shared with every soldier round him.
+        let lean = {
+            let out = if friction && !dying { f.pressure.out(st.p) } else { Vec2::ZERO };
+            st.scan.press = out;
+            out * (crate::sim::pressure::lean() * crate::sim::pressure::step_share(s.i, f.tick))
+        };
         Contact {
             pairs: &pair_widths()[my_level],
             masses: &mass_pairs()[st.my_kind],
@@ -379,6 +417,11 @@ impl<'a> Contact<'a> {
             my_vel: s.vel.xz(),
             trade: Vec2::ZERO,
             closing: 0,
+            lean,
+            inv_lean: if lean != Vec2::ZERO { 1.0 / lean.length() } else { 0.0 },
+            lean_set: Vec2::ZERO,
+            deep: 0.0,
+            blocked: 0.0,
             tr: st.tr.take(),
         }
     }
@@ -455,6 +498,23 @@ impl<'a> Contact<'a> {
                 }
                 None => back,
             };
+            // In a mass of soldiers pressed into each other, a soldier
+            // gives more ground to a body up the pressure's slope
+            // from him (`lean` points down the slope, `d` from the body to
+            // him), as far as he has room down the slope: a body in his
+            // own on that side takes that room (`blocked`).
+            if !n.o_dying {
+                self.deep = self.deep.max(hard - len);
+            }
+            if self.inv_lean > 0.0 {
+                let c = self.lean.dot(d) * inv_len;
+                if c > 0.0 {
+                    self.lean_set += d * (set * c * inv_len);
+                } else {
+                    let side = ((-c * self.inv_lean - 0.5) * (1.0 / (0.866_025_4 - 0.5))).clamp(0.0, 1.0);
+                    self.blocked = self.blocked.max(((hard - len) * (1.0 / LEAN_ROOM)).min(1.0) * side);
+                }
+            }
             self.corr += d * (set * inv_len);
             if let Some(tr) = self.tr.as_deref_mut() {
                 // `d` points from the body to him: a body ahead of his facing
@@ -494,6 +554,8 @@ impl<'a> Contact<'a> {
     #[inline]
     fn hand_on(&mut self, st: &mut Step) {
         st.scan.push = self.push;
+        st.scan.deep = self.deep;
+        self.corr += (self.lean_set * (1.0 - self.blocked)).clamp_length_max(STEP_PACE * LEAN_DT);
         st.scan.corr = self.corr;
         if let Some(mut tr) = self.tr.take() {
             tr.corr_raw = self.corr;
