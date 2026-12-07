@@ -197,3 +197,72 @@ if stats.step_ms + stats.grid_ms > 14.0 {
 }
 
 }
+
+/// FL_PACK=<n>: every n ticks a line on how tightly the living soldiers
+/// stand, per side: the shares whose nearest living body is under 0.5,
+/// 0.6, 0.7, 0.8 and 0.9 m, the shares with two and with three or more
+/// living bodies within 0.75 m, and the median nearest distance of the
+/// soldiers who have a body within the separation distance. With
+/// FL_PACK_DUMP=<folder> each line also writes `pack-<tick>.bin`: per
+/// living soldier x, z, nearest distance, speed x and z (f32), side and
+/// regiment (u32).
+pub(super) fn pack_line(tick: u32, units: &Units, grid: &SpatialGrid) {
+    static EVERY: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    let every = *EVERY.get_or_init(|| crate::util::env_or("FL_PACK", 0u32));
+    if every == 0 || !tick.is_multiple_of(every) {
+        return;
+    }
+    let pos = &units.pos_prev;
+    let dump = std::env::var("FL_PACK_DUMP").ok();
+    let mut bytes: Vec<u8> = Vec::new();
+    let r = crate::sim::soldier::SEP_RADIUS;
+    for side in 0..2u8 {
+        let mut n = 0u32;
+        let mut under = [0u32; 5];
+        let (mut two, mut three) = (0u32, 0u32);
+        let mut near: Vec<f32> = Vec::new();
+        for i in 0..pos.len() {
+            if units.team[i] != side || units.death_t[i] != 0 {
+                continue;
+            }
+            let p = pos[i].xz();
+            let mut best = f32::MAX;
+            let mut k = 0u32;
+            grid.for_each_candidate(p, r, |o| {
+                let j = o.idx as usize;
+                if j != i && units.death_t[j] == 0 && (pos[j].y - pos[i].y).abs() < 1.0 {
+                    let d2 = p.distance_squared(o.xz());
+                    best = best.min(d2);
+                    k += (d2 < 0.75 * 0.75) as u32;
+                }
+            });
+            let d = best.sqrt();
+            n += 1;
+            for (b, lim) in [0.5f32, 0.6, 0.7, 0.8, 0.9].iter().enumerate() {
+                under[b] += (d < *lim) as u32;
+            }
+            two += (k >= 2) as u32;
+            three += (k >= 3) as u32;
+            if d < r {
+                near.push(d);
+            }
+            if dump.is_some() {
+                for v in [p.x, p.y, d.min(9.0), units.vel[i].x, units.vel[i].z] {
+                    bytes.extend_from_slice(&v.to_le_bytes());
+                }
+                bytes.extend_from_slice(&(side as u32).to_le_bytes());
+                bytes.extend_from_slice(&units.group[i].to_le_bytes());
+            }
+        }
+        near.sort_by(|a, b| a.total_cmp(b));
+        let med = near.get(near.len() / 2).copied().unwrap_or(0.0);
+        let sh = |c: u32| 100.0 * c as f32 / n.max(1) as f32;
+        info!(
+            "[pack] tick {} side {} n {} under0.5 {:.2} 0.6 {:.2} 0.7 {:.2} 0.8 {:.2} 0.9 {:.2} k2 {:.2} k3 {:.2} med {:.3}",
+            tick, side, n, sh(under[0]), sh(under[1]), sh(under[2]), sh(under[3]), sh(under[4]), sh(two), sh(three), med
+        );
+    }
+    if let Some(dir) = dump {
+        let _ = std::fs::write(format!("{dir}/pack-{tick:06}.bin"), bytes);
+    }
+}

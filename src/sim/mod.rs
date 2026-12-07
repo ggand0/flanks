@@ -891,6 +891,7 @@ fn audit_and_log(
         diag::audit_stats(stats, &sums, &units.pos[..], &units.pos_prev[..]);
     }
     diag::fingerprint(tick, hash_now, units);
+    diag::pack_line(tick, units, grid);
     diag::spike_line(stats, tick, units.pos.len());
 }
 
