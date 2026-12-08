@@ -195,7 +195,7 @@ pub(super) fn scan(f: &Field, s: &mut Soldier, st: &mut Step, out: &mut ChunkOut
     // (sim/pressure.rs).
     let pressed = (st.scan.deep - crate::sim::pressure::depth()).max(0.0);
     if !dying && (pressed > 0.0 || st.scan.press != Vec2::ZERO) && crate::sim::pressure::on() {
-        let e = crate::sim::pressure::Pressed { p, deep: pressed, vel: s.vel.xz() };
+        let e = crate::sim::pressure::Pressed { p, deep: pressed, vel: s.vel.xz(), touching: st.scan.deep > 0.0 };
         let (first, second) = f.pressure.bands_of(p);
         out.pressed[first].push(e);
         if let Some(second) = second {
@@ -329,12 +329,14 @@ struct Contact<'a> {
     my_vel: Vec2,
     trade: Vec2,
     closing: u32,
-    /// The crowd's pressure on him (sim/pressure.rs `lean`): down its
-    /// slope, the share of a pair's setting apart he takes on top of his
-    /// own from a body up the slope from him.
-    lean: Vec2,
-    /// One over the length of `lean`, 0 with no pressure on him.
-    inv_lean: f32,
+    /// Whether the crowd's pressure is on him, and down its slope
+    /// (sim/pressure.rs `out`), a unit vector; zero with none on him.
+    pressed: bool,
+    down: Vec2,
+    /// The share of a pair's setting apart he takes on top of his own from
+    /// a body up the slope from him this tick (sim/pressure.rs `lean`,
+    /// `step_share`).
+    lean: f32,
     /// What that share adds to his setting apart, before `blocked`.
     lean_set: Vec2,
     /// How deep the deepest living body is in his own.
@@ -386,13 +388,15 @@ impl<'a> Contact<'a> {
         } else {
             (0, 0)
         };
-        // The ground he gives to the pressure he gives in steps of his own
-        // (`step_share`), not in a creep shared with every soldier round him.
-        let lean = {
-            let out = if friction && !dying { f.pressure.out(st.p) } else { Vec2::ZERO };
-            st.scan.press = out;
-            out * (crate::sim::pressure::lean() * crate::sim::pressure::step_share(s.i, f.tick))
-        };
+        // The ground he gives to the pressure he gives in the rhythm of his
+        // own steps (`step_share`), not in a creep shared with every soldier
+        // round him.
+        let out = if friction && !dying { f.pressure.out(st.p) } else { Vec2::ZERO };
+        st.scan.press = out;
+        let share = out.length();
+        let down = if share > 0.0 { out / share } else { Vec2::ZERO };
+        let lean =
+            if share > 0.0 { share * crate::sim::pressure::lean() * crate::sim::pressure::step_share(s.i, f.tick) } else { 0.0 };
         Contact {
             pairs: &pair_widths()[my_level],
             masses: &mass_pairs()[st.my_kind],
@@ -417,8 +421,9 @@ impl<'a> Contact<'a> {
             my_vel: s.vel.xz(),
             trade: Vec2::ZERO,
             closing: 0,
+            pressed: share > 0.0,
+            down,
             lean,
-            inv_lean: if lean != Vec2::ZERO { 1.0 / lean.length() } else { 0.0 },
             lean_set: Vec2::ZERO,
             deep: 0.0,
             blocked: 0.0,
@@ -506,14 +511,14 @@ impl<'a> Contact<'a> {
             if !n.o_dying {
                 self.deep = self.deep.max(hard - len);
             }
-            if self.inv_lean > 0.0 {
-                let c = self.lean.dot(d) * inv_len;
-                if c > 0.0 {
-                    self.lean_set += d * (set * c * inv_len);
-                } else {
-                    let side = ((-c * self.inv_lean - 0.5) * (1.0 / (0.866_025_4 - 0.5))).clamp(0.0, 1.0);
-                    self.blocked = self.blocked.max(((hard - len) * (1.0 / LEAN_ROOM)).min(1.0) * side);
-                }
+            if self.pressed {
+                // 1 for a body straight up the slope from him, -1 for one
+                // straight down it: a body up the slope adds to his lean,
+                // a body down it takes his room.
+                let c = self.down.dot(d) * inv_len;
+                self.lean_set += d * (set * c.max(0.0) * self.lean * inv_len);
+                let side = ((-c - 0.5) * (1.0 / (0.866_025_4 - 0.5))).clamp(0.0, 1.0);
+                self.blocked = self.blocked.max(((hard - len) * (1.0 / LEAN_ROOM)).min(1.0) * side);
             }
             self.corr += d * (set * inv_len);
             if let Some(tr) = self.tr.as_deref_mut() {

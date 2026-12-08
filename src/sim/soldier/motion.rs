@@ -575,9 +575,11 @@ pub(super) fn yield_to_crowd(st: &mut Step) {
 /// the pressure's slope, deeper into the mass, is held by the mass, in
 /// full where the pressure acts in full, as far as it is faster than the
 /// soldiers ahead of him there move that way (`held_step`, `flow`). The
-/// part along the mass or out of it is his. It counts as taken by the
-/// crowd's brake (`Walk::fade`), so he is a walker held, not a soldier who
-/// stands. A soldier of a regiment in its charge is held like any other:
+/// part out of the mass is his, and the part along it too when he walks at
+/// the mass from the side; walking straight at it he is held on his own
+/// way and does not turn to walk along it. What is held counts as taken by
+/// the crowd's brake (`Walk::fade`), so he is a walker held, not a soldier
+/// who stands. A soldier of a regiment in its charge is held like any other:
 /// the speed he arrives with still lands on the bodies he runs into
 /// (`Contact::touch`), and only his legs' drive into a mass that is
 /// already pressed and does not move on is taken.
