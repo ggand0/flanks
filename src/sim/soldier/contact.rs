@@ -555,9 +555,11 @@ impl<'a> Contact<'a> {
     fn hand_on(&mut self, st: &mut Step) {
         st.scan.push = self.push;
         st.scan.deep = self.deep;
-        self.corr += (self.lean_set * (1.0 - self.blocked)).clamp_length_max(STEP_PACE * LEAN_DT);
+        let lean = (self.lean_set * (1.0 - self.blocked)).clamp_length_max(STEP_PACE * LEAN_DT);
+        self.corr += lean;
         st.scan.corr = self.corr;
         if let Some(mut tr) = self.tr.take() {
+            tr.lean = lean;
             tr.corr_raw = self.corr;
             tr.brace = self.my_brace_same;
             st.tr = Some(tr);

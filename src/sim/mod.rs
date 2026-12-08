@@ -903,6 +903,7 @@ fn audit_and_log(
     }
     diag::fingerprint(tick, hash_now, units);
     diag::pack_line(tick, units, grid);
+    diag::twitch_dump(tick, units);
     diag::spike_line(stats, tick, units.pos.len());
 }
 

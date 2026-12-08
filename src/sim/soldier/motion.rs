@@ -591,9 +591,13 @@ pub(super) fn yield_to_pressure(f: &Field, st: &mut Step) {
     if st.desired.dot(up) <= 0.0 {
         return;
     }
-    let held = crate::sim::pressure::held_step(st.desired, out, f.pressure.flow(st.p, up), crate::sim::pressure::hold());
+    let flow = f.pressure.flow(st.p, up);
+    let held = crate::sim::pressure::held_step(st.desired, out, flow, crate::sim::pressure::hold());
     st.desired -= held;
     st.walk.fade += held;
+    if let Some(tr) = st.tr.as_deref_mut() {
+        (tr.held, tr.flow) = (held, flow);
+    }
 }
 
 #[cfg(test)]

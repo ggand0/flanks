@@ -228,6 +228,33 @@ impl CrowdPressure {
         }
         self.mark_mass();
         self.solve(PASSES);
+        self.dump(tick);
+    }
+
+    /// FL_PRESS_DUMP=<folder>: every FL_PRESS_DUMP_EVERY ticks (150) the
+    /// grid as it is stored, into `phi-<tick>.bin`: nx, nz (u32), the
+    /// origin and the cell (f32), then the potential and the pressed sum
+    /// per cell (f32).
+    fn dump(&self, tick: u32) {
+        static TO: std::sync::OnceLock<Option<(String, u32)>> = std::sync::OnceLock::new();
+        let Some((dir, every)) = TO.get_or_init(|| {
+            Some((std::env::var("FL_PRESS_DUMP").ok()?, crate::util::env_or("FL_PRESS_DUMP_EVERY", 150u32).max(1)))
+        }) else {
+            return;
+        };
+        if !tick.is_multiple_of(*every) {
+            return;
+        }
+        let mut bytes: Vec<u8> = Vec::new();
+        bytes.extend_from_slice(&(self.nx as u32).to_le_bytes());
+        bytes.extend_from_slice(&(self.nz as u32).to_le_bytes());
+        for v in [self.origin.x, self.origin.y, self.cell] {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        for v in self.phi.iter().chain(self.pressed.iter()) {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        let _ = std::fs::write(format!("{dir}/phi-{tick:06}.bin"), bytes);
     }
 
     /// The grid sized to the field; whether it changed.

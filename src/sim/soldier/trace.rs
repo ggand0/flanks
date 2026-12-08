@@ -37,7 +37,8 @@ fn config() -> Option<&'static Config> {
             "tick i gi kind px pz vx vz wishx wishz desx desz jam bjam still stood0 stood1 pose brace \
              melee joining committed way corrx corrz rawx rawz behx behz ahdx ahdz nbeh nahd deepbeh deepahd \
              tradex tradez imp0x imp0z imp1x imp1z cutx cutz footx footz vfx vfz legx legz damp sharex sharez \
-             backx backz newvx newvz movex movez facex facez run press0 foe"
+             backx backz newvx newvz movex movez facex facez run press0 foe \
+             pressx pressz leanx leanz heldx heldz flow yaw sidex sidez stuck"
         );
         Some(Config {
             file: std::sync::Mutex::new(file),
@@ -91,6 +92,12 @@ pub(super) struct Rec {
     pub damp: f32,
     pub share: Vec2,
     pub way: bool,
+    /// The crowd's pressure (sim/pressure.rs): the ground the lean gave
+    /// him this tick, the part of his wish the mass held, and the speed of
+    /// the soldiers ahead it was held against.
+    pub lean: Vec2,
+    pub held: Vec2,
+    pub flow: f32,
 }
 
 /// At the tick's start, before `begin`: a record for a traced soldier,
@@ -134,7 +141,7 @@ fn write_line(f: &Field, s: &Soldier, st: &Step, r: &Rec) {
     let p = st.p;
     let mv = st.walk.next - p;
     let line = format!(
-        "{} {} {} {} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.3} {:.3} {:.3} {} {} {} {} {} {} {} {} {:.5} {:.5} {:.5} {:.5} {:.5} {:.5} {:.5} {:.5} {} {} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.5} {:.5} {:.3} {:.3} {} {:.4} {}\n",
+        "{} {} {} {} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.3} {:.3} {:.3} {} {} {} {} {} {} {} {} {:.5} {:.5} {:.5} {:.5} {:.5} {:.5} {:.5} {:.5} {} {} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.5} {:.5} {:.3} {:.3} {} {:.4} {} {:.3} {:.3} {:.5} {:.5} {:.4} {:.4} {:.3} {:.4} {:.3} {:.3} {}\n",
         f.tick,
         s.i,
         st.gi,
@@ -198,6 +205,17 @@ fn write_line(f: &Field, s: &Soldier, st: &Step, r: &Rec) {
         *s.run_in as u8,
         st.scan.press4[0],
         (st.foe.best_idx != u32::MAX) as u8,
+        st.scan.press.x,
+        st.scan.press.y,
+        r.lean.x,
+        r.lean.y,
+        r.held.x,
+        r.held.y,
+        r.flow,
+        *s.yaw,
+        st.walk.side.x,
+        st.walk.side.y,
+        *s.stuck,
     );
     if let Ok(mut file) = c.file.lock() {
         let _ = file.write_all(line.as_bytes());

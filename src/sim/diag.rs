@@ -266,3 +266,78 @@ pub(super) fn pack_line(tick: u32, units: &Units, grid: &SpatialGrid) {
         let _ = std::fs::write(format!("{dir}/pack-{tick:06}.bin"), bytes);
     }
 }
+
+/// FL_TWITCH=<file>: every tick from FL_TWITCH_FROM to FL_TWITCH_TO, the
+/// place and facing of the living soldiers who stood in the box
+/// FL_TWITCH_BOX (x0,x1,z0,z1; the whole field without it) on the first of
+/// those ticks, every FL_TWITCH_EVERY-th of them by index. The file: the
+/// count n (u32); then per tick the tick (u32) and n records of x, z, yaw
+/// (f32) and a mark of who he is (u32, from his regiment and his place in
+/// it; 0 for a soldier who is dead or gone), so a record that another
+/// soldier took in the death sweep reads as another soldier.
+pub(super) fn twitch_dump(tick: u32, units: &Units) {
+    struct Dump {
+        file: std::io::BufWriter<std::fs::File>,
+        from: u32,
+        to: u32,
+        every: usize,
+        boxed: Option<[f32; 4]>,
+        who: Vec<u32>,
+    }
+    static DUMP: std::sync::OnceLock<Option<std::sync::Mutex<Dump>>> = std::sync::OnceLock::new();
+    let Some(dump) = DUMP.get_or_init(|| {
+        let file = std::fs::File::create(std::env::var("FL_TWITCH").ok()?).ok()?;
+        let boxed = std::env::var("FL_TWITCH_BOX").ok().and_then(|b| {
+            let v: Vec<f32> = b.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+            <[f32; 4]>::try_from(v).ok()
+        });
+        Some(std::sync::Mutex::new(Dump {
+            file: std::io::BufWriter::new(file),
+            from: crate::util::env_or("FL_TWITCH_FROM", 0u32),
+            to: crate::util::env_or("FL_TWITCH_TO", u32::MAX),
+            every: crate::util::env_or("FL_TWITCH_EVERY", 1usize).max(1),
+            boxed,
+            who: Vec::new(),
+        }))
+    }) else {
+        return;
+    };
+    let Ok(mut d) = dump.lock() else { return };
+    if tick < d.from || tick > d.to {
+        return;
+    }
+    use std::io::Write;
+    let mark = |i: usize| {
+        let h = units.home[i];
+        (units.group[i].wrapping_mul(0x9E37_79B1) ^ h.x.to_bits().rotate_left(13) ^ h.y.to_bits()) | 1
+    };
+    if tick == d.from {
+        let boxed = d.boxed;
+        let every = d.every;
+        d.who = (0..units.pos.len())
+            .filter(|&i| {
+                let p = units.pos[i];
+                i.is_multiple_of(every)
+                    && units.death_t[i] == 0
+                    && boxed.is_none_or(|b| p.x >= b[0] && p.x <= b[1] && p.z >= b[2] && p.z <= b[3])
+            })
+            .map(|i| i as u32)
+            .collect();
+        let n = d.who.len() as u32;
+        let _ = d.file.write_all(&n.to_le_bytes());
+    }
+    let _ = d.file.write_all(&tick.to_le_bytes());
+    let Dump { file, who, .. } = &mut *d;
+    for &i in who.iter() {
+        let i = i as usize;
+        let live = i < units.pos.len() && units.death_t[i] == 0;
+        let (p, yaw, id) = if live { (units.pos[i], units.yaw[i], mark(i)) } else { (Vec3::ZERO, 0.0, 0) };
+        for v in [p.x, p.z, yaw] {
+            let _ = file.write_all(&v.to_le_bytes());
+        }
+        let _ = file.write_all(&id.to_le_bytes());
+    }
+    if tick == d.to {
+        let _ = d.file.flush();
+    }
+}
