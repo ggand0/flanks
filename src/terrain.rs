@@ -20,6 +20,24 @@ use crate::units::hash01;
 
 pub const CELL: f32 = 2.0;
 pub const CHUNK_CELLS: usize = 32;
+/// How deep over blocked ground a round body may stand before the ground
+/// moves it off (m), `Terrain::body_step`: a body that slides along a face
+/// touches it within the arithmetic's error, and is not moved for that.
+const BODY_SKIN: f32 = 1e-3;
+/// The short step by which `Terrain::body_free` reads whether a heading
+/// takes a body further over blocked ground (m).
+const BODY_PROBE: f32 = 0.01;
+/// How many times `Terrain::body_overlap` moves a body off the blocked
+/// ground it is deepest over: one for a face, two for a corner between two
+/// faces, the rest for a notch.
+const BODY_ROUNDS: usize = 4;
+/// The most parts `Terrain::body_step` takes a step in. A part is half a
+/// body's radius at most, so with a 0.6 m radius eight cover 2.4 m in a
+/// tick, 72 m/s.
+const BODY_PARTS: usize = 8;
+/// How far `Terrain::way_off` looks for open ground round a centre inside
+/// blocked ground (m).
+const WAY_OFF_REACH: f32 = 8.0;
 
 /// The battlefields in the menu's Map row. At launch a setup's map wins
 /// (an `FL_SETUP` file, or the Demo's with `FL_DEMO=1`), then
@@ -392,77 +410,213 @@ impl Terrain {
         self.blocked[gz * self.verts_x + gx]
     }
 
-    /// A body of radius `r` at `(x, z)` moving by `(dx, dz)` has its
-    /// centre and everything to its leading edge on open ground
-    /// (`first_blocked`): it stops with its edge,
-    /// not its centre, at a wall, a kerb or a stair's rail, and can always
-    /// move away from one. A radius of zero is the centre alone, one mask
-    /// read: the maps with no blocked ground pass that.
+    /// A body of radius `r` at `(x, z)` heading `(dx, dz)` stands with its
+    /// centre on open ground, and a short step that way (`BODY_PROBE`)
+    /// takes it no further over blocked ground than it is (`body_touch`):
+    /// it stops with its edge, not its centre, at a wall, a kerb or a
+    /// stair's rail, walks along one it touches, and can always move away
+    /// from one. The body is round, so it stops the same distance off a
+    /// face, a corner and a rail's end. With no heading, or a radius of
+    /// zero, it is the centre alone, one mask read: the maps with no
+    /// blocked ground pass that.
     #[inline]
     pub fn body_free(&self, x: f32, z: f32, r: f32, dx: f32, dz: f32) -> bool {
         if self.blocked_at(x, z) {
             return false;
         }
-        r == 0.0
-            || ((dx == 0.0 || self.first_blocked(x, z, r, 0, dx).is_none())
-                && (dz == 0.0 || self.first_blocked(x, z, r, 1, dz).is_none()))
-    }
-
-    /// Where a body of radius `r` at `(x, z)` first meets blocked ground
-    /// along `axis` (0 for x, 1 for z) on the side of `sign`: the point
-    /// read, None where it meets none. On the vertex grid a blocked cell is
-    /// 2 m wide, so its edge point alone is read; on the wall's fine
-    /// ground every fine cell from the centre to the edge is, since a rail
-    /// or a kerb is thinner than a body's radius.
-    #[inline]
-    fn first_blocked(&self, x: f32, z: f32, r: f32, axis: usize, sign: f32) -> Option<f32> {
-        let c = if axis == 0 { x } else { z };
-        let at = |e: f32| if axis == 0 { self.blocked_at(e, z) } else { self.blocked_at(x, e) };
-        if self.fine.is_some() {
-            let step = crate::town_layout::FINE;
-            let mut d = step;
-            while d < r {
-                let e = c + d.copysign(sign);
-                if at(e) {
-                    return Some(e);
-                }
-                d += step;
+        let dir = Vec2::new(dx, dz).normalize_or_zero();
+        if r == 0.0 || dir == Vec2::ZERO {
+            return true;
+        }
+        let c = Vec2::new(x, z);
+        match self.body_touch(c + dir * BODY_PROBE, r) {
+            None => true,
+            Some((deep, _)) => {
+                deep <= BODY_SKIN || self.body_touch(c, r).is_some_and(|(here, _)| deep <= here + 0.1 * BODY_SKIN)
             }
         }
-        let e = c + r.copysign(sign);
-        at(e).then_some(e)
     }
 
-    /// How far a body of radius `r` at `(x, z)` overlaps blocked ground
-    /// across either axis, as the shift that takes it off: a body over a
-    /// blocked cell (a vertex's 2 m square, or a fine cell over the wall's
-    /// pieces) moves back to the near edge of the first blocked cell from
-    /// its centre. Zero where both sides of an axis are clear, or both
-    /// blocked (nothing to move toward). Four mask reads on the vertex
-    /// grid.
+    /// The blocked cells that reach into the square of half-side `r` round
+    /// `c`, each given to `f` as its two corners: a fine cell over the
+    /// wall's pieces (town_layout.rs `FineGround::blocked_cells`), else a
+    /// blocked vertex's 2 m square, at most four of them for a body
+    /// narrower than a cell.
+    #[inline]
+    fn blocked_cells(&self, c: Vec2, r: f32, mut f: impl FnMut(Vec2, Vec2)) {
+        let (lo, hi) = (c - Vec2::splat(r), c + Vec2::splat(r));
+        if let Some(fine) = self.fine.as_deref()
+            && fine.meets(lo, hi)
+        {
+            fine.blocked_cells(c, r, |p| self.vertex_blocked_at(p.x, p.y), f);
+            return;
+        }
+        let (a, b) = (((lo - self.origin) / CELL).round(), ((hi - self.origin) / CELL).round());
+        let (x0, x1) = ((a.x as usize).min(self.verts_x - 1), (b.x as usize).min(self.verts_x - 1));
+        let (z0, z1) = ((a.y as usize).min(self.verts_z - 1), (b.y as usize).min(self.verts_z - 1));
+        for gz in z0..=z1 {
+            for gx in x0..=x1 {
+                if self.blocked[gz * self.verts_x + gx] {
+                    let v = self.origin + Vec2::new(gx as f32, gz as f32) * CELL;
+                    f(v - Vec2::splat(0.5 * CELL), v + Vec2::splat(0.5 * CELL));
+                }
+            }
+        }
+    }
+
+    /// The blocked ground a round body of radius `r` at `c` is deepest
+    /// over: how deep (m), and the unit way that takes it off, along the
+    /// line from the nearest blocked point to its centre. None where it is
+    /// over none. With its centre on a blocked cell it is its radius and
+    /// more deep, and the way off is to the nearest open ground
+    /// (`way_off`). The river map's bridge deck is open whatever the mask
+    /// says (`blocked_at`).
+    ///
+    /// The distance to the nearest blocked point changes by no more than
+    /// the body moves, so a body that was clear is never deeper than the
+    /// step that took it there, past a face, a corner or a rail's end
+    /// alike.
+    #[inline]
+    pub fn body_touch(&self, c: Vec2, r: f32) -> Option<(f32, Vec2)> {
+        let deck = !self.classic;
+        let mut near2 = r * r;
+        let mut at = None;
+        self.blocked_cells(c, r, |lo, hi| {
+            let q = c.clamp(lo, hi);
+            let d2 = c.distance_squared(q);
+            if d2 < near2 && !(deck && bridge_deck_contains(q.x, q.y)) {
+                near2 = d2;
+                at = Some((q, lo, hi));
+            }
+        });
+        let (q, lo, hi) = at?;
+        if near2 > 0.0 {
+            let d = near2.sqrt();
+            return Some((r - d, (c - q) / d));
+        }
+        let (far, out) = self.way_off(c, lo, hi);
+        Some((r + far, out))
+    }
+
+    /// From a centre `c` on the blocked cell from `lo` to `hi`: how far the
+    /// nearest open ground is (m) and the unit way to it.
+    /// - The nearest of the cell's four edges with open ground past it: a
+    ///   rail's, a kerb's or a face's own edge.
+    /// - With none (the cells round it are blocked too, inside a wall or a
+    ///   rock), the nearest open point of a grid round `c`, a fine cell
+    ///   apart on the maps with the wall and a metre elsewhere, out to
+    ///   `WAY_OFF_REACH`.
+    /// - With none there either, the cell's nearest edge.
+    ///
+    /// Read only for a body whose centre is on blocked ground: one placed
+    /// there, or one the ground closed under (`carve_crater`).
+    #[cold]
+    fn way_off(&self, c: Vec2, lo: Vec2, hi: Vec2) -> (f32, Vec2) {
+        let mut edges = [(c.x - lo.x, Vec2::NEG_X), (hi.x - c.x, Vec2::X), (c.y - lo.y, Vec2::NEG_Y), (hi.y - c.y, Vec2::Y)];
+        edges.sort_by(|a, b| a.0.total_cmp(&b.0));
+        for (far, out) in edges {
+            let past = c + out * (far + BODY_PROBE);
+            if !self.blocked_at(past.x, past.y) {
+                return (far, out);
+            }
+        }
+        let h = if self.fine.is_some() { crate::town_layout::FINE } else { 0.5 * CELL };
+        let mut best: Option<(f32, Vec2)> = None;
+        for ring in 1..=(WAY_OFF_REACH / h) as i32 {
+            // Nothing on this ring or a later one is nearer than the ring's
+            // own distance.
+            if best.is_some_and(|(d2, _)| d2 <= (ring as f32 * h).powi(2)) {
+                break;
+            }
+            for k in -ring..=ring {
+                for i in -ring..=ring {
+                    if i.abs().max(k.abs()) != ring {
+                        continue;
+                    }
+                    let to = Vec2::new(i as f32, k as f32) * h;
+                    let d2 = to.length_squared();
+                    if best.is_none_or(|(b, _)| d2 < b) && !self.blocked_at(c.x + to.x, c.y + to.y) {
+                        best = Some((d2, to));
+                    }
+                }
+            }
+        }
+        match best {
+            Some((d2, to)) => (d2.sqrt(), to / d2.sqrt()),
+            None => edges[0],
+        }
+    }
+
+    /// How far a round body of radius `r` at `(x, z)` is over blocked
+    /// ground, as the shift that takes it off: off the blocked ground it
+    /// is deepest over, then off what it is over there (`body_touch`),
+    /// `BODY_ROUNDS` times at most, which settles it in a corner between
+    /// two faces. Zero where it is over none.
     #[inline]
     pub fn body_overlap(&self, x: f32, z: f32, r: f32) -> Vec2 {
-        let mut out = Vec2::ZERO;
-        for axis in 0..2 {
-            let (hi, lo) = if axis == 0 { (x + r, x - r) } else { (z + r, z - r) };
-            let o = if axis == 0 { self.origin.x } else { self.origin.y };
-            // The edges of the cell that answers at `e` on this axis: a fine
-            // cell over the wall's pieces, else a vertex's 2 m square.
-            let edges = |e: f32| {
-                let (ex, ez) = if axis == 0 { (e, z) } else { (x, e) };
-                self.fine.as_ref().and_then(|f| f.edges(ex, ez, axis)).unwrap_or_else(|| {
-                    let v = ((e - o) / CELL).round();
-                    (o + (v - 0.5) * CELL, o + (v + 0.5) * CELL)
-                })
-            };
-            let shift = match (self.first_blocked(x, z, r, axis, 1.0), self.first_blocked(x, z, r, axis, -1.0)) {
-                (Some(e), None) => edges(e).0 - hi,
-                (None, Some(e)) => edges(e).1 - lo,
-                _ => 0.0,
-            };
-            if axis == 0 { out.x = shift } else { out.y = shift }
+        let from = Vec2::new(x, z);
+        let mut c = from;
+        for _ in 0..BODY_ROUNDS {
+            match self.body_touch(c, r) {
+                Some((deep, out)) if deep > 0.1 * BODY_SKIN => c += out * deep,
+                _ => break,
+            }
         }
-        out
+        c - from
+    }
+
+    /// Where a round body of radius `r` ends a step from `from` to `to`:
+    /// the step as far as open ground lets it go. `to` itself, to the bit,
+    /// where the ground changes nothing.
+    /// - A step longer than half its radius is taken in parts that long at
+    ///   most (`BODY_PARTS` of them at most), each settled before the next,
+    ///   so it is turned along a face and round a corner, and its centre
+    ///   never gets past a rail thinner than itself.
+    /// - Over blocked ground at a part's end (`body_touch`, deeper than
+    ///   `BODY_SKIN`) it is moved off it (`body_overlap`). From clear
+    ///   ground that is no further than the part itself took it in, so the
+    ///   ground only ever takes from a step what went into it, and never
+    ///   throws a body.
+    /// - A body that began the part over blocked ground (it was placed
+    ///   there, or the ground closed under it) is not thrown off it either:
+    ///   it ends the part no deeper than it began, less `ease` (m a step),
+    ///   so it steps off at that pace whatever pushes it.
+    /// - A part that would end with its centre on blocked ground is not
+    ///   taken.
+    #[inline]
+    pub fn body_step(&self, from: Vec2, to: Vec2, r: f32, ease: f32) -> Vec2 {
+        if r == 0.0 {
+            return to;
+        }
+        let step = to - from;
+        let parts = ((step.length() / (0.5 * r)).ceil() as usize).clamp(1, BODY_PARTS);
+        let (part, ease) = (step / parts as f32, ease / parts as f32);
+        let mut c = from;
+        let mut turned = false;
+        for k in 1..=parts {
+            let mut end = if k == parts && !turned { to } else { c + part };
+            let mut touch = self.body_touch(end, r);
+            // Not onto blocked ground with its centre: the part is not taken.
+            let held = touch.is_some_and(|(deep, _)| deep >= r);
+            if held {
+                end = c;
+                touch = self.body_touch(c, r);
+            }
+            let Some((deep, _)) = touch.filter(|&(deep, _)| deep > BODY_SKIN) else {
+                turned |= held;
+                c = end;
+                continue;
+            };
+            turned = true;
+            let before = if held { deep } else { self.body_touch(c, r).map_or(0.0, |(d, _)| d) };
+            let allowed = if before > BODY_SKIN { (before - ease).max(0.0) } else { 0.0 };
+            c = if deep > allowed {
+                end + self.body_overlap(end.x, end.y, r) * ((deep - allowed) / deep)
+            } else {
+                end
+            };
+        }
+        c
     }
 
     /// The nearest open vertex to `p` within `max_r` metres, `p` itself
@@ -1871,6 +2025,154 @@ mod tests {
             origin: Vec2::ZERO,
             dirty: vec![false; CHUNKS_X * CHUNKS_Z],
         }
+    }
+
+    /// A flat field with the given vertices blocked: each blocks the 2 m
+    /// square round it.
+    fn blocked_field(verts: &[(usize, usize)]) -> Terrain {
+        let mut t = sloped_field();
+        t.heights.fill(0.0);
+        t.kind = MapKind::Obstacles;
+        for &(x, z) in verts {
+            t.blocked[z * VERTS_X + x] = true;
+        }
+        t
+    }
+
+    /// A round body is as far over a blocked square's face as its edge is
+    /// past the face, and as far over a corner as its edge is past the
+    /// corner's point, with the way off straight out from each. Past the
+    /// corner by more than its radius on the slant it touches nothing.
+    #[test]
+    fn a_round_body_touches_a_face_and_a_corner_at_its_radius() {
+        // The square from 19 to 21 m on both axes.
+        let t = blocked_field(&[(10, 10)]);
+        let r = 0.6;
+        let (deep, out) = t.body_touch(Vec2::new(21.5, 20.0), r).unwrap();
+        assert!((deep - 0.1).abs() < 1e-5 && (out - Vec2::X).length() < 1e-5, "face: {deep} {out}");
+        let (deep, out) = t.body_touch(Vec2::new(21.3, 21.4), r).unwrap();
+        assert!((deep - 0.1).abs() < 1e-5 && (out - Vec2::new(0.6, 0.8)).length() < 1e-5, "corner: {deep} {out}");
+        assert!(t.body_touch(Vec2::new(21.5, 21.5), r).is_none(), "0.71 m off the corner's point");
+        assert!(t.body_touch(Vec2::new(21.61, 20.0), r).is_none());
+        // The same over two squares side by side: the face runs on.
+        let t = blocked_field(&[(10, 10), (10, 11)]);
+        let (deep, out) = t.body_touch(Vec2::new(21.5, 21.0), r).unwrap();
+        assert!((deep - 0.1).abs() < 1e-5 && (out - Vec2::X).length() < 1e-5, "{deep} {out}");
+    }
+
+    /// `body_free` by heading: free where a step that way takes the body
+    /// no further over the blocked square, at a face, along it and away
+    /// from it; never with the centre on it.
+    #[test]
+    fn a_round_body_is_free_along_a_face_and_away_from_it() {
+        let t = blocked_field(&[(10, 10)]);
+        let r = 0.6;
+        let free = |x: f32, z: f32, dx: f32, dz: f32| t.body_free(x, z, r, dx, dz);
+        assert!(free(21.7, 20.0, -1.0, 0.0), "short of the face");
+        assert!(!free(21.55, 20.0, -1.0, 0.0), "into the face");
+        assert!(free(21.55, 20.0, 0.0, 1.0) && free(21.55, 20.0, 1.0, 0.0), "along the face and away");
+        assert!(!free(21.55, 20.0, -1.0, 1.0), "on a slant into the face");
+        assert!(free(21.6, 20.0, 0.0, 1.0), "touching the face");
+        assert!(!free(20.5, 20.0, 1.0, 0.0), "the centre on the square");
+        // Past a corner on the slant, where the old cross of two axes saw
+        // nothing: the body is over the corner's point, and not free into it.
+        assert!(!free(21.4, 21.4, -1.0, -1.0));
+        assert!(free(21.4, 21.4, 1.0, 1.0));
+    }
+
+    /// From clear ground no step ends further from its start than it was
+    /// long, whatever the ground does to it: into a face, on a slant, into
+    /// the corner between two squares, at any speed to 24 m/s. Round a
+    /// corner's point it is turned along an arc, which adds a twentieth at
+    /// most. It ends clear of the blocked ground, and where the ground had
+    /// nothing to do (a step of one part that ends clear), at the step's
+    /// own end to the bit.
+    #[test]
+    fn the_ground_never_moves_a_body_further_than_it_stepped() {
+        // An L of squares, and one more a square's gap off it.
+        let t = blocked_field(&[(10, 10), (11, 10), (10, 11), (13, 12)]);
+        let (r, ease) = (0.6, 0.8 / 30.0);
+        let (mut turned, mut left) = (0, 0);
+        let mut z = 16.0f32;
+        while z < 28.0 {
+            let mut x = 16.0f32;
+            while x < 30.0 {
+                let from = Vec2::new(x, z);
+                x += 0.07;
+                if t.body_touch(from, r).is_some() {
+                    continue;
+                }
+                for k in 0..16 {
+                    let a = k as f32 * std::f32::consts::TAU / 16.0;
+                    for len in [0.03f32, 0.12, 0.3, 0.8] {
+                        let to = from + Vec2::new(a.cos(), a.sin()) * len;
+                        let on = t.body_step(from, to, r, ease);
+                        if len < 0.5 * r && t.body_touch(to, r).is_none() {
+                            assert_eq!(on, to, "from {from}: a clear step is moved");
+                        }
+                        if on == to {
+                            left += 1;
+                            continue;
+                        }
+                        turned += 1;
+                        assert!(on.distance(from) <= 1.05 * len + 2e-3, "from {from} to {to}: ends at {on}, {} m off", on.distance(from));
+                        assert!(!t.blocked_at(on.x, on.y), "from {from} to {to}: ends on blocked ground at {on}");
+                        assert!(t.body_touch(on, r).is_none_or(|(deep, _)| deep <= 2e-3), "from {from} to {to}: ends over blocked ground at {on}");
+                    }
+                }
+            }
+            z += 0.07;
+        }
+        assert!(turned > 1000 && left > 1000, "{turned} steps turned, {left} left");
+    }
+
+    /// A long step at a blocked square's face does not come out its far
+    /// side, and one along a face goes its whole length.
+    #[test]
+    fn a_long_step_stops_at_a_face_and_runs_along_one() {
+        let t = blocked_field(&[(10, 10)]);
+        let (r, ease) = (0.6, 0.8 / 30.0);
+        let on = t.body_step(Vec2::new(17.0, 20.0), Vec2::new(23.0, 20.0), r, ease);
+        assert!((on - Vec2::new(18.4, 20.0)).length() < 2e-3, "{on}");
+        let on = t.body_step(Vec2::new(18.4, 17.0), Vec2::new(18.4, 19.0), r, ease);
+        assert!((on - Vec2::new(18.4, 19.0)).length() < 2e-3, "{on}");
+        // On a slant into the face it keeps the part along it.
+        let on = t.body_step(Vec2::new(18.4, 19.5), Vec2::new(18.6, 19.8), r, ease);
+        assert!((on - Vec2::new(18.4, 19.8)).length() < 2e-3, "{on}");
+    }
+
+    /// A body whose centre is on blocked ground steps off it toward the
+    /// nearest open ground at the pace given, and no faster whatever
+    /// pushes it: over a square's edge from inside it, and from the middle
+    /// of a block of nine.
+    #[test]
+    fn a_body_on_blocked_ground_steps_off_at_the_pace_given() {
+        let (r, ease) = (0.6, 0.8 / 30.0);
+        let t = blocked_field(&[(10, 10)]);
+        let from = Vec2::new(20.7, 20.1);
+        let (deep, out) = t.body_touch(from, r).unwrap();
+        assert!((deep - (r + 0.3)).abs() < 1e-5 && out == Vec2::X, "{deep} {out}");
+        for push in [Vec2::ZERO, Vec2::new(-0.3, 0.0), Vec2::new(0.0, 0.4), Vec2::new(0.5, 0.0)] {
+            let on = t.body_step(from, from + push, r, ease);
+            assert!((on - (from + Vec2::X * ease)).length() < 1e-4, "pushed by {push}: {on}");
+        }
+        // Step by step it comes clear, never faster than the pace.
+        let mut c = from;
+        let mut ticks = 0;
+        while t.body_touch(c, r).is_some_and(|(deep, _)| deep > 2e-3) {
+            let on = t.body_step(c, c, r, ease);
+            assert!(on.distance(c) <= ease + 1e-4 && on.x > c.x, "{c} to {on}");
+            c = on;
+            ticks += 1;
+            assert!(ticks < 100, "still over the square at {c}");
+        }
+        assert!((c - Vec2::new(21.6, 20.1)).length() < 3e-3 && (30..=36).contains(&ticks), "{c} after {ticks} ticks");
+        // Inside a block: the squares round its own are blocked too, so
+        // the way off is to the nearest open ground past them.
+        let block: Vec<_> = (9..=11).flat_map(|z| (9..=11).map(move |x| (x, z))).collect();
+        let t = blocked_field(&block);
+        let (deep, out) = t.body_touch(Vec2::new(20.6, 20.2), r).unwrap();
+        assert!(out.x > 0.9 && deep > r + 2.0 && deep < r + 3.5, "{deep} {out}");
     }
 
     fn vec3_attribute(mesh: &Mesh, attribute: bevy::mesh::MeshVertexAttribute) -> &Vec<[f32; 3]> {

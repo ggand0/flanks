@@ -643,22 +643,33 @@ fn edge_stop() -> bool {
     *ON.get_or_init(|| !std::env::var("FL_EDGE_STOP").is_ok_and(|v| v == "0"))
 }
 
-/// A man's velocity after a step that an edge stopped on the axes given:
-/// on such an axis it loses the part that points the way the step went.
-/// A velocity that points away from the edge stays.
+/// A man's velocity after a step that blocked ground moved by `off`: it
+/// loses the part that points into the ground, against the way the ground
+/// moved him. A velocity along the ground's edge or away from it stays.
 #[inline]
-fn stopped_velocity(v: Vec2, step: Vec2, stop_x: bool, stop_z: bool) -> Vec2 {
-    Vec2::new(
-        if stop_x && v.x * step.x > 0.0 { 0.0 } else { v.x },
-        if stop_z && v.y * step.y > 0.0 { 0.0 } else { v.y },
-    )
+fn stopped_velocity(v: Vec2, off: Vec2) -> Vec2 {
+    let out = off.normalize_or_zero();
+    let into = v.dot(out);
+    if into < 0.0 { v - out * into } else { v }
 }
 
-/// The step: velocity into a new place, clamped to the field, sliding
-/// along impassable ground. Where an edge stops the step on an axis, his
-/// velocity loses that axis too: he keeps no speed into a rail or a wall
-/// he cannot pass. Before `face`, so he is turned to the way he moves,
-/// not to the way he was pushed at the edge.
+/// The step: velocity into a new place, clamped to the field, and as far
+/// as impassable ground lets his body go (terrace risers, gorge walls,
+/// crater lips, a wall's faces, kerbs and rails): `Terrain::body_step`.
+/// His body is round, half the body distance (`Terrain::body_radius`) out
+/// from his centre, and stops with its edge at the ground's: he goes along
+/// a face and round a corner or a rail's end, so crowds flow along the
+/// obstacle. The ground takes from his step what went into it and adds
+/// nothing: his move is no longer than his step (round a corner's point it
+/// is an arc, a twentieth longer at most), so his kept speed (`integrate`)
+/// holds none of the ground's making for the men round him to share. A
+/// man who stands over blocked ground (he was placed there, or the ground
+/// closed under him) steps off it at a step's pace.
+///
+/// Where the ground turned his step his velocity loses the part into it
+/// too: he keeps no speed into a rail or a wall he cannot pass. Before
+/// `face`, so he is turned to the way he moves, not to the way he was
+/// pushed at the edge.
 #[inline]
 pub(super) fn slide(f: &Field, i: usize, st: &mut Step) {
     let Field { terrain, pos_prev, dt, bounds_min, bounds_max, .. } = *f;
@@ -668,47 +679,24 @@ pub(super) fn slide(f: &Field, i: usize, st: &mut Step) {
         .clamp(bounds_min.x, bounds_max.x);
     let mut nz = (pos_prev[i].z + new_v.y * dt + corr.y)
         .clamp(bounds_min.y, bounds_max.y);
-    // Impassable ground (terrace risers, gorge walls, crater lips, a
-    // wall's edges): wall-slide, keeping the axis that stays on walkable
-    // ground and dropping the one that doesn't, so crowds flow along the
-    // obstacle. His body stops at the edge, half the body distance
-    // (`Terrain::body_radius`) out from his centre.
-    let (px, pz) = (pos_prev[i].x, pos_prev[i].z);
     let r = terrain.body_radius();
-    let step = Vec2::new(nx - px, nz - pz);
-    if !terrain.body_free(nx, nz, r, step.x, step.y) {
-        let (stop_x, stop_z) = if terrain.body_free(nx, pz, r, step.x, 0.0) {
-            nz = pz;
-            (false, true)
-        } else if terrain.body_free(px, nz, r, 0.0, step.y) {
-            nx = px;
-            (true, false)
-        } else {
-            nx = px;
-            nz = pz;
-            (true, true)
-        };
-        if edge_stop() {
-            let stopped = stopped_velocity(new_v, step, stop_x, stop_z);
-            // On an axis the edge stopped, the shared speed his feet were
-            // to take back is gone with the rest of his speed on it.
-            let t = st.walk.trade;
-            st.walk.trade = Vec2::new(
-                if stopped.x != new_v.x { 0.0 } else { t.x },
-                if stopped.y != new_v.y { 0.0 } else { t.y },
-            );
-            st.walk.new_v = stopped;
-        }
-    }
-    // An edge across his motion over blocked ground (a crowd pushed him
-    // against a wall's face, then he walked along it): the step takes him
-    // off it, so he climbs a stair up its middle instead of with his
-    // shoulder on the wall.
     if r > 0.0 {
-        let off = terrain.body_overlap(nx, nz, r);
-        if off != Vec2::ZERO && !terrain.blocked_at(nx + off.x, nz + off.y) {
-            nx = (nx + off.x).clamp(bounds_min.x, bounds_max.x);
-            nz = (nz + off.y).clamp(bounds_min.y, bounds_max.y);
+        let (from, to) = (Vec2::new(pos_prev[i].x, pos_prev[i].z), Vec2::new(nx, nz));
+        let on = terrain.body_step(from, to, r, STEP_PACE * dt).clamp(bounds_min, bounds_max);
+        let off = on - to;
+        if off != Vec2::ZERO {
+            if edge_stop() {
+                let stopped = stopped_velocity(new_v, off);
+                if stopped != new_v {
+                    // The shared speed his feet were to take back is gone
+                    // into the ground with the rest of his speed that way.
+                    let out = off.normalize_or_zero();
+                    st.walk.trade -= out * st.walk.trade.dot(out);
+                    st.walk.new_v = stopped;
+                }
+            }
+            nx = on.x;
+            nz = on.y;
         }
     }
     st.walk.next = Vec2::new(nx, nz);
@@ -910,27 +898,41 @@ mod tests {
     }
 
     /// A man pushed at a rail on z while he climbs along x: the rail
-    /// stops the z of his step, and his velocity keeps only the climb.
+    /// moves his step back off it, and his velocity keeps only the climb.
+    /// Into a corner, the ground moves him back the way he came and he
+    /// keeps none.
     #[test]
-    fn a_stopped_axis_loses_the_speed_into_the_edge() {
-        let v = stopped_velocity(Vec2::new(1.2, 10.0), Vec2::new(0.04, 0.33), false, true);
+    fn a_step_into_the_ground_loses_the_speed_into_it() {
+        let v = stopped_velocity(Vec2::new(1.2, 10.0), Vec2::new(0.0, -0.33));
         assert_eq!(v, Vec2::new(1.2, 0.0));
-        let v = stopped_velocity(Vec2::new(-3.0, -2.0), Vec2::new(-0.1, -0.07), true, true);
-        assert_eq!(v, Vec2::ZERO);
+        let v = stopped_velocity(Vec2::new(-3.0, -2.0), Vec2::new(0.3, 0.2));
+        assert!(v.length() < 1e-5, "{v}");
+    }
+
+    /// Round a rail's end the ground moves him off it on a slant: he keeps
+    /// the speed along the slant, and none into the end.
+    #[test]
+    fn a_step_round_a_corner_keeps_the_speed_along_it() {
+        let out = Vec2::new(-0.6, 0.8);
+        let v = stopped_velocity(Vec2::new(5.0, 0.0), out * 0.02);
+        assert!(v.dot(out).abs() < 1e-5, "{v}");
+        assert!((v - Vec2::new(3.2, 2.4)).length() < 1e-5, "{v}");
     }
 
     /// The setting apart pushed his step into the edge while his own
-    /// velocity points away from it: that velocity stays.
+    /// velocity points away from it, or along it: that velocity stays.
     #[test]
     fn a_velocity_away_from_the_edge_stays() {
-        let v = stopped_velocity(Vec2::new(1.2, -0.5), Vec2::new(0.04, 0.02), false, true);
+        let v = stopped_velocity(Vec2::new(1.2, -0.5), Vec2::new(0.0, -0.02));
         assert_eq!(v, Vec2::new(1.2, -0.5));
+        let v = stopped_velocity(Vec2::new(1.2, 0.0), Vec2::new(0.0, -0.02));
+        assert_eq!(v, Vec2::new(1.2, 0.0));
     }
 
-    /// An axis no edge stopped keeps its speed whatever the step.
+    /// A step the ground did not move keeps its speed.
     #[test]
-    fn a_free_axis_keeps_its_speed() {
-        let v = stopped_velocity(Vec2::new(1.2, 10.0), Vec2::new(0.04, 0.33), false, false);
+    fn a_step_the_ground_left_keeps_its_speed() {
+        let v = stopped_velocity(Vec2::new(1.2, 10.0), Vec2::ZERO);
         assert_eq!(v, Vec2::new(1.2, 10.0));
     }
 }

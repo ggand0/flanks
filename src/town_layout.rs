@@ -14,9 +14,11 @@
 //! clear surface (`Piece::surface`), and a vertex within a cell of a
 //! piece is open when the 2 m square around it meets nothing solid, and
 //! blocked otherwise. The ground beside a vertical face is open: a man
-//! can stand at the foot of a wall. A soldier's body stops at the
-//! boundary of the open vertices (`Terrain::body_free`), half a cell
-//! from the blocked row less his own radius.
+//! can stand at the foot of a wall. A soldier's body is round and stops
+//! with its edge at the blocked ground's (`Terrain::body_step`): at the
+//! boundary of the open vertices, half a cell from the blocked row less
+//! his own radius, and at a fine cell's own edge over the pieces
+//! (`FineGround`).
 //!
 //! - Wall units (2 m along the wall, 8 m deep, the walk at 8 m): the
 //!   walk's clear 6 m is three open rows, the parapet and kerb strips
@@ -813,14 +815,45 @@ impl FineGround {
         Some((self.flags[i] & F_BLOCKED == 0).then(|| (self.clear[i] - FINE * std::f32::consts::SQRT_2).max(FINE * 0.25)))
     }
 
-    /// The cell's edges along `axis` (0 for x, 1 for z) at `(x, z)`, None
-    /// off the grid: where a body stops at a blocked cell.
+    /// Whether the box from `lo` to `hi` reaches onto the grid.
     #[inline]
-    pub fn edges(&self, x: f32, z: f32, axis: usize) -> Option<(f32, f32)> {
-        self.index(x, z)?;
-        let (p, o) = if axis == 0 { (x, self.origin.x) } else { (z, self.origin.y) };
-        let lo = o + ((p - o) / FINE).floor() * FINE;
-        Some((lo, lo + FINE))
+    pub fn meets(&self, lo: Vec2, hi: Vec2) -> bool {
+        let end = self.origin + Vec2::new(self.nx as f32, self.nz as f32) * FINE;
+        hi.x >= self.origin.x && hi.y >= self.origin.y && lo.x < end.x && lo.y < end.y
+    }
+
+    /// The blocked cells that reach into the square of half-side `r` round
+    /// `c`, each given to `f` as its two corners: what a body of radius `r`
+    /// at `c` can touch (`Terrain::body_touch`). A cell on the grid is
+    /// blocked by its own flag. Where the square reaches past the grid's
+    /// edge the cells are continued there, and `off_grid` says whether the
+    /// one with the given centre is blocked. With the square on the grid
+    /// and the clearance of `c`'s cell over `r` and a cell's diagonal,
+    /// nothing is read.
+    #[inline]
+    pub fn blocked_cells(&self, c: Vec2, r: f32, off_grid: impl Fn(Vec2) -> bool, mut f: impl FnMut(Vec2, Vec2)) {
+        let (lo, hi) = (c - Vec2::splat(r), c + Vec2::splat(r));
+        if self.index(lo.x, lo.y).is_some()
+            && self.index(hi.x, hi.y).is_some()
+            && self.index(c.x, c.y).is_some_and(|i| self.clear[i] - FINE * std::f32::consts::SQRT_2 >= r)
+        {
+            return;
+        }
+        let (a, b) = (((lo - self.origin) / FINE).floor(), ((hi - self.origin) / FINE).floor());
+        for k in a.y as i64..=b.y as i64 {
+            for i in a.x as i64..=b.x as i64 {
+                let corner = self.origin + Vec2::new(i as f32, k as f32) * FINE;
+                let on = i >= 0 && k >= 0 && (i as usize) < self.nx && (k as usize) < self.nz;
+                let blocked = if on {
+                    self.flags[k as usize * self.nx + i as usize] & F_BLOCKED != 0
+                } else {
+                    off_grid(corner + Vec2::splat(0.5 * FINE))
+                };
+                if blocked {
+                    f(corner, corner + Vec2::splat(FINE));
+                }
+            }
+        }
     }
 }
 
@@ -1096,6 +1129,138 @@ mod tests {
                 assert!((off.y - 0.2).abs() < 1e-3, "stair at {s}, {lx} m: a body 0.2 m into the rail moves {off}");
             }
         }
+    }
+
+    /// Round every stair, from its foot's rail end to its platform, no step
+    /// from open ground ends further from its start than it was long, at
+    /// any speed to 18 m/s: the ground takes from a step what went into
+    /// it and adds nothing. A man the crowd pushes east past the rail's
+    /// end, his side within his radius of it, is turned round the end in
+    /// steps of his own length, where the two-axis test let him by and
+    /// then moved him half a metre aside in one tick. The same beside the
+    /// landing, where a quarter-metre strip at the flight's top stands out
+    /// from the wall's face.
+    #[test]
+    fn round_a_stair_the_ground_never_moves_a_man_further_than_he_stepped() {
+        let t = build_terrain(MapKind::WallDebug);
+        let (r, ease) = (t.body_radius(), 0.8 / 30.0);
+        let foot = WALL_Z - WALL_HALF;
+        let mut turned = 0;
+        for &s in &STAIRS_X[1..3] {
+            let mut z = foot - STAIR_W - 2.0;
+            while z < foot {
+                let mut x = s - 2.0;
+                while x < s + FLIGHT + 5.0 {
+                    let from = Vec2::new(x, z);
+                    x += 0.11;
+                    if t.body_touch(from, r).is_some_and(|(deep, _)| deep > 1e-3) {
+                        continue;
+                    }
+                    for k in 0..16 {
+                        let a = k as f32 * std::f32::consts::TAU / 16.0;
+                        for len in [0.04f32, 0.2, 0.6] {
+                            let to = from + Vec2::new(a.cos(), a.sin()) * len;
+                            let on = t.body_step(from, to, r, ease);
+                            if on == to {
+                                continue;
+                            }
+                            turned += 1;
+                            assert!(on.distance(from) <= 1.05 * len + 2e-3, "from {from} to {to}: ends at {on}, {} m off", on.distance(from));
+                            assert!(!t.blocked_at(on.x, on.y), "from {from} to {to}: ends on blocked ground at {on}");
+                            assert!(t.body_touch(on, r).is_none_or(|(deep, _)| deep <= 2e-3), "from {from} to {to}: ends over blocked ground at {on}");
+                        }
+                    }
+                }
+                z += 0.11;
+            }
+        }
+        assert!(turned > 10_000, "{turned} steps turned");
+    }
+
+    /// A man walked east at the rail's end from the open ground west of
+    /// the stair's foot, 0.2 m a tick, on every line across the rail and
+    /// to his radius either side of it: no tick moves him more than his
+    /// step (and the twentieth an arc round the end's corner adds), and he
+    /// goes round the end, on to the tread or past the stair's side.
+    #[test]
+    fn a_man_walked_at_a_rails_end_goes_round_it_step_by_step() {
+        let t = build_terrain(MapKind::WallDebug);
+        let (r, ease, step) = (t.body_radius(), 0.8 / 30.0, 0.2f32);
+        let rail = WALL_Z - WALL_HALF - STAIR_W + RAIL;
+        for &s in &STAIRS_X {
+            let mut z0 = rail - RAIL - r - 0.2;
+            while z0 < rail + r + 0.2 {
+                let mut c = Vec2::new(s - 1.5, z0);
+                assert!(t.body_touch(c, r).is_none(), "stair at {s}: {c} is not open");
+                for tick in 0..40 {
+                    let on = t.body_step(c, c + Vec2::X * step, r, ease);
+                    assert!(on.distance(c) <= 1.05 * step + 1e-3, "stair at {s}, line {z0}, tick {tick}: {c} to {on}");
+                    assert!(t.body_touch(on, r).is_none_or(|(deep, _)| deep <= 2e-3), "stair at {s}, line {z0}: over blocked ground at {on}");
+                    c = on;
+                }
+                // Past the end by his radius and more unless the end took
+                // him square on: within a cell of the rail's middle line.
+                let square_on = (z0 - (rail - 0.5 * RAIL)).abs() < FINE;
+                assert!(square_on || c.x > s + r, "stair at {s}, line {z0}: still at {c}");
+                assert!(c.y >= rail + r - 2e-3 || c.y <= rail - RAIL - r + 2e-3 || c.x <= s - r + 2e-3, "stair at {s}, line {z0}: {c} is over the rail");
+                z0 += 0.05;
+            }
+        }
+    }
+
+    /// A step into a stair's rail does not pass it however long, from the
+    /// tread or from the ground beside the stair: the rail is thinner than
+    /// a body's radius.
+    #[test]
+    fn no_step_passes_a_rail() {
+        let t = build_terrain(MapKind::WallDebug);
+        let (r, ease) = (t.body_radius(), 0.8 / 30.0);
+        let rail = WALL_Z - WALL_HALF - STAIR_W + RAIL;
+        for &s in &STAIRS_X {
+            for lx in [3.0f32, 9.0, 14.0] {
+                for len in [0.1f32, 0.5, 1.0, 2.0] {
+                    let tread = Vec2::new(s + lx, rail + r + 0.01);
+                    let on = t.body_step(tread, tread - Vec2::Y * len, r, ease);
+                    assert!((on - Vec2::new(tread.x, rail + r)).length() < 2e-3, "stair at {s}, {lx} m, {len} m off the tread: {on}");
+                    let beside = Vec2::new(s + lx, rail - RAIL - r - 0.01);
+                    let on = t.body_step(beside, beside + Vec2::Y * len, r, ease);
+                    assert!((on - Vec2::new(beside.x, rail - RAIL - r)).length() < 2e-3, "stair at {s}, {lx} m, {len} m from beside: {on}");
+                }
+            }
+        }
+    }
+
+    /// A man placed over a rail steps off it at the pace given, toward the
+    /// side his centre is nearer: from 0.3 m over it on the tread, and with
+    /// his centre in the rail itself. Inside a house he steps toward its
+    /// nearest face.
+    #[test]
+    fn a_man_placed_over_a_rail_steps_off_it_at_the_pace_given() {
+        let t = build_terrain(MapKind::WallDebug);
+        let (r, ease) = (t.body_radius(), 0.8 / 30.0);
+        let rail = WALL_Z - WALL_HALF - STAIR_W + RAIL;
+        let x = STAIRS_X[2] + 6.0;
+        for (z0, out, rest) in [(rail + r - 0.3, 1.0f32, rail + r), (rail - 0.1, 1.0, rail + r), (rail - RAIL + 0.1, -1.0, rail - RAIL - r)] {
+            let mut c = Vec2::new(x, z0);
+            let mut ticks = 0;
+            while t.body_touch(c, r).is_some_and(|(deep, _)| deep > 2e-3) {
+                // Pushed further on to the rail every tick.
+                let on = t.body_step(c, c - Vec2::Y * out * 0.1, r, ease);
+                assert!(on.distance(c) <= ease + 1e-4 && (on.y - c.y) * out > 0.0 && on.x == c.x, "from {z0}: {c} to {on}");
+                c = on;
+                ticks += 1;
+                assert!(ticks < 100, "from {z0}: still over the rail at {c}");
+            }
+            let want = ((rest - z0).abs() / ease) as i32;
+            assert!((c.y - rest).abs() < 3e-3 && (ticks - want).abs() <= 1, "from {z0}: at {c} after {ticks} ticks, {want} wanted");
+        }
+        let town = build_terrain(MapKind::WalledTown);
+        let house = pieces(MapKind::WalledTown).into_iter().find(|p| matches!(p.kind, Kind::House(_))).unwrap().bounds();
+        let c = Vec2::new(house.0.x + 1.6, 0.5 * (house.0.y + house.1.y));
+        let (deep, out) = town.body_touch(c, r).unwrap();
+        assert!((out - Vec2::NEG_X).length() < 0.1 && (deep - (r + 1.6)).abs() < 2.0 * FINE, "{deep} {out}");
+        let on = town.body_step(c, c, r, ease);
+        assert!((on - (c + out * ease)).length() < 1e-4, "{c} to {on}");
     }
 
     /// The wall's terrace is levelled before the house pads, so the wall

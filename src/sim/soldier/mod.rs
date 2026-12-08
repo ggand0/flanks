@@ -455,8 +455,8 @@ struct Walk {
     body_jam: f32,
     new_v: Vec2,
     /// The part of the shared speed in `new_v` that his feet take back on
-    /// the ticks after this one (`steer`, `integrate`), less any axis an
-    /// edge he could not pass stopped (`slide`).
+    /// the ticks after this one (`steer`, `integrate`), less the part into
+    /// an edge he could not pass (`slide`).
     trade: Vec2,
     /// Where his step ends on the ground plane (`slide`).
     next: Vec2,
