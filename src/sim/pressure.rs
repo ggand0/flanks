@@ -122,8 +122,14 @@ const CLOSE_T: f32 = 0.4;
 /// one after the other, each at his own moment.
 const MARGIN: (f32, f32) = (0.2, 0.45);
 /// The speed along his way (m/s) from which a soldier walks: he closes up
-/// to the body ahead without his margin (soldier/contact.rs `Ahead`).
-pub(crate) const GO: f32 = 0.15;
+/// to the body ahead without his margin (soldier/contact.rs `Ahead`). A
+/// soldier who only creeps counts as standing and waits for his margin.
+/// With the line at a creep (0.15), a step forward at the front of a mass
+/// that creeps ran back through it as a wave: each soldier followed the one
+/// ahead within a tick or two, a hundred in a chain, and they stopped
+/// together again. From 0.4 to 0.55 the longest chain is nine; from 1.0
+/// soldiers who close up at a walk are stopped short, in groups.
+pub(crate) const GO: f32 = 0.4;
 /// The slack (m/s) from which a soldier who presses on the body ahead is
 /// not leaned out of the mass at all (`pressing`), and the room to that
 /// body (m) up to which he counts as pressing on it.
