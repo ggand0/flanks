@@ -144,6 +144,7 @@ pub struct TickJob {
     pub(crate) imposed_in: Arc<Vec<Vec2>>,
     pub(crate) stood_in: Arc<Vec<bool>>,
     pub(crate) run_in_in: Arc<Vec<bool>>,
+    pub(crate) parked_in: Arc<Vec<bool>>,
     pub(crate) quarry_in: Arc<Vec<u32>>,
     // Read only to pack the render snapshot.
     pub(crate) pos_prev_in: Arc<Vec<Vec3>>,
@@ -176,6 +177,7 @@ pub struct TickJob {
     pub(crate) imposed: Vec<Vec2>,
     pub(crate) stood: Vec<bool>,
     pub(crate) run_in: Vec<bool>,
+    pub(crate) parked: Vec<bool>,
     pub(crate) quarry: Vec<u32>,
     // Per-regiment command snapshot, taken at prep.
     pub(crate) orders: Vec<Option<Vec2>>,
@@ -344,6 +346,7 @@ impl TickJob {
         self.imposed_in = Default::default();
         self.stood_in = Default::default();
         self.run_in_in = Default::default();
+        self.parked_in = Default::default();
         self.quarry_in = Default::default();
         self.pos_prev_in = Default::default();
         self.color_in = Default::default();
@@ -535,6 +538,7 @@ fn share_columns(job: &mut TickJob, units: &Units) {
     job.imposed_in = units.imposed.share();
     job.stood_in = units.stood.share();
     job.run_in_in = units.run_in.share();
+    job.parked_in = units.parked.share();
     job.quarry_in = units.quarry.share();
     job.pos_prev_in = units.pos_prev.share();
     job.color_in = units.color.share();
@@ -564,6 +568,7 @@ fn share_columns(job: &mut TickJob, units: &Units) {
     fit(&mut job.imposed, n);
     fit(&mut job.stood, n);
     fit(&mut job.run_in, n);
+    fit(&mut job.parked, n);
     fit(&mut job.quarry, n);
 }
 

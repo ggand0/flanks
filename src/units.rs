@@ -155,6 +155,13 @@ pub struct Units {
     /// after that until the men ahead have stopped him, an enemy is in his
     /// reach, he is at his place or he is out of his rank.
     pub run_in: Column<bool>,
+    /// He stands with no wish to walk to his place (sim/soldier/ `drive`,
+    /// `stand_by_a_taken_place`): a soldier of a holding regiment at his
+    /// place, or beside it while comrades stand on it. The soldiers round
+    /// him read it at the tick's start: only a comrade who stands like
+    /// this takes the ground he stands on from the soldier whose place it
+    /// is.
+    pub parked: Column<bool>,
     /// Bumped every time a battle rebuilds this world. A sim tick job
     /// computed from an older world carries indices that mean nothing
     /// here: sim/mod.rs drops it instead of installing it.
@@ -324,4 +331,5 @@ pub fn push_unit(
     units.imposed.push(Vec2::ZERO);
     units.stood.push(true);
     units.run_in.push(false);
+    units.parked.push(false);
 }

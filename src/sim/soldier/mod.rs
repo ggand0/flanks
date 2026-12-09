@@ -126,6 +126,9 @@ pub(crate) struct Field<'a> {
     /// The out-of-rank column at the tick's start: which comrades have left
     /// their rank (`join_touch`).
     pub out_form: &'a [bool],
+    /// The parked column at the tick's start: which soldiers stand with
+    /// no wish to walk to their places (`stand_by_a_taken_place`).
+    pub parked: &'a [bool],
     pub blocks: &'a [Vec<crate::arrows::LoftBlock>; 2],
     pub faces_spearwall: [bool; 2],
     /// The battle's set-up turns on "Auto-engage nearby units"
@@ -173,6 +176,11 @@ pub(crate) struct Soldier<'a> {
     /// (`keep_running_in`); read at the tick's start (`begin`), then written
     /// anew after the scan.
     pub run_in: &'a mut bool,
+    /// He stands with no wish to walk to his place: at it, or beside it
+    /// while a comrade stands on it (`stand_by_a_taken_place`, which
+    /// writes it every tick); read by the soldiers round him at the next
+    /// tick's start (`Field::parked`).
+    pub parked: &'a mut bool,
 }
 
 /// The rows of one chunk of soldiers, in index order.
@@ -199,6 +207,7 @@ pub(crate) struct Rows<'a> {
     pub imposed: &'a mut [Vec2],
     pub stood: &'a mut [bool],
     pub run_in: &'a mut [bool],
+    pub parked: &'a mut [bool],
 }
 
 /// What a chunk emits beside its rows: landed swings, loosed arrows, and
@@ -446,6 +455,10 @@ struct Walk {
     /// parked, he has arrived (`steer`).
     place_dist: f32,
     parked: bool,
+    /// He holds his place (`drive`): his regiment has no order and he is
+    /// not running in from a charge. Holding and not parked, he is walking
+    /// back to his place.
+    holds: bool,
     /// His wish is the way round blocked ground on his regiment's route
     /// (`follow_route`), not the straight way to his place.
     rounding: bool,
@@ -472,6 +485,7 @@ impl Walk {
         side: Vec2::ZERO,
         place_dist: f32::INFINITY,
         parked: false,
+        holds: false,
         rounding: false,
         jam: 0.0,
         body_jam: 0.0,
@@ -510,6 +524,7 @@ pub(crate) fn tick_chunk(f: &Field, rows: Rows, out: &mut ChunkOut) {
             imposed: &mut rows.imposed[j],
             stood: &mut rows.stood[j],
             run_in: &mut rows.run_in[j],
+            parked: &mut rows.parked[j],
         };
         let tr = trace::open(f, &s);
         let mut st = begin(f, &mut s);
@@ -523,6 +538,7 @@ pub(crate) fn tick_chunk(f: &Field, rows: Rows, out: &mut ChunkOut) {
         acquire(f, &mut s, &mut st);
         decide_to_join(f, &mut s, &mut st);
         swing(f, &mut s, &mut st, out);
+        stand_by_a_taken_place(f, &mut s, &mut st);
         yield_to_crowd(&mut st);
         keep_arm_length(&mut st);
         step_into_opening(&mut st);

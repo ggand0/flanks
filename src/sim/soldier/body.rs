@@ -478,6 +478,14 @@ pub(super) fn stand_pressed() -> bool {
     static S: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *S.get_or_init(|| crate::util::env_or("FL_STAND_PRESSED", 1u32) != 0)
 }
+/// Under the friction contact a holding soldier whose place a comrade
+/// stands on stands beside it and does not walk back into him
+/// (`stand_by_a_taken_place`). FL_STAND_BESIDE=0 turns it off.
+#[inline]
+pub(super) fn stand_beside() -> bool {
+    static S: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *S.get_or_init(|| friction_contact() && crate::util::env_or("FL_STAND_BESIDE", 1u32) != 0)
+}
 /// A soldier walking to the fight who stands behind comrades steps into
 /// an opening among the bodies just ahead of him that fits him
 /// (`look_around`, `opening_ahead`, `step_into_opening`). FL_JOIN_OPEN=0

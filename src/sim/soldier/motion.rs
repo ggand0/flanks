@@ -71,6 +71,15 @@ pub(crate) const ADVANCE_PACE: f32 = 1.06;
 pub(super) const COMBAT_JOG_PACE: f32 = 2.87;
 pub(super) const JOG_BEYOND: f32 = 3.0;
 
+/// Whether a soldier moving at `vel` is in a step: faster than half a
+/// step's pace (STEP_PACE). A holding soldier in a step finishes it
+/// (`drive`), and one who is not has been stopped, or stands
+/// (`stand_by_a_taken_place`).
+#[inline]
+pub(super) fn stepping(vel: Vec2) -> bool {
+    vel.length_squared() > (0.5 * STEP_PACE) * (0.5 * STEP_PACE)
+}
+
 /// Routing units flee at this fraction of their speed: fleeing at
 /// exactly max speed made pursuit a zero-kill treadmill.
 const ROUT_FLEE_FRAC: f32 = 0.9;
@@ -105,6 +114,7 @@ pub(super) fn drive(f: &Field, s: &mut Soldier, st: &mut Step, asks: &mut Vec<cr
         // frame that chases the attack target (`run_goals`).
         let run_goal = if st.runs_on { f.run_goal[gi] } else { None };
         let holding = orders[gi].is_none() && run_goal.is_none();
+        st.walk.holds = holding;
         let goal = run_goal.or(orders[gi]).unwrap_or(anchors[gi]) + home[i];
         st.walk.place_dist = goal.distance(p);
         let place = goal;
@@ -115,9 +125,7 @@ pub(super) fn drive(f: &Field, s: &mut Soldier, st: &mut Step, asks: &mut Vec<cr
         // Hold deadzone: parked units don't jitter around their slot point
         // (HOLD_DEADZONE). A soldier already stepping finishes the step
         // (STEP_STOP) instead of stalling at the deadzone's edge.
-        let stepping = s.vel.xz().length_squared()
-            > (0.5 * STEP_PACE) * (0.5 * STEP_PACE);
-        let deadzone = if stepping { STEP_STOP } else { HOLD_DEADZONE };
+        let deadzone = if stepping(s.vel.xz()) { STEP_STOP } else { HOLD_DEADZONE };
         st.walk.parked = holding && dist < deadzone;
         if !st.walk.parked {
             // Slope penalty: steep ground is slow ground. Wading the river is

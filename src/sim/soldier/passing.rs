@@ -768,7 +768,7 @@ const SIDE_MEMORY: u16 = 15;
 /// The crowd ahead of him (`Step::ahead`) that counts as someone in his
 /// way, and the sideways lean of his separation push that picks his
 /// side over his memory and his coin.
-const AHEAD_MIN: f32 = 0.1;
+pub(super) const AHEAD_MIN: f32 = 0.1;
 const LEAN_MIN: f32 = 0.05;
 /// A holding man this far from his slot is walking somewhere too, and
 /// tries a side when stuck: a man left inside a friend that closed, or
@@ -1191,11 +1191,135 @@ pub(super) fn hold_the_frame(f: &Field, st: &mut Step) {
     }
 }
 
+/// A holding soldier whose place is taken stands beside it. Regiments
+/// ordered onto the same ground have more places than the ground has room
+/// for, and a soldier whose place comrades stand on cannot stand on it.
+/// Walking back to it (`drive`) he leans into those comrades and the bodies
+/// between, the setting apart moves them and him, every soldier it moves
+/// off his own place walks back in his turn, and the crowd shuffles for a
+/// minute and more after the regiments have arrived, and some of it for
+/// good. So he walks up until the bodies stop him: once he is not in a
+/// step (`stepping`), with a body in his way (`Scanned::ahead`) and his
+/// place taken (`place_taken`), he stands where he is, as a soldier at his
+/// place does (`Walk::parked`): he has no wish, he counts as arrived for
+/// his stood bit (`keep_stood`) and he dresses to his regiment's facing
+/// (`face`). He walks on when his place has room again or the way to it
+/// opens.
+///
+/// Only a soldier with nothing else to do (`on_his_way`) within
+/// TRY_FROM_SLOT of his place: farther out he is a straggler working his
+/// way through the crowd (`try_a_side`), and a fighting regiment keeps its
+/// own rule (`hold_the_frame`). Whether he stands is kept in his parked
+/// column for the soldiers round him, who read it at the next tick's
+/// start: only comrades who stand themselves, at their own places or
+/// beside them, take a place. So the first to stand has the ground, a
+/// soldier still walking to his place takes nobody's, and two soldiers in
+/// each other's way do not stop for each other.
+#[inline]
+pub(super) fn stand_by_a_taken_place(f: &Field, s: &mut Soldier, st: &mut Step) {
+    if st.walk.holds
+        && !st.walk.parked
+        && st.walk.place_dist <= TRY_FROM_SLOT
+        && st.scan.ahead >= AHEAD_MIN
+        && !stepping(s.vel.xz())
+        && on_his_way(s, st)
+        && stand_beside()
+        && place_taken(f, s, st, f.anchors[st.gi] + f.home[s.i])
+    {
+        st.desired = Vec2::ZERO;
+        // He has no wish for the still men ahead of it to hold.
+        st.scan.crowd_still = 0.0;
+        st.walk.parked = true;
+    }
+    *s.parked = st.walk.parked;
+}
+
+/// The points of a holding soldier's place tried for room
+/// (`room_at_place`): his mark, and this many points round it at the
+/// hold's deadzone.
+const PLACE_RING: usize = 16;
+/// The most standing comrades about a place that `place_taken` reads:
+/// bodies of 0.9 m within 1.2 m of one point.
+const PLACE_BODIES: usize = 8;
+
+/// Whether his place has room for him among the bodies `bodies`, each a
+/// centre and the square of the distance under which his body would stand
+/// in it (`place_taken`). His place is his mark and the ground within the
+/// hold's deadzone of it (`HOLD_DEADZONE`), where a holding soldier stands
+/// without stepping; it has room when his body stands clear of every one
+/// of those bodies at his mark or at one of PLACE_RING points round the
+/// deadzone's edge.
+fn room_at_place(place: Vec2, bodies: &[(Vec2, f32)]) -> bool {
+    let clear = |at: Vec2| bodies.iter().all(|&(b, hard2)| b.distance_squared(at) >= hard2);
+    clear(place)
+        || (0..PLACE_RING).any(|k| {
+            let a = k as f32 * (std::f32::consts::TAU / PLACE_RING as f32);
+            clear(place + Vec2::new(a.cos(), a.sin()) * HOLD_DEADZONE)
+        })
+}
+
+/// Whether comrades have taken `place`, a holding soldier's own
+/// (`stand_by_a_taken_place`): the living soldiers of his side on his
+/// level who stood with no wish at the tick's start (`Field::parked`)
+/// leave his body no room on it (`room_at_place`). A soldier walking past
+/// or back to his own place takes nobody's.
+#[cold]
+#[inline(never)]
+fn place_taken(f: &Field, s: &Soldier, st: &Step, place: Vec2) -> bool {
+    let i = s.i;
+    let pairs = &pair_widths()[width_level(*s.pose)];
+    let levels = Levels::new(f, i);
+    let my_team_bit = st.scan.my_team_bit;
+    let mut bodies = [(Vec2::ZERO, 0.0f32); PLACE_BODIES];
+    let mut n = 0;
+    f.grid.for_each_candidate(place, SEP_RADIUS, |o| {
+        if n == PLACE_BODIES
+            || o.idx as usize == i
+            || (o.meta & crate::spatial::META_TEAM) != my_team_bit
+            || (o.meta & crate::spatial::META_DYING) != 0
+            || !f.parked[o.idx as usize]
+            || levels.apart(f, o.idx)
+        {
+            return;
+        }
+        let hard = pairs[crate::spatial::meta_width(o.meta)].hard;
+        let reach = hard + HOLD_DEADZONE;
+        if o.xz().distance_squared(place) < reach * reach {
+            bodies[n] = (o.xz(), hard * hard);
+            n += 1;
+        }
+    });
+    n > 0 && !room_at_place(place, &bodies[..n])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::terrain::{build_terrain, MapKind};
     use crate::town_layout::{TOWERS_X, WALL_Z};
+
+    /// A place has room with nobody near it and with one body more than
+    /// 0.6 m from the mark (a body of 0.9 m less the deadzone's 0.3 m),
+    /// whichever side it stands; it has none under a body nearer than
+    /// that, nor between two bodies 0.7 m to either side, each of which
+    /// alone would leave room.
+    #[test]
+    fn a_place_has_room_where_a_body_stands_clear_within_the_deadzone() {
+        let place = Vec2::new(10.0, -4.0);
+        let hard2 = 0.9 * 0.9;
+        let body = |x: f32, z: f32| (place + Vec2::new(x, z), hard2);
+        assert!(room_at_place(place, &[]));
+        assert!(room_at_place(place, &[body(1.0, 0.0)]));
+        assert!(room_at_place(place, &[body(0.65, 0.0)]));
+        assert!(room_at_place(place, &[body(0.0, -0.62)]));
+        assert!(!room_at_place(place, &[body(0.5, 0.0)]));
+        assert!(!room_at_place(place, &[body(0.0, 0.0)]));
+        assert!(!room_at_place(place, &[body(-0.3, 0.4)]));
+        assert!(room_at_place(place, &[body(0.7, 0.0)]));
+        assert!(room_at_place(place, &[body(-0.7, 0.0)]));
+        assert!(!room_at_place(place, &[body(0.7, 0.0), body(-0.7, 0.0)]));
+        assert!(room_at_place(place, &[body(0.7, 0.0), body(-1.25, 0.0)]));
+    }
 
     /// A man standing a metre off the east end tower's drum on the outer
     /// side cannot walk the straight way to an aim 3 m on, into the drum;

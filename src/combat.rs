@@ -183,6 +183,7 @@ fn swap_remove_man(units: &mut Units, i: usize) {
     units.imposed.swap_remove(i);
     units.stood.swap_remove(i);
     units.run_in.swap_remove(i);
+    units.parked.swap_remove(i);
 }
 
 /// The living per team, from the last count less the kills and the fled
