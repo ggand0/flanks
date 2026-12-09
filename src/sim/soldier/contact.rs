@@ -352,6 +352,10 @@ struct Contact<'a> {
     /// 1 at `LEAN_ROOM`: with a body there he has no room to give ground
     /// that way, and takes no more than his own share.
     blocked: f32,
+    /// The room he wants on his side down the slope before he leans that
+    /// way (sim/pressure.rs `lean_gap`); a body nearer than that there
+    /// counts into `blocked` like one in his own.
+    gap: f32,
     /// FL_TRACE (trace.rs): a traced soldier's record, held here through
     /// the scan, which takes the setting apart split by the bodies ahead of
     /// his facing and behind it, their count and the deepest overlap on
@@ -433,6 +437,7 @@ impl<'a> Contact<'a> {
             lean_set: Vec2::ZERO,
             deep: 0.0,
             blocked: 0.0,
+            gap: if share > 0.0 { crate::sim::pressure::lean_gap(s.i) } else { 0.0 },
             tr: st.tr.take(),
         }
     }
@@ -524,7 +529,7 @@ impl<'a> Contact<'a> {
                 let c = self.down.dot(d) * inv_len;
                 self.lean_set += d * (set * c.max(0.0) * self.lean * inv_len);
                 let side = ((-c - 0.5) * (1.0 / (0.866_025_4 - 0.5))).clamp(0.0, 1.0);
-                self.blocked = self.blocked.max(((hard - len) * (1.0 / LEAN_ROOM)).min(1.0) * side);
+                self.blocked = self.blocked.max(((hard - len + self.gap) * (1.0 / LEAN_ROOM)).min(1.0) * side);
             }
             self.corr += d * (set * inv_len);
             if let Some(tr) = self.tr.as_deref_mut() {
@@ -556,6 +561,12 @@ impl<'a> Contact<'a> {
                     self.closing += 1;
                 }
             }
+        } else if self.pressed && self.gap > 0.0 && len < hard + self.gap {
+            // A body down the slope that is not in his own but nearer than
+            // his own gap still takes his room.
+            let c = self.down.dot(d) * inv_len;
+            let side = ((-c - 0.5) * (1.0 / (0.866_025_4 - 0.5))).clamp(0.0, 1.0);
+            self.blocked = self.blocked.max(((hard - len + self.gap) * (1.0 / LEAN_ROOM)).clamp(0.0, 1.0) * side);
         }
         self.push += d * (w * mw * inv_len);
     }

@@ -169,6 +169,7 @@ struct Tune {
     hold: f32,
     steady: bool,
     full_level: f32,
+    lean_gap: f32,
 }
 fn tune() -> &'static Tune {
     static T: std::sync::OnceLock<Tune> = std::sync::OnceLock::new();
@@ -178,7 +179,25 @@ fn tune() -> &'static Tune {
         hold: crate::util::env_or("FL_PRESS_HOLD", HOLD).clamp(0.0, 1.0),
         steady: crate::util::env_or("FL_PRESS_STEP", 1u32) == 0,
         full_level: crate::util::env_or("FL_PRESS_LEVEL", FULL_LEVEL).max(1e-3),
+        lean_gap: crate::util::env_or("FL_PRESS_LEANGAP", 0.0f32).max(0.0),
     })
+}
+/// The room soldier `i` wants on his side down the slope before he leans
+/// that way (m): none, or with FL_PRESS_LEANGAP=<m> his own between nothing
+/// and <m> (soldier/contact.rs `Contact::blocked`). With none, every
+/// soldier of a mass packed by a charge leans out the moment the soldier
+/// behind him gives way, and the mass comes apart from its rear rank inward
+/// within a few seconds, a hundred and more soldiers in one chain. With
+/// 0.2 each follows the soldier behind him at his own moment, the longest
+/// chain is about ten soldiers, and the mass takes about four times as long
+/// to stand a body apart again.
+#[inline]
+pub(crate) fn lean_gap(i: usize) -> f32 {
+    let most = tune().lean_gap;
+    if most <= 0.0 {
+        return 0.0;
+    }
+    most * crate::units::hash01((i as u32).wrapping_mul(0xC2B2_AE35).wrapping_add(0x1B87))
 }
 /// `DEPTH`, or what FL_PRESS_DEPTH sets.
 #[inline]
