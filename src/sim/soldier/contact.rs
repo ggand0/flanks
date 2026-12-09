@@ -94,7 +94,7 @@ pub(super) const CORR_MAX: f32 = 0.1;
 /// How deep a body on his side down the pressure's slope is in his own
 /// when it leaves him no room to give ground that way (m).
 const LEAN_ROOM: f32 = 0.2;
-/// The tick's length the lean's step is held to a step's pace by (s).
+/// The tick's length (s), over which the lean gives at most a step's pace.
 const LEAN_DT: f32 = 1.0 / crate::game_state::SIM_HZ as f32;
 /// The count an enemy close to him sets: 31 steps of four ticks, about
 /// 4 s at 30 ticks a second, before he puts the knife away.
@@ -395,9 +395,8 @@ impl<'a> Contact<'a> {
         } else {
             (0, 0)
         };
-        // The ground he gives to the pressure he gives in the rhythm of his
-        // own steps (`step_share`), not in a creep shared with every soldier
-        // round him.
+        // He gives ground to the pressure in the rhythm of his own steps
+        // (`step_share`).
         let out = if friction && !dying { f.pressure.out(st.p) } else { Vec2::ZERO };
         st.scan.press = out;
         let share = out.length();
