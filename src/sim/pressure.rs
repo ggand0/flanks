@@ -40,13 +40,23 @@
 //!   all at the foot of a stair or in a crossing, where soldiers press on
 //!   as they do without it (`slack_at`).
 //!
+//! A shallow crowd is told apart by what pressing gets a soldier. At a
+//! stair's foot and in a crossing it gets him forward. Behind his own
+//! unit's fight it gets him nowhere: the men ahead of him would go on if
+//! they could. A soldier who presses on a man of his own unit and makes no
+//! way for some seconds, each for his own time, gives it up and keeps his
+//! distance to that man as he would in a deep mass, until he has walked
+//! free again (`tired_next`, `tired_share`). On a soldier of another unit
+//! he keeps pressing, which is how units pass through each other.
+//!
 //! Nothing is moved by the grid itself, and nothing a soldier does is
 //! timed by it. The potential tells where bodies are pressed and how deep
 //! the mass ahead is, and both change slowly; when a soldier starts, stops
 //! or turns comes from the bodies round him. The speed of the soldiers
 //! ahead or the slope's direction, read off the grid, reaches every soldier
 //! of a patch on the same tick, and they would move as one. No order, no
-//! stance, no side is read.
+//! stance, no side is read; of the body ahead only whether he is a man of
+//! the soldier's own unit.
 
 use bevy::prelude::*;
 
@@ -134,7 +144,24 @@ pub(crate) const GO: f32 = 0.4;
 /// not leaned out of the mass at all (`pressing`), and the room to that
 /// body (m) up to which he counts as pressing on it.
 const PRESS_ON: f32 = 0.5;
-const TOUCH_ROOM: f32 = 0.1;
+pub(crate) const TOUCH_ROOM: f32 = 0.1;
+/// A soldier who presses on a man of his own unit and gets nowhere gives
+/// it up within this long (s), each soldier's own between the two
+/// (`tired_next`), and from then on keeps his distance to that man as he
+/// would in a deep mass (`tired_share`).
+const GIVE_UP: (f32, f32) = (2.0, 4.0);
+/// Pressing on that gets him forward at this speed (m/s) neither tires
+/// nor rests him: faster rests him, slower tires him. A queue at a stair
+/// creeps faster than this; the ranks behind a fight do not move at all.
+const GAIN_PACE: f32 = 0.05;
+/// The metres of free way (no man of his own unit ahead that he presses
+/// on) that rest a soldier in full. A step up to the man ahead is free way
+/// and rests him by a tenth.
+const REST: f32 = 10.0;
+/// His push is whole until he is this far tired, and gone from the second
+/// on (`tired_share`): the step by step noise of his way, a centimetre
+/// forward and a centimetre back, then moves neither end.
+const TIRED: (f32, f32) = (0.2, 0.8);
 
 /// A soldier gives ground to the pressure in the rhythm of his own steps:
 /// over a period of about `STEP_PERIOD` ticks, each soldier's own between
@@ -169,6 +196,7 @@ struct Tune {
     hold: f32,
     steady: bool,
     full_level: f32,
+    give_up: bool,
 }
 fn tune() -> &'static Tune {
     static T: std::sync::OnceLock<Tune> = std::sync::OnceLock::new();
@@ -178,7 +206,40 @@ fn tune() -> &'static Tune {
         hold: crate::util::env_or("FL_PRESS_HOLD", HOLD).clamp(0.0, 1.0),
         steady: crate::util::env_or("FL_PRESS_STEP", 1u32) == 0,
         full_level: crate::util::env_or("FL_PRESS_LEVEL", FULL_LEVEL).max(1e-3),
+        give_up: crate::util::env_or("FL_PRESS_GIVEUP", 1u32) != 0,
     })
+}
+/// Whether a soldier gives up a press on his own unit's men that gets him
+/// nowhere (`tired_next`). FL_PRESS_GIVEUP=0 turns it off.
+#[inline]
+pub(crate) fn gives_up() -> bool {
+    tune().give_up && on()
+}
+
+/// How far soldier `i` has given up pressing after this tick, 0 fresh to 1,
+/// from `tired` before it. `presses` is how far he presses on a man of his
+/// own unit this tick (0 to 1: he wants to go faster than the bodies ahead
+/// leave him, by how far he touches that man), `along` the speed he really
+/// made along his wish last tick (m/s), `dt` the tick (s). Pressing that
+/// gets him nowhere tires him in his own time (`GIVE_UP`); pressing that
+/// gets him forward faster than `GAIN_PACE` rests him; so does free way, in
+/// full over `REST` metres.
+#[inline]
+pub(crate) fn tired_next(i: usize, tired: f32, presses: f32, along: f32, dt: f32) -> f32 {
+    let own = crate::units::hash01((i as u32).wrapping_mul(0x85EB_CA6B).wrapping_add(0x3C6E));
+    let time = GIVE_UP.0 + (GIVE_UP.1 - GIVE_UP.0) * own;
+    let pressed = presses * (1.0 - along * (1.0 / GAIN_PACE)) * dt / time;
+    let free = (1.0 - presses) * along.max(0.0) * dt * (1.0 / REST);
+    (tired + pressed - free).clamp(0.0, 1.0)
+}
+
+/// The share of the hold on a soldier who has given up pressing by `tired`,
+/// against a man of his own unit: the potential's share `share` while he is
+/// fresh, the whole hold once he has given it up (`TIRED`), whatever the
+/// potential.
+#[inline]
+pub(crate) fn tired_share(share: f32, tired: f32) -> f32 {
+    share + (1.0 - share) * ((tired - TIRED.0) * (1.0 / (TIRED.1 - TIRED.0))).clamp(0.0, 1.0)
 }
 /// `DEPTH`, or what FL_PRESS_DEPTH sets.
 #[inline]
@@ -211,13 +272,14 @@ pub(crate) fn slack_at(share: f32) -> f32 {
     SLACK * (1.0 / share - 1.0)
 }
 
-/// Soldier `i`'s own margin (`MARGIN`, metres) where the hold acts by
-/// `share`: his whole margin where it acts in full, less where it acts in
-/// part, so soldiers in a queue at a stair close up as before.
+/// Soldier `i`'s own margin (`MARGIN`, metres). It counts by the share of
+/// the hold that acts on him (soldier/contact.rs `Ahead`): the whole of it
+/// where the hold acts in full, less where it acts in part, so soldiers in
+/// a queue at a stair close up as before.
 #[inline]
-pub(crate) fn start_margin(i: usize, share: f32) -> f32 {
+pub(crate) fn start_margin(i: usize) -> f32 {
     let own = crate::units::hash01((i as u32).wrapping_mul(0x9E37_79B1).wrapping_add(0x7F4A));
-    (MARGIN.0 + (MARGIN.1 - MARGIN.0) * own) * share
+    MARGIN.0 + (MARGIN.1 - MARGIN.0) * own
 }
 
 /// The speed along his way that a body ahead leaves a soldier (m/s):
@@ -242,7 +304,7 @@ pub(crate) fn leaves(room: f32, ahead: f32, margin: f32) -> f32 {
 /// How far a soldier touches the body ahead of him, 0 to 1: in full with
 /// no room between their bodies, not at all from `TOUCH_ROOM` on.
 #[inline]
-fn touches(room: f32) -> f32 {
+pub(crate) fn touches(room: f32) -> f32 {
     (1.0 - room * (1.0 / TOUCH_ROOM)).clamp(0.0, 1.0)
 }
 
@@ -875,8 +937,7 @@ mod tests {
         assert!(leaves(0.31, 0.0, 0.3) > 0.7);
         // Every soldier has his own margin, spread over the range, and less
         // of it where the hold acts in part.
-        assert_eq!(start_margin(7, 0.5), 0.5 * start_margin(7, 1.0));
-        let margins: Vec<f32> = (0..500).map(|i| start_margin(i, 1.0)).collect();
+        let margins: Vec<f32> = (0..500).map(start_margin).collect();
         assert!(margins.iter().all(|m| (MARGIN.0..=MARGIN.1).contains(m)));
         let low = margins.iter().filter(|&&m| m < MARGIN.0 + 0.25 * (MARGIN.1 - MARGIN.0)).count();
         let high = margins.iter().filter(|&&m| m > MARGIN.1 - 0.25 * (MARGIN.1 - MARGIN.0)).count();
@@ -998,5 +1059,64 @@ mod tests {
         let low = at_once.iter().filter(|&&s| s < 0.5).count();
         let high = at_once.iter().filter(|&&s| s > 1.5).count();
         assert!(low > 30 && high > 30, "{low} {high}");
+    }
+
+    /// A soldier who presses on a man of his own unit and gets nowhere has
+    /// given it up within his own time, between `GIVE_UP`'s two. Pressing
+    /// that gets him forward at `GAIN_PACE` leaves him as he is and faster
+    /// rests him; being set back tires him sooner. Free way rests him, in
+    /// full over `REST` metres and by under a tenth over one step up to
+    /// the man ahead. Standing without pressing changes nothing.
+    #[test]
+    fn a_press_that_gets_nowhere_is_given_up() {
+        let dt = 1.0 / 30.0;
+        let mut times = Vec::new();
+        for i in [0usize, 7, 123, 4567, 99_999] {
+            let (mut tired, mut ticks) = (0.0, 0);
+            while tired < 1.0 {
+                tired = tired_next(i, tired, 1.0, 0.0, dt);
+                ticks += 1;
+                assert!(ticks < 1000, "{i}: never gives up");
+            }
+            let secs = ticks as f32 * dt;
+            assert!((GIVE_UP.0 - 0.05..=GIVE_UP.1 + 0.05).contains(&secs), "{i}: gave up after {secs} s");
+            times.push(ticks);
+        }
+        assert!(times.iter().max() > times.iter().min(), "every soldier gives up at the same time");
+        assert!((tired_next(3, 0.5, 1.0, GAIN_PACE, dt) - 0.5).abs() < 1e-6);
+        assert!(tired_next(3, 0.5, 1.0, 0.3, dt) < 0.5);
+        assert!(tired_next(3, 0.5, 1.0, -0.5, dt) > tired_next(3, 0.5, 1.0, 0.0, dt));
+        assert_eq!(tired_next(3, 0.99, 1.0, -5.0, dt), 1.0);
+        assert_eq!(tired_next(3, 0.5, 0.0, 0.0, dt), 0.5);
+        // Half touching, he tires half as fast.
+        let (whole, half) = (tired_next(3, 0.0, 1.0, 0.0, dt), tired_next(3, 0.0, 0.5, 0.0, dt));
+        assert!((half - 0.5 * whole).abs() < 1e-7);
+        let mut tired = 1.0;
+        for _ in 0..(REST / (1.5 * dt)).ceil() as usize + 1 {
+            tired = tired_next(3, tired, 0.0, 1.5, dt);
+        }
+        assert_eq!(tired, 0.0);
+        let mut tired = 1.0;
+        for _ in 0..18 {
+            tired = tired_next(3, tired, 0.0, 1.5, dt);
+        }
+        assert!((1.0 - tired - 0.9 / REST).abs() < 1e-3, "a step up of 0.9 m rested him by {}", 1.0 - tired);
+    }
+
+    /// The hold acts on a fresh soldier by the potential's share and on one
+    /// who has given up pressing in full, whatever the potential; between
+    /// `TIRED`'s two it goes from the one to the other, and his slack falls
+    /// with it.
+    #[test]
+    fn a_soldier_who_has_given_up_is_held_in_full() {
+        assert_eq!(tired_share(0.3, 0.0), 0.3);
+        assert_eq!(tired_share(0.3, TIRED.0), 0.3);
+        assert_eq!(tired_share(0.3, TIRED.1), 1.0);
+        assert_eq!(tired_share(0.3, 1.0), 1.0);
+        assert_eq!(tired_share(0.0, 1.0), 1.0);
+        assert_eq!(tired_share(1.0, 0.5), 1.0);
+        assert!((tired_share(0.0, 0.5) - 0.5).abs() < 1e-6);
+        assert!(slack_at(tired_share(0.25, 0.6)) < slack_at(0.25));
+        assert_eq!(slack_at(tired_share(0.25, 1.0)), 0.0);
     }
 }

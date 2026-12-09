@@ -167,6 +167,9 @@ pub(crate) struct Soldier<'a> {
     pub pose: &'a mut u8,
     pub quarry: &'a mut u32,
     pub stuck: &'a mut u16,
+    /// How far he has given up pressing on his own unit's men ahead
+    /// (`yield_to_pressure`); read by the scan, then written anew.
+    pub tired: &'a mut f32,
     pub aim: &'a mut Vec2,
     pub imposed: &'a mut Vec2,
     /// He stood last tick (`steer`); read by the scan, then written anew.
@@ -197,6 +200,7 @@ pub(crate) struct Rows<'a> {
     pub pose: &'a mut [u8],
     pub quarry: &'a mut [u32],
     pub stuck: &'a mut [u16],
+    pub tired: &'a mut [f32],
     pub aim: &'a mut [Vec2],
     pub imposed: &'a mut [Vec2],
     pub stood: &'a mut [bool],
@@ -284,6 +288,11 @@ struct Scanned {
     /// for a soldier the mass does not hold; `may` too with no body ahead.
     may: f32,
     slack: f32,
+    /// What the bodies ahead leave him with no margin (m/s), and how far
+    /// he touches a man of his own unit ahead, 0 to 1: with a wish faster
+    /// than the first he presses on that man (`yield_to_pressure`).
+    may_bare: f32,
+    own_touch: f32,
     crowd: f32,
     /// The still men ahead of him (the friction contact's brake): the
     /// neighbours within the spring on the half-plane ahead of his wish,
@@ -332,6 +341,8 @@ impl Scanned {
         deep: 0.0,
         may: f32::INFINITY,
         slack: f32::INFINITY,
+        may_bare: f32::INFINITY,
+        own_touch: 0.0,
         crowd_still: 0.0,
         ahead: 0.0,
         press4: [0.0; 4],
@@ -525,6 +536,7 @@ pub(crate) fn tick_chunk(f: &Field, rows: Rows, out: &mut ChunkOut) {
             pose: &mut rows.pose[j],
             quarry: &mut rows.quarry[j],
             stuck: &mut rows.stuck[j],
+            tired: &mut rows.tired[j],
             aim: &mut rows.aim[j],
             imposed: &mut rows.imposed[j],
             stood: &mut rows.stood[j],
@@ -543,7 +555,7 @@ pub(crate) fn tick_chunk(f: &Field, rows: Rows, out: &mut ChunkOut) {
         decide_to_join(f, &mut s, &mut st);
         swing(f, &mut s, &mut st, out);
         yield_to_crowd(&mut st);
-        yield_to_pressure(&mut st);
+        yield_to_pressure(f, &mut s, &mut st);
         keep_arm_length(&mut st);
         step_into_opening(&mut st);
         try_a_side(f, &mut s, &mut st);

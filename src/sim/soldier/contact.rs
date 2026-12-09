@@ -724,49 +724,81 @@ impl Arm {
     }
 }
 
-/// The bodies ahead of a soldier who walks at a deep pressed mass (`scan`,
-/// `yield_to_pressure`, sim/pressure.rs): the speed along his own way they
-/// leave him (`Scanned::may`). A living body of either side within
-/// SEP_RADIUS and 60 degrees of his way leaves him its own speed along that
-/// way, and on top what closes the room between their bodies
-/// (sim/pressure.rs `leaves`); a body off to the side counts the less the
-/// further off it lies, and in full within 30 degrees. A soldier who
-/// stands has his own margin (`start_margin`): until the room to a body
-/// ahead is more than that, the body leaves him no speed at all, so he
-/// sets off after the soldier ahead of him has, at his own moment. With
-/// no body ahead he may walk as he likes. On a body he touches he may
-/// press on with his slack (`slack_on`). The mass is read from the
-/// potential ahead on his way (`level_ahead`); with none there he is not
-/// held, and nothing of this is read.
+/// The bodies ahead of a soldier on his way (`scan`, `yield_to_pressure`,
+/// sim/pressure.rs): the speed along his own way they leave him
+/// (`Scanned::may`). A living body of either side within SEP_RADIUS and 60
+/// degrees of his way leaves him its own speed along that way, and on top
+/// what closes the room between their bodies (sim/pressure.rs `leaves`); a
+/// body off to the side counts the less the further off it lies, and in
+/// full within 30 degrees. A soldier who stands has his own margin
+/// (`start_margin`): until the room to a body ahead is more than that, the
+/// body leaves him no speed at all, so he sets off after the soldier ahead
+/// of him has, at his own moment. With no body ahead he may walk as he
+/// likes. On a body he touches he may press on with his slack
+/// (`slack_on`).
+///
+/// How much of this acts on him, the hold's share, is read in two places.
+/// The mass: the potential ahead on his way (`level_ahead`), in full into a
+/// deep pressed mass and hardly at all into a shallow one. And his own
+/// pressing: when the nearest body ahead is a man of his own unit and
+/// pressing on him has got the soldier nowhere for some seconds, he has
+/// given it up and the hold acts on him in full whatever the potential
+/// (sim/pressure.rs `tired_next`, `tired_share`). The ranks of a unit
+/// behind its own fight then stand a body apart, however few they are. On
+/// a soldier of another unit he presses as the potential lets him: that is
+/// how units pass through each other. With no share from either he is not
+/// held.
 struct Ahead {
-    on: bool,
+    /// He has a wish, and the mass ahead or his own pressing may hold him:
+    /// the bodies ahead are read. `held`: a share of the hold acts on him
+    /// now; else he only keeps count of a man of his own unit he touches.
+    sees: bool,
+    held: bool,
     way: Vec2,
-    /// What he may walk faster than the bodies ahead leave him (m/s,
-    /// sim/pressure.rs `slack_at`).
-    slack: f32,
-    /// His margin this tick (m): his own while he stands, none while he
-    /// walks his way.
+    /// His unit.
+    gi: usize,
+    /// The hold's share from the potential ahead, and the share against a
+    /// man of his own unit (`tired_share`; the same while he is fresh).
+    share: f32,
+    tired_share: f32,
+    /// His own margin while he stands (m), none while he walks his way;
+    /// it counts by the share that acts.
     margin: f32,
+    /// What the bodies ahead leave him (m/s): with his margin by `share`,
+    /// by `tired_share`, and with none (`Scanned::may_bare`).
     may: f32,
-    /// The room to the nearest body ahead (m), under 0 for one in his own.
+    may_tired: f32,
+    may_bare: f32,
+    /// The room to the nearest body ahead (m), under 0 for one in his own,
+    /// and whether that body is a man of his own unit.
     room: f32,
+    own: bool,
 }
 
 impl Ahead {
     /// `way` is the way he wishes to go, a unit vector or zero.
     #[inline]
     fn new(f: &Field, s: &Soldier, st: &Step, way: Vec2) -> Self {
-        let level = if way != Vec2::ZERO && !st.dying && !st.routed { f.pressure.level_ahead(st.p, way) } else { 0.0 };
+        let wishes = way != Vec2::ZERO && !st.dying && !st.routed;
+        let level = if wishes { f.pressure.level_ahead(st.p, way) } else { 0.0 };
         let share = crate::sim::pressure::held_share(level);
-        let on = share > 0.0;
-        let walks = on && s.vel.xz().dot(way) >= crate::sim::pressure::GO;
+        let gives_up = wishes && crate::sim::pressure::gives_up();
+        let tired_share = if gives_up { crate::sim::pressure::tired_share(share, *s.tired) } else { share };
+        let sees = share > 0.0 || gives_up;
+        let walks = sees && s.vel.xz().dot(way) >= crate::sim::pressure::GO;
         Ahead {
-            on,
+            sees,
+            held: share > 0.0 || tired_share > 0.0,
             way,
-            slack: if on { crate::sim::pressure::slack_at(share) } else { f32::INFINITY },
-            margin: if on && !walks { crate::sim::pressure::start_margin(s.i, share) } else { 0.0 },
+            gi: st.gi,
+            share,
+            tired_share,
+            margin: if sees && !walks { crate::sim::pressure::start_margin(s.i) } else { 0.0 },
             may: f32::INFINITY,
+            may_tired: f32::INFINITY,
+            may_bare: f32::INFINITY,
             room: f32::INFINITY,
+            own: false,
         }
     }
 
@@ -774,7 +806,14 @@ impl Ahead {
     /// `hard` is the distance under which their bodies overlap.
     #[inline(always)]
     fn see(&mut self, n: &Near, hard: f32) {
-        if !self.on || n.o_dying || n.d2 <= 1e-8 || n.d2 >= SEP_RADIUS * SEP_RADIUS {
+        if !self.sees || n.o_dying || n.d2 <= 1e-8 || n.d2 >= SEP_RADIUS * SEP_RADIUS {
+            return;
+        }
+        // A soldier nothing holds reads only a body he touches: the
+        // soldiers of a formation on the march, a body and more apart,
+        // cost nothing here.
+        let touch = hard + crate::sim::pressure::TOUCH_ROOM;
+        if !self.held && n.d2 >= touch * touch {
             return;
         }
         let along = -n.d.dot(self.way);
@@ -787,22 +826,43 @@ impl Ahead {
             return;
         }
         let room = len - hard;
-        self.room = self.room.min(room);
-        let leaves = crate::sim::pressure::leaves(room, n.o_vel.dot(self.way), self.margin);
-        self.may = self.may.min(leaves / counts);
+        if room < self.room {
+            self.room = room;
+            self.own = n.same && crate::spatial::meta_group(n.o.meta) == self.gi;
+        }
+        let ahead = n.o_vel.dot(self.way);
+        self.may = self.may.min(crate::sim::pressure::leaves(room, ahead, self.margin * self.share) / counts);
+        if self.tired_share != self.share {
+            let leaves = crate::sim::pressure::leaves(room, ahead, self.margin * self.tired_share);
+            self.may_tired = self.may_tired.min(leaves / counts);
+        }
+        self.may_bare = self.may_bare.min(crate::sim::pressure::leaves(room, ahead, 0.0) / counts);
+    }
+
+    /// The share of the hold that acts on him this tick: against a man of
+    /// his own unit the one his pressing has left him, else the mass's.
+    #[inline]
+    fn acts(&self) -> f32 {
+        if self.own { self.tired_share } else { self.share }
     }
 
     /// How far he presses on the body ahead with his slack, 0 to 1
     /// (sim/pressure.rs `pressing`).
     #[inline]
     fn pressing(&self) -> f32 {
-        if self.on { crate::sim::pressure::pressing(self.slack, self.room) } else { 0.0 }
+        let share = self.acts();
+        if share > 0.0 { crate::sim::pressure::pressing(crate::sim::pressure::slack_at(share), self.room) } else { 0.0 }
     }
 
     #[inline]
     fn hand_on(&self, st: &mut Step) {
-        st.scan.may = self.may;
-        st.scan.slack = if self.on { crate::sim::pressure::slack_on(self.slack, self.room) } else { f32::INFINITY };
+        let share = self.acts();
+        if share > 0.0 {
+            st.scan.may = if self.own && self.tired_share != self.share { self.may_tired } else { self.may };
+            st.scan.slack = crate::sim::pressure::slack_on(crate::sim::pressure::slack_at(share), self.room);
+        }
+        st.scan.may_bare = self.may_bare;
+        st.scan.own_touch = if self.own { crate::sim::pressure::touches(self.room) } else { 0.0 };
     }
 }
 

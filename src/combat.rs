@@ -179,6 +179,7 @@ fn swap_remove_man(units: &mut Units, i: usize) {
     units.way.swap_remove(i);
     units.pose.swap_remove(i);
     units.stuck.swap_remove(i);
+    units.tired.swap_remove(i);
     units.aim.swap_remove(i);
     units.imposed.swap_remove(i);
     units.stood.swap_remove(i);

@@ -133,6 +133,10 @@ pub struct Units {
     /// while pressed from ahead, the ticks left of his try, how long he
     /// remembers the side he tried, and that side.
     pub stuck: Column<u16>,
+    /// How far he has given up pressing on the men of his own unit ahead of
+    /// him, 0 fresh to 1 (sim/pressure.rs `tired_next`): it rises while his
+    /// pressing gets him nowhere and falls on free way.
+    pub tired: Column<f32>,
     /// The opening he saw on his last wide look and walks for (sim/soldier/passing.rs
     /// `choose_opening`), a point on the ground; NaN when he has none. He
     /// looks wide only every few ticks and keeps what he found between.
@@ -320,6 +324,7 @@ pub fn push_unit(
     units.way.push(Vec2::NAN);
     units.pose.push(0);
     units.stuck.push(0);
+    units.tired.push(0.0);
     units.aim.push(Vec2::NAN);
     units.imposed.push(Vec2::ZERO);
     units.stood.push(true);

@@ -577,6 +577,9 @@ pub(super) fn yield_to_crowd(st: &mut Step) {
 /// between them without running into him, and sets off from a stand only
 /// when that soldier has made room for him. Where the mass ahead is not
 /// deep or not pressed hard he may go faster by his slack and press on.
+/// On a man of his own unit he gives that up once it has got him nowhere
+/// for some seconds: this stage keeps the count (`Soldier::tired`,
+/// sim/pressure.rs `tired_next`), and the scan reads it next tick.
 /// His wish is cut along its own way, so he slows on his heading and does
 /// not turn (`held_step`). What is held counts as taken by the crowd's
 /// brake (`Walk::fade`), so he is a walker held, not a soldier who stands.
@@ -585,9 +588,21 @@ pub(super) fn yield_to_crowd(st: &mut Step) {
 /// (`Contact::touch`), and only his legs' drive into a mass that is
 /// already pressed and does not move on is taken.
 #[inline]
-pub(super) fn yield_to_pressure(st: &mut Step) {
+pub(super) fn yield_to_pressure(f: &Field, s: &mut Soldier, st: &mut Step) {
     if let Some(tr) = st.tr.as_deref_mut() {
         (tr.may, tr.slack) = (st.scan.may.min(99.0), st.scan.slack.min(99.0));
+    }
+    // He tires of a press on his own unit's men that gets him nowhere,
+    // and rests on his way (sim/pressure.rs `tired_next`). His kept speed
+    // is the move he really made last tick (`integrate`).
+    // Nothing changes for a fresh soldier who touches no man of his unit.
+    if (st.scan.own_touch > 0.0 || *s.tired > 0.0) && crate::sim::pressure::gives_up() && !st.dying && !st.routed {
+        let speed = st.desired.length();
+        if speed > 1e-4 {
+            let along = s.vel.xz().dot(st.desired) / speed;
+            let presses = if speed > st.scan.may_bare { st.scan.own_touch } else { 0.0 };
+            *s.tired = crate::sim::pressure::tired_next(s.i, *s.tired, presses, along, f.dt);
+        }
     }
     if st.scan.slack == f32::INFINITY || st.dying || st.routed {
         return;

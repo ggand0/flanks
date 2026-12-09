@@ -142,6 +142,7 @@ pub struct TickJob {
     pub(crate) way_in: Arc<Vec<Vec2>>,
     pub(crate) pose_in: Arc<Vec<u8>>,
     pub(crate) stuck_in: Arc<Vec<u16>>,
+    pub(crate) tired_in: Arc<Vec<f32>>,
     pub(crate) aim_in: Arc<Vec<Vec2>>,
     pub(crate) imposed_in: Arc<Vec<Vec2>>,
     pub(crate) stood_in: Arc<Vec<bool>>,
@@ -174,6 +175,7 @@ pub struct TickJob {
     pub(crate) way: Vec<Vec2>,
     pub(crate) pose: Vec<u8>,
     pub(crate) stuck: Vec<u16>,
+    pub(crate) tired: Vec<f32>,
     pub(crate) aim: Vec<Vec2>,
     pub(crate) imposed: Vec<Vec2>,
     pub(crate) stood: Vec<bool>,
@@ -344,6 +346,7 @@ impl TickJob {
         self.way_in = Default::default();
         self.pose_in = Default::default();
         self.stuck_in = Default::default();
+        self.tired_in = Default::default();
         self.aim_in = Default::default();
         self.imposed_in = Default::default();
         self.stood_in = Default::default();
@@ -538,6 +541,7 @@ fn share_columns(job: &mut TickJob, units: &Units) {
     job.way_in = units.way.share();
     job.pose_in = units.pose.share();
     job.stuck_in = units.stuck.share();
+    job.tired_in = units.tired.share();
     job.aim_in = units.aim.share();
     job.imposed_in = units.imposed.share();
     job.stood_in = units.stood.share();
@@ -567,6 +571,7 @@ fn share_columns(job: &mut TickJob, units: &Units) {
     fit(&mut job.way, n);
     fit(&mut job.pose, n);
     fit(&mut job.stuck, n);
+    fit(&mut job.tired, n);
     fit(&mut job.aim, n);
     fit(&mut job.imposed, n);
     fit(&mut job.stood, n);
