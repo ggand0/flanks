@@ -1206,20 +1206,30 @@ pub(super) fn hold_the_frame(f: &Field, st: &mut Step) {
 /// (`face`). He walks on when his place has room again or the way to it
 /// opens.
 ///
-/// Only a soldier with nothing else to do (`on_his_way`) within
-/// TRY_FROM_SLOT of his place: farther out he is a straggler working his
-/// way through the crowd (`try_a_side`), and a fighting regiment keeps its
-/// own rule (`hold_the_frame`). Whether he stands is kept in his parked
+/// Only a soldier with nothing else to do (`on_his_way`): a fighting
+/// regiment keeps its own rule (`hold_the_frame`). On a map with blocked
+/// ground a soldier of a regiment with a route who is more than
+/// TRY_FROM_SLOT from his place is still on his way round it, up a stair
+/// or along a walk, and walks on (and so does every soldier that far out
+/// with FL_SHARE_GROUND=0, as before the places were dealt). Whether he stands is kept in his parked
 /// column for the soldiers round him, who read it at the next tick's
 /// start: only comrades who stand themselves, at their own places or
 /// beside them, take a place. So the first to stand has the ground, a
 /// soldier still walking to his place takes nobody's, and two soldiers in
 /// each other's way do not stop for each other.
+///
+/// Where two regiments share ground their places are dealt so that every
+/// soldier's place has its room (shared_ground.rs), and a stopped soldier
+/// changes places with a comrade nearer the place he cannot reach
+/// (`change_places`); this rule is then for the soldier who is left with
+/// a body on his place all the same, and for ground that more regiments
+/// were ordered onto than it holds.
 #[inline]
 pub(super) fn stand_by_a_taken_place(f: &Field, s: &mut Soldier, st: &mut Step) {
     if st.walk.holds
         && !st.walk.parked
-        && st.walk.place_dist <= TRY_FROM_SLOT
+        && (st.walk.place_dist <= TRY_FROM_SLOT
+            || (crate::shared_ground::on() && f.paths.routes.get(st.gi).is_none_or(Option::is_none)))
         && st.scan.ahead >= AHEAD_MIN
         && !stepping(s.vel.xz())
         && on_his_way(s, st)

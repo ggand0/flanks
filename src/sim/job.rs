@@ -191,6 +191,7 @@ pub struct TickJob {
     /// Per regiment: walking through a friend that opened for it
     /// (`GroupData::passing`), the choice of opening's reason to run.
     pub(crate) passing: Vec<bool>,
+    pub(crate) shares: Vec<bool>,
     /// Per regiment: the stance its men are drawn in, which sets their
     /// width (sim/soldier/body.rs STANCE_*).
     pub(crate) stance: Vec<u8>,
@@ -2207,6 +2208,7 @@ fn snapshot_regiments(job: &mut TickJob, groups: &Groups, terrain: &Terrain) {
     job.press = press;
     job.moving = moving;
     job.passing = groups.list.iter().map(|g| g.passing).collect();
+    job.shares = groups.list.iter().map(|g| g.shares_ground).collect();
     job.stance = groups.list.iter().map(stance_of).collect();
     job.focus = focus;
     job.engaged = engaged;

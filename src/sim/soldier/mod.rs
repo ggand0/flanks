@@ -84,6 +84,9 @@ pub(crate) struct Field<'a> {
     pub press: &'a [bool],
     /// Per regiment: walking through a friend that opened for it.
     pub passing: &'a [bool],
+    /// Per regiment: its block lies on a friend's and their places are
+    /// dealt (shared_ground.rs, `GroupData::shares_ground`).
+    pub shares: &'a [bool],
     /// Per regiment: under a Move order (sim/job.rs `moving`).
     pub moving: &'a [bool],
     /// Per regiment: the stance its men are drawn in (STANCE_*).

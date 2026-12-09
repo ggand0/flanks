@@ -498,7 +498,7 @@ fn integrate_chunks(job: &mut TickJob, terrain: &Terrain) {
         imposed_in, stood_in, run_in_in, parked_in, quarry_in, pos_out, vel, yaw, yaw_prev, target, swing, swing_t, flash,
         death_t, ammo, out_form, sight, chain, way, pose, stuck, aim, imposed, stood, run_in, parked, quarry, orders,
         run_goal, anchors,
-        reg_broken, press, moving, passing, stance, focus, engaged, contact, fight_point, fight_line,
+        reg_broken, press, moving, passing, shares, stance, focus, engaged, contact, fight_point, fight_line,
         melee_ticks, hold, wall_archers, threat, form_face, wall, charging, fat_speed, fat_nocharge, shoot_at, blocks,
         target_members, search_blocks, sidearm, clear_members, dead, at_edge, grid, events, arrow_spawns,
         way_asks, routes, nav, ..
@@ -522,6 +522,7 @@ fn integrate_chunks(job: &mut TickJob, terrain: &Terrain) {
         press: &press[..],
         moving: &moving[..],
         passing: &passing[..],
+        shares: &shares[..],
         stance: &stance[..],
         focus: &focus[..],
         engaged: &engaged[..],

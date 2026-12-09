@@ -64,6 +64,16 @@ pub(crate) const HOLD_DEADZONE: f32 = 0.3;
 /// locomotion is its shuffle, 0.75 to 0.9 m/s.
 pub(crate) const STEP_PACE: f32 = 0.8;
 pub(crate) const STEP_STOP: f32 = 0.35;
+/// On ground his regiment shares with a friend (`Field::shares`) a
+/// soldier walking back to his place walks onto it, within this of his
+/// mark (metres), and stands there until he is moved more than
+/// HOLD_DEADZONE off it again. The places there leave each other 9 cm of room (the
+/// middle of four soldiers in normal order is 0.99 m from each, a body is
+/// 0.9 m), and a soldier who stopped at the deadzone's edge, 0.3 m off his
+/// mark, would stand in the room of the place next to his: the soldier
+/// whose place that is could not get onto it, and the two would push at
+/// each other for good.
+pub(crate) const STEP_HOME: f32 = 0.1;
 /// Going to an enemy he can see: M2TW's ready-stance `advance`
 /// (1.06 m/s) for the last few meters or with a comrade close ahead,
 /// its `combat_jog` (2.87 m/s) from further out over open ground.
@@ -125,7 +135,16 @@ pub(super) fn drive(f: &Field, s: &mut Soldier, st: &mut Step, asks: &mut Vec<cr
         // Hold deadzone: parked units don't jitter around their slot point
         // (HOLD_DEADZONE). A soldier already stepping finishes the step
         // (STEP_STOP) instead of stalling at the deadzone's edge.
-        let deadzone = if stepping(s.vel.xz()) { STEP_STOP } else { HOLD_DEADZONE };
+        // On shared ground a soldier who has left his place walks back
+        // onto it (STEP_HOME), whatever pace the bodies leave him: he stood
+        // with no wish last tick (`Soldier::parked`) or he is on his way.
+        let deadzone = if f.shares[gi] {
+            if *s.parked { HOLD_DEADZONE } else { STEP_HOME }
+        } else if stepping(s.vel.xz()) {
+            STEP_STOP
+        } else {
+            HOLD_DEADZONE
+        };
         st.walk.parked = holding && dist < deadzone;
         if !st.walk.parked {
             // Slope penalty: steep ground is slow ground. Wading the river is

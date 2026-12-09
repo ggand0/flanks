@@ -162,6 +162,15 @@ pub struct Units {
     /// this takes the ground he stands on from the soldier whose place it
     /// is.
     pub parked: Column<bool>,
+    /// The place of his regiment's own grid (formation.rs `assign_slots`),
+    /// an offset like `home`. `home` is the place he walks to: the same,
+    /// or on ground shared with a friend ordered there earlier a clear
+    /// point near it (shared_ground.rs).
+    pub slot: Column<Vec2>,
+    /// The `home` the last deal of shared ground left him
+    /// (shared_ground.rs): a `home` that differs was written by another
+    /// hand since, and is his own grid's place.
+    pub dealt: Column<Vec2>,
     /// Bumped every time a battle rebuilds this world. A sim tick job
     /// computed from an older world carries indices that mean nothing
     /// here: sim/mod.rs drops it instead of installing it.
@@ -332,4 +341,6 @@ pub fn push_unit(
     units.stood.push(true);
     units.run_in.push(false);
     units.parked.push(false);
+    units.slot.push(Vec2::new(x, z) - anchor);
+    units.dealt.push(Vec2::new(x, z) - anchor);
 }

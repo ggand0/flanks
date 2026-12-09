@@ -101,6 +101,10 @@ pub struct GroupData {
     /// inside one (sim/job.rs `open_for_passers`). The friend's
     /// bookkeeping: it counts this regiment's men inside it.
     pub passing: bool,
+    /// Its block lies on a friend's and their places are dealt
+    /// (shared_ground.rs): its soldiers stand in the room the two grids
+    /// leave each other.
+    pub shares_ground: bool,
     /// Its living men inside each open friend's block within its reach,
     /// as (friend, men) (frontline.rs), what the friend reads to know
     /// when the last man is out. Empty with no open friend in reach.
@@ -340,6 +344,7 @@ impl GroupData {
             close_to: crate::formation::FormSpacing::Normal,
             open: crate::formation::OpenOrder::default(),
             passing: false,
+            shares_ground: false,
             inside: Vec::new(),
             reach: 0.0,
             facing: if team == 0 { 0.0 } else { std::f32::consts::PI },

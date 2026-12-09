@@ -37,6 +37,7 @@ mod scenes;
 mod selection;
 mod selection_rings;
 mod settings;
+mod shared_ground;
 mod shells;
 mod shots;
 mod sim;

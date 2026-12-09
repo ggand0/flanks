@@ -37,7 +37,7 @@ fn config() -> Option<&'static Config> {
             "tick i gi kind px pz vx vz wishx wishz desx desz jam bjam still stood0 stood1 pose brace \
              melee joining committed way corrx corrz rawx rawz behx behz ahdx ahdz nbeh nahd deepbeh deepahd \
              tradex tradez imp0x imp0z imp1x imp1z cutx cutz footx footz vfx vfz legx legz damp sharex sharez \
-             backx backz newvx newvz movex movez facex facez run press0 foe pdist parked"
+             backx backz newvx newvz movex movez facex facez run press0 foe pdist parked placex placez ahead"
         );
         Some(Config {
             file: std::sync::Mutex::new(file),
@@ -133,8 +133,9 @@ fn write_line(f: &Field, s: &Soldier, st: &Step, r: &Rec) {
     let Some(c) = config() else { return };
     let p = st.p;
     let mv = st.walk.next - p;
+    let place = f.orders[st.gi].unwrap_or(f.anchors[st.gi]) + f.home[s.i];
     let line = format!(
-        "{} {} {} {} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.3} {:.3} {:.3} {} {} {} {} {} {} {} {} {:.5} {:.5} {:.5} {:.5} {:.5} {:.5} {:.5} {:.5} {} {} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.5} {:.5} {:.3} {:.3} {} {:.4} {} {:.4} {}\n",
+        "{} {} {} {} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.3} {:.3} {:.3} {} {} {} {} {} {} {} {} {:.5} {:.5} {:.5} {:.5} {:.5} {:.5} {:.5} {:.5} {} {} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.5} {:.5} {:.3} {:.3} {} {:.4} {} {:.4} {} {:.3} {:.3} {:.3}\n",
         f.tick,
         s.i,
         st.gi,
@@ -200,6 +201,9 @@ fn write_line(f: &Field, s: &Soldier, st: &Step, r: &Rec) {
         (st.foe.best_idx != u32::MAX) as u8,
         st.walk.place_dist,
         st.walk.parked as u8,
+        place.x,
+        place.y,
+        st.scan.ahead,
     );
     if let Ok(mut file) = c.file.lock() {
         let _ = file.write_all(line.as_bytes());

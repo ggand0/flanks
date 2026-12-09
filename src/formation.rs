@@ -829,14 +829,22 @@ pub struct FormationPlugin;
 
 impl Plugin for FormationPlugin {
     fn build(&self, app: &mut App) {
-        app.add_systems(
+        app.init_resource::<crate::shared_ground::SharedGround>().add_systems(
             FixedUpdate,
             (
-                // The reforms deal the men's places (`home`) and the lane
-                // fill swaps them; the regiment sums read those places, so
-                // both go before the sums. The ammo tally and the density
-                // field read no places and sit between the two.
+                // The reforms deal the men's places (`home`), the deal of
+                // shared ground moves the places that lie on a friend's,
+                // and the lane fill swaps them; the regiment sums read
+                // those places, so all three go before the sums. The ammo
+                // tally and the density field read no places and sit
+                // before the last.
                 apply_reforms
+                    .before(crate::arrows::ammo_tally)
+                    .before(crate::frontline::update_field),
+                crate::shared_ground::deal_shared_ground
+                    .before(crate::arrows::ammo_tally)
+                    .before(crate::frontline::update_field),
+                crate::shared_ground::change_places
                     .before(crate::arrows::ammo_tally)
                     .before(crate::frontline::update_field),
                 fill_lane_slots
@@ -848,7 +856,8 @@ impl Plugin for FormationPlugin {
                 .after(crate::sim::take_tick)
                 .before(crate::sim::step_sim)
                 .in_set(crate::game_state::SimSet),
-        );
+        )
+        .add_systems(FixedUpdate, crate::shared_ground::rest_log.in_set(crate::game_state::ScriptSet::Logs));
     }
 }
 
