@@ -93,8 +93,8 @@ pub(super) struct Rec {
     pub share: Vec2,
     pub way: bool,
     /// The crowd's pressure (sim/pressure.rs): the ground the lean gave
-    /// him this tick, the part of his wish the mass held, the speed the
-    /// bodies ahead left him and his slack (99 for none).
+    /// him this tick, the part of his wish the mass held, and the speed the
+    /// bodies ahead left him and his slack (each 99 for none).
     pub lean: Vec2,
     pub held: Vec2,
     pub may: f32,

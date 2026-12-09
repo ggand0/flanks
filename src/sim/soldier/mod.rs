@@ -280,8 +280,8 @@ struct Scanned {
     deep: f32,
     /// For a soldier who walks at a deep pressed mass: the speed along his
     /// way the bodies ahead leave him, and what he may walk faster than
-    /// that (m/s, contact.rs `Ahead`). f32::INFINITY for a soldier the mass
-    /// does not hold; `may` too with no body ahead.
+    /// that on a body he touches (m/s, contact.rs `Ahead`). f32::INFINITY
+    /// for a soldier the mass does not hold; `may` too with no body ahead.
     may: f32,
     slack: f32,
     crowd: f32,

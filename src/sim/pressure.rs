@@ -32,21 +32,21 @@
 //!   ahead of him leave him (soldier/contact.rs `Ahead`, soldier/motion.rs
 //!   `yield_to_pressure`): he walks no faster than the body ahead on his
 //!   way moves on, and closes the room between them without running into
-//!   him. A
-//!   soldier who stands sets off only when the soldier ahead has made room
-//!   for him, by his own margin, so a file that is let go starts one
-//!   soldier after the other and not as a block. How much of this acts is
-//!   read from the potential a few ranks ahead on the soldier's own way
+//!   him. A soldier who stands sets off only when the soldier ahead has
+//!   made room for him, by his own margin, so a file that is let go starts
+//!   one soldier after the other and not as a block. How much of this acts
+//!   is read from the potential a few ranks ahead on the soldier's own way
 //!   (`level_ahead`): in full into a deep, hard pressed mass, hardly at
 //!   all at the foot of a stair or in a crossing, where soldiers press on
 //!   as they do without it (`slack_at`).
 //!
 //! Nothing is moved by the grid itself, and nothing a soldier does is
-//! timed by it: the grid tells where bodies are pressed and how deep the
-//! mass ahead is, both slow to change, and when a soldier starts, stops or
-//! turns comes from the bodies round him. A speed or a direction read off
-//! the grid reaches every soldier of a patch on the same tick, and they
-//! would move as one. No order, no stance, no side is read.
+//! timed by it. The potential tells where bodies are pressed and how deep
+//! the mass ahead is, and both change slowly; when a soldier starts, stops
+//! or turns comes from the bodies round him. The speed of the soldiers
+//! ahead or the slope's direction, read off the grid, reaches every soldier
+//! of a patch on the same tick, and they would move as one. No order, no
+//! stance, no side is read.
 
 use bevy::prelude::*;
 
@@ -85,23 +85,25 @@ const CLIFF: f32 = 0.7;
 /// The largest share of a pair's setting apart a soldier takes on top of
 /// his own from a body up the slope. FL_PRESS_LEAN sets it, 0 to 1.
 const LEAN: f32 = 0.75;
-/// The slope (m a tick) at which the pressure acts in full, the lean and
-/// the hold alike; under it they act by the share of it.
+/// The slope (m a tick) at which the lean acts in full; under it, by the
+/// share of it.
 const FULL_SLOPE: f32 = 0.05;
 /// The share that the mass holds of what a soldier's own step is over what
-/// the bodies ahead leave him (`held_step`). FL_PRESS_HOLD sets it, 0 to 1.
+/// the bodies ahead leave him and his slack (`held_step`). FL_PRESS_HOLD
+/// sets it, 0 to 1.
 const HOLD: f32 = 1.0;
 /// The potential (m^2 a tick) ahead of a soldier at which the mass holds
 /// his step in full (`held_share`). The potential's slope is as steep at
-/// the foot of a stair as behind a mass fifty ranks deep; its height is
-/// not, it grows with the square of a pressed mass's depth: under 1 in a
+/// the foot of a stair as behind a mass fifty ranks deep. Its height is
+/// not: it grows with the square of a pressed mass's depth, under 1 in a
 /// queue at a stair, in a crossing and where two regiments meet head-on,
 /// 2 to 5 and more in a mass of tens of thousands.
 const FULL_LEVEL: f32 = 2.0;
 /// How far ahead on his own way (m) a soldier's hold reads the potential
 /// (`level_ahead`): a few ranks into the mass he walks at. At its edge the
 /// potential is still low where he stands; and a soldier whose way leads
-/// out of the mass, or along it, is not held.
+/// out of the mass reads less of it, and none once that place lies
+/// outside it.
 const REACH: f32 = 7.5;
 /// Where the potential ahead is under `FULL_LEVEL`, a soldier may walk
 /// faster than the bodies ahead leave him and press on them: by `SLACK`
@@ -192,16 +194,19 @@ pub(crate) fn held_share(level: f32) -> f32 {
 }
 
 /// How much faster than the bodies ahead leave him a soldier may walk
-/// where the hold acts by `share`, over 0 (m/s; `SLACK`).
+/// (m/s, `SLACK`) where the hold acts by `share`, which is over 0.
 #[inline]
 pub(crate) fn slack_at(share: f32) -> f32 {
     SLACK * (1.0 / share - 1.0)
 }
 
-/// Soldier `i`'s own margin (`MARGIN`), metres.
+/// Soldier `i`'s own margin (`MARGIN`, metres) where the hold acts by
+/// `share`: his whole margin where it acts in full, less where it acts in
+/// part, so soldiers in a queue at a stair close up as before.
 #[inline]
-pub(crate) fn start_margin(i: usize) -> f32 {
-    MARGIN.0 + (MARGIN.1 - MARGIN.0) * crate::units::hash01((i as u32).wrapping_mul(0x9E37_79B1).wrapping_add(0x7F4A))
+pub(crate) fn start_margin(i: usize, share: f32) -> f32 {
+    let own = crate::units::hash01((i as u32).wrapping_mul(0x9E37_79B1).wrapping_add(0x7F4A));
+    (MARGIN.0 + (MARGIN.1 - MARGIN.0) * own) * share
 }
 
 /// The speed along his way that a body ahead leaves a soldier (m/s):
@@ -223,6 +228,25 @@ pub(crate) fn leaves(room: f32, ahead: f32, margin: f32) -> f32 {
     }
 }
 
+/// How far a soldier touches the body ahead of him, 0 to 1: in full with
+/// no room between their bodies, not at all from `TOUCH_ROOM` on.
+#[inline]
+fn touches(room: f32) -> f32 {
+    (1.0 - room * (1.0 / TOUCH_ROOM)).clamp(0.0, 1.0)
+}
+
+/// The slack of a soldier `room` metres from the body ahead of him (m/s),
+/// from his whole slack `slack` (`slack_at`): the slack is for pressing on
+/// a body he touches. On his way up to it he only closes the room
+/// (`leaves`), and a soldier who stands short of it waits for his margin.
+/// With a slack to walk up by, the soldiers of a patch would all set off
+/// as soon as the soldiers ahead moved.
+#[inline]
+pub(crate) fn slack_on(slack: f32, room: f32) -> f32 {
+    let touches = touches(room);
+    if touches <= 0.0 { 0.0 } else { slack.min(1e6) * touches }
+}
+
 /// How far a soldier presses on the body ahead with his slack, 0 to 1:
 /// `slack` m/s (`slack_at`), `room` metres from it. While he presses on he
 /// is not leaned out of the mass (soldier/contact.rs `scan`): a soldier at
@@ -230,11 +254,7 @@ pub(crate) fn leaves(room: f32, ahead: f32, margin: f32) -> f32 {
 /// rhythm of his lean, again and again.
 #[inline]
 pub(crate) fn pressing(slack: f32, room: f32) -> f32 {
-    let touches = (1.0 - room * (1.0 / TOUCH_ROOM)).clamp(0.0, 1.0);
-    if touches <= 0.0 {
-        return 0.0;
-    }
-    (slack * touches * (1.0 / PRESS_ON)).min(1.0)
+    (slack_on(slack, room) * (1.0 / PRESS_ON)).min(1.0)
 }
 
 /// The part of a soldier's wish `desired` that the mass holds: what his
@@ -320,6 +340,9 @@ pub(crate) struct CrowdPressure {
     /// Bit 0: no pressure passes to the next cell of the row; bit 1: to
     /// the cell of the next row.
     cut: Vec<u8>,
+    /// The ground's height at each cell's middle, on a field with blocked
+    /// ground; empty on any other (`level_ahead`).
+    ground: Vec<f32>,
     /// The neighbours pressure passes to: bit 0 the next cell of the row,
     /// bit 1 the cell of the next row, bit 2 and bit 3 the ones before.
     /// Not across a cliff or the field's edge.
@@ -337,7 +360,7 @@ pub(crate) struct CrowdPressure {
 
 impl CrowdPressure {
     /// The grid for this tick, from the soldiers of a mass as they stood
-    /// and moved last tick (`take_pressed`).
+    /// last tick (`take_pressed`).
     pub(crate) fn rebuild(&mut self, soldiers: usize, terrain: &Terrain, bounds: (Vec2, Vec2), tick: u32) {
         self.live = on() && soldiers > 0;
         if !self.live {
@@ -397,6 +420,7 @@ impl CrowdPressure {
         self.crowd = vec![0.0; n];
         self.inv = vec![0.25; n];
         self.cut = vec![0; n];
+        self.ground.clear();
         self.open = vec![0; n];
         self.mass.clear();
         true
@@ -442,6 +466,13 @@ impl CrowdPressure {
                 terrain.height_at(c.x, c.y)
             })
             .collect();
+        self.mark_cliffs(&ground);
+        self.ground = ground;
+    }
+
+    /// `cut` from the ground's height at each cell's middle.
+    fn mark_cliffs(&mut self, ground: &[f32]) {
+        let (nx, nz, cell) = (self.nx, self.nz, self.cell);
         for i in 0..nx * nz {
             let (cx, cz) = (i % nx, i / nx);
             if cx + 1 < nx && (ground[i + 1] - ground[i]).abs() > CLIFF * cell {
@@ -583,17 +614,46 @@ impl CrowdPressure {
         }
     }
 
+    /// The cell the world's `p` lies in.
+    #[inline]
+    fn cell_at(&self, p: Vec2) -> usize {
+        let q = (turn(p) - self.origin) * (1.0 / self.cell);
+        let cx = (q.x.max(0.0) as usize).min(self.nx - 1);
+        let cz = (q.y.max(0.0) as usize).min(self.nz - 1);
+        cz * self.nx + cx
+    }
+
     /// The potential `REACH` ahead of a soldier at `p` on his way `way` (a
     /// unit vector), between the four cell middles round that place: how
     /// deep and how hard pressed the mass is that he walks at. Nothing
-    /// outside a mass; the ground between him and that place is not read.
+    /// outside a mass. On a field with blocked ground no pressure is read
+    /// across a cliff: the way is walked a cell at a time, and the
+    /// potential is read short of the first step whose ground differs by a
+    /// cliff, nothing with a cliff at his feet.
     #[inline]
     pub(crate) fn level_ahead(&self, p: Vec2, way: Vec2) -> f32 {
         if !self.live || self.mass.is_empty() {
             return 0.0;
         }
+        let mut at = p + way * REACH;
+        if !self.ground.is_empty() {
+            let steps = (REACH / self.cell).ceil().max(1.0);
+            let mut ground = self.ground[self.cell_at(p)];
+            let mut reached = 0.0;
+            for k in 1..=steps as usize {
+                let next = self.ground[self.cell_at(p + way * (REACH * k as f32 / steps))];
+                if (next - ground).abs() > CLIFF * self.cell {
+                    break;
+                }
+                (ground, reached) = (next, k as f32);
+            }
+            if reached == 0.0 {
+                return 0.0;
+            }
+            at = p + way * (REACH * reached / steps);
+        }
         let nx = self.nx;
-        let Corner { i, fx, fz } = self.corner(p + way * REACH);
+        let Corner { i, fx, fz } = self.corner(at);
         (self.phi[i] * (1.0 - fx) + self.phi[i + 1] * fx) * (1.0 - fz)
             + (self.phi[i + nx] * (1.0 - fx) + self.phi[i + nx + 1] * fx) * fz
     }
@@ -802,8 +862,10 @@ mod tests {
         assert_eq!(leaves(0.1, 1.0, 0.3), 0.0);
         assert_eq!(leaves(-0.05, 1.0, 0.3), 0.0);
         assert!(leaves(0.31, 0.0, 0.3) > 0.7);
-        // Every soldier has his own margin, spread over the range.
-        let margins: Vec<f32> = (0..500).map(start_margin).collect();
+        // Every soldier has his own margin, spread over the range, and less
+        // of it where the hold acts in part.
+        assert_eq!(start_margin(7, 0.5), 0.5 * start_margin(7, 1.0));
+        let margins: Vec<f32> = (0..500).map(|i| start_margin(i, 1.0)).collect();
         assert!(margins.iter().all(|m| (MARGIN.0..=MARGIN.1).contains(m)));
         let low = margins.iter().filter(|&&m| m < MARGIN.0 + 0.25 * (MARGIN.1 - MARGIN.0)).count();
         let high = margins.iter().filter(|&&m| m > MARGIN.1 - 0.25 * (MARGIN.1 - MARGIN.0)).count();
@@ -820,6 +882,13 @@ mod tests {
         assert_eq!(pressing(1.0, TOUCH_ROOM), 0.0);
         assert_eq!(pressing(1.0, f32::INFINITY), 0.0);
         assert!((pressing(0.5 * PRESS_ON, 0.0) - 0.5).abs() < 1e-6);
+        // The slack itself: whole on a body he touches, none on his way up
+        // to it, and never a number that is not one.
+        assert_eq!(slack_on(1.5, 0.0), 1.5);
+        assert_eq!(slack_on(1.5, -0.3), 1.5);
+        assert_eq!(slack_on(1.5, TOUCH_ROOM), 0.0);
+        assert_eq!(slack_on(f32::INFINITY, 0.5), 0.0);
+        assert!(slack_on(f32::INFINITY, 0.0).is_finite());
     }
 
     /// The potential ahead on a soldier's way: read `REACH` on, so a
@@ -837,6 +906,19 @@ mod tests {
         assert_eq!(f.level_ahead(at(1.0), east), 0.0);
         assert!(f.level_ahead(at(14.0), east) > f.level_ahead(at(14.0), west));
         assert_eq!(CrowdPressure::default().level_ahead(at(14.0), east), 0.0);
+        // No pressure is read across a cliff: with a cliff between him and
+        // the slab he reads none of it, and with one inside the slab he
+        // reads the potential short of it.
+        let mut walled = slab();
+        walled.ground = vec![0.0; walled.nx * walled.nz];
+        for cz in 0..walled.nz {
+            for cx in 5..walled.nx {
+                walled.ground[cz * walled.nx + cx] = 6.0;
+            }
+        }
+        assert_eq!(walled.level_ahead(at(8.0), east), 0.0);
+        assert!(walled.level_ahead(at(11.0), east) > 0.0);
+        assert_eq!(walled.level_ahead(at(9.5), east), 0.0);
     }
 
     /// The soldiers of a mass are summed over the four cells round each,

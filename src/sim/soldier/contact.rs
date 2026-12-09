@@ -511,10 +511,10 @@ impl<'a> Contact<'a> {
                 None => back,
             };
             // In a mass of soldiers pressed into each other, a soldier
-            // gives more ground to a body up the pressure's slope
-            // from him (`lean` points down the slope, `d` from the body to
-            // him), as far as he has room down the slope: a body in his
-            // own on that side takes that room (`blocked`).
+            // gives more ground to a body up the pressure's slope from him
+            // (`down` points down the slope, `d` from the body to him), as
+            // far as he has room down the slope: a body in his own on that
+            // side takes that room (`blocked`).
             if !n.o_dying {
                 self.deep = self.deep.max(hard - len);
             }
@@ -735,7 +735,8 @@ impl Arm {
 /// stands has his own margin (`start_margin`): until the room to a body
 /// ahead is more than that, the body leaves him no speed at all, so he
 /// sets off after the soldier ahead of him has, at his own moment. With
-/// no body ahead he may walk as he likes. The mass is read from the
+/// no body ahead he may walk as he likes. On a body he touches he may
+/// press on with his slack (`slack_on`). The mass is read from the
 /// potential ahead on his way (`level_ahead`); with none there he is not
 /// held, and nothing of this is read.
 struct Ahead {
@@ -764,14 +765,14 @@ impl Ahead {
             on,
             way,
             slack: if on { crate::sim::pressure::slack_at(share) } else { f32::INFINITY },
-            margin: if on && !walks { crate::sim::pressure::start_margin(s.i) } else { 0.0 },
+            margin: if on && !walks { crate::sim::pressure::start_margin(s.i, share) } else { 0.0 },
             may: f32::INFINITY,
             room: f32::INFINITY,
         }
     }
 
-    /// A neighbour on his level (`d` points from the neighbour to him),
-    /// whose body and his overlap nearer than `hard`.
+    /// A neighbour on his level (`d` points from the neighbour to him);
+    /// `hard` is the distance under which their bodies overlap.
     #[inline(always)]
     fn see(&mut self, n: &Near, hard: f32) {
         if !self.on || n.o_dying || n.d2 <= 1e-8 || n.d2 >= SEP_RADIUS * SEP_RADIUS {
@@ -802,7 +803,7 @@ impl Ahead {
     #[inline]
     fn hand_on(&self, st: &mut Step) {
         st.scan.may = self.may;
-        st.scan.slack = self.slack;
+        st.scan.slack = if self.on { crate::sim::pressure::slack_on(self.slack, self.room) } else { f32::INFINITY };
     }
 }
 
