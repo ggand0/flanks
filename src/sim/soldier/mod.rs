@@ -278,6 +278,12 @@ struct Scanned {
     press: Vec2,
     /// How deep the deepest living body is in his own (m).
     deep: f32,
+    /// For a soldier who walks at a deep pressed mass: the speed along his
+    /// way the bodies ahead leave him, and what he may walk faster than
+    /// that (m/s, contact.rs `Ahead`). f32::INFINITY for a soldier the mass
+    /// does not hold; `may` too with no body ahead.
+    may: f32,
+    slack: f32,
     crowd: f32,
     /// The still men ahead of him (the friction contact's brake): the
     /// neighbours within the spring on the half-plane ahead of his wish,
@@ -324,6 +330,8 @@ impl Scanned {
         crowd: 0.0,
         press: Vec2::ZERO,
         deep: 0.0,
+        may: f32::INFINITY,
+        slack: f32::INFINITY,
         crowd_still: 0.0,
         ahead: 0.0,
         press4: [0.0; 4],
@@ -535,7 +543,7 @@ pub(crate) fn tick_chunk(f: &Field, rows: Rows, out: &mut ChunkOut) {
         decide_to_join(f, &mut s, &mut st);
         swing(f, &mut s, &mut st, out);
         yield_to_crowd(&mut st);
-        yield_to_pressure(f, &mut st);
+        yield_to_pressure(&mut st);
         keep_arm_length(&mut st);
         step_into_opening(&mut st);
         try_a_side(f, &mut s, &mut st);

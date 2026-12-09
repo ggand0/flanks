@@ -570,35 +570,33 @@ pub(super) fn yield_to_crowd(st: &mut Step) {
     st.desired = desired;
 }
 
-/// The crowd's pressure against his own step (sim/pressure.rs): in a mass
-/// of soldiers pressed into each other, the part of his wish that leads up
-/// the pressure's slope, deeper into the mass, is held by the mass, in
-/// full where the pressure acts in full, as far as it is faster than the
-/// soldiers ahead of him there move that way (`held_step`, `flow`). The
-/// part out of the mass is his, and the part along it too when he walks at
-/// the mass from the side; walking straight at it he is held on his own
-/// way and does not turn to walk along it. What is held counts as taken by
-/// the crowd's brake (`Walk::fade`), so he is a walker held, not a soldier
-/// who stands. A soldier of a regiment in its charge is held like any other:
-/// the speed he arrives with still lands on the bodies he runs into
+/// The crowd's pressure against his own step (sim/pressure.rs): a soldier
+/// who walks at a deep mass of soldiers pressed into each other is held to
+/// what the bodies ahead on his way leave him (contact.rs `Ahead`): he goes
+/// no faster than the soldier ahead of him moves on, closes the room
+/// between them without running into him, and sets off from a stand only
+/// when that soldier has made room for him. Where the mass ahead is not
+/// deep or not pressed hard he may go faster by his slack and press on.
+/// His wish is cut along its own way, so he slows on his heading and does
+/// not turn (`held_step`). What is held counts as taken by the crowd's
+/// brake (`Walk::fade`), so he is a walker held, not a soldier who stands.
+/// A soldier of a regiment in its charge is held like any other: the speed
+/// he arrives with still lands on the bodies he runs into
 /// (`Contact::touch`), and only his legs' drive into a mass that is
 /// already pressed and does not move on is taken.
 #[inline]
-pub(super) fn yield_to_pressure(f: &Field, st: &mut Step) {
-    let out = st.scan.press;
-    if out == Vec2::ZERO || st.dying || st.routed {
+pub(super) fn yield_to_pressure(st: &mut Step) {
+    if let Some(tr) = st.tr.as_deref_mut() {
+        (tr.may, tr.slack) = (st.scan.may.min(99.0), st.scan.slack.min(99.0));
+    }
+    if st.scan.slack == f32::INFINITY || st.dying || st.routed {
         return;
     }
-    let up = -out.normalize();
-    if st.desired.dot(up) <= 0.0 {
-        return;
-    }
-    let flow = f.pressure.flow(st.p, up);
-    let held = crate::sim::pressure::held_step(st.desired, out, flow, crate::sim::pressure::hold());
+    let held = crate::sim::pressure::held_step(st.desired, st.scan.may, st.scan.slack, crate::sim::pressure::hold());
     st.desired -= held;
     st.walk.fade += held;
     if let Some(tr) = st.tr.as_deref_mut() {
-        (tr.held, tr.flow) = (held, flow);
+        tr.held = held;
     }
 }
 

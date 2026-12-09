@@ -128,7 +128,8 @@ pub(crate) const SPEAR_LINE_HALF_W: f32 = 0.35;
 /// spear points (`Spear`), the obstacles for the choice of opening
 /// (`Obstacles`) and, for a walker to the fight under the arm's length
 /// rule, the bodies inside his arm's length and the comrade in his way
-/// (`Arm`).
+/// (`Arm`); and for a soldier who walks at a deep pressed mass, the bodies
+/// ahead on his way (`Ahead`).
 #[inline]
 pub(super) fn scan(f: &Field, s: &mut Soldier, st: &mut Step, out: &mut ChunkOut, cands: &mut Vec<u32>) {
     let i = s.i;
@@ -153,6 +154,7 @@ pub(super) fn scan(f: &Field, s: &mut Soldier, st: &mut Step, out: &mut ChunkOut
     let mut spear = Spear::new(f, s, dying);
     let mut obstacles = Obstacles::new(f, s, st, wish_dir, widths[pose_lv].body, widths);
     let mut arm = Arm::new(st);
+    let mut ahead = Ahead::new(f, s, st, wish_dir);
     let scan_r = spear.scan_radius(params);
     gather_candidates(f.grid, p, i, my_team_bit, scan_r, spear.foe_cut(params), cands);
     let grid = f.grid;
@@ -174,6 +176,7 @@ pub(super) fn scan(f: &Field, s: &mut Soldier, st: &mut Step, out: &mut ChunkOut
         obstacles.see(&n);
         arm.see(&n);
         let (sep_r, inv_sep, hard) = contact.rest(&n);
+        ahead.see(&n, hard);
         if d2 < sep_r * sep_r && d2 > 1e-8 {
             let len = d2.sqrt();
             let inv_len = 1.0 / len;
@@ -189,13 +192,16 @@ pub(super) fn scan(f: &Field, s: &mut Soldier, st: &mut Step, out: &mut ChunkOut
     let mine = &widths[my_level];
     st.scan.brake = (mine.slow, mine.stop);
     draw_knife(f, s, st, reach.best_idx);
+    // Pressing on the body ahead with his slack, he is not leaned out of
+    // the mass meanwhile (sim/pressure.rs `pressing`).
+    contact.lean_set *= 1.0 - ahead.pressing();
     contact.hand_on(st);
     // Pressed into a body deeper than a lean, or standing in a mass: he
     // is part of what the crowd's pressure is made of next tick
     // (sim/pressure.rs).
     let pressed = (st.scan.deep - crate::sim::pressure::depth()).max(0.0);
     if !dying && (pressed > 0.0 || st.scan.press != Vec2::ZERO) && crate::sim::pressure::on() {
-        let e = crate::sim::pressure::Pressed { p, deep: pressed, vel: s.vel.xz(), touching: st.scan.deep > 0.0 };
+        let e = crate::sim::pressure::Pressed { p, deep: pressed, touching: st.scan.deep > 0.0 };
         let (first, second) = f.pressure.bands_of(p);
         out.pressed[first].push(e);
         if let Some(second) = second {
@@ -205,6 +211,7 @@ pub(super) fn scan(f: &Field, s: &mut Soldier, st: &mut Step, out: &mut ChunkOut
     crowd.hand_on(st);
     reach.hand_on(st);
     arm.hand_on(st);
+    ahead.hand_on(st);
     st.scan.scan_r = scan_r;
     st.scan.my_team_bit = my_team_bit;
     obstacles.hand_on(s, st, widths[pose_lv].sep);
@@ -715,6 +722,87 @@ impl Arm {
         st.scan.way_gap = self.way_gap;
         st.scan.crowding = self.crowding;
         st.scan.room = self.near2.sqrt().min(self.arm);
+    }
+}
+
+/// The bodies ahead of a soldier who walks at a deep pressed mass (`scan`,
+/// `yield_to_pressure`, sim/pressure.rs): the speed along his own way they
+/// leave him (`Scanned::may`). A living body of either side within
+/// SEP_RADIUS and 60 degrees of his way leaves him its own speed along that
+/// way, and on top what closes the room between their bodies
+/// (sim/pressure.rs `leaves`); a body off to the side counts the less the
+/// further off it lies, and in full within 30 degrees. A soldier who
+/// stands has his own margin (`start_margin`): until the room to a body
+/// ahead is more than that, the body leaves him no speed at all, so he
+/// sets off after the soldier ahead of him has, at his own moment. With
+/// no body ahead he may walk as he likes. The mass is read from the
+/// potential ahead on his way (`level_ahead`); with none there he is not
+/// held, and nothing of this is read.
+struct Ahead {
+    on: bool,
+    way: Vec2,
+    /// What he may walk faster than the bodies ahead leave him (m/s,
+    /// sim/pressure.rs `slack_at`).
+    slack: f32,
+    /// His margin this tick (m): his own while he stands, none while he
+    /// walks his way.
+    margin: f32,
+    may: f32,
+    /// The room to the nearest body ahead (m), under 0 for one in his own.
+    room: f32,
+}
+
+impl Ahead {
+    /// `way` is the way he wishes to go, a unit vector or zero.
+    #[inline]
+    fn new(f: &Field, s: &Soldier, st: &Step, way: Vec2) -> Self {
+        let level = if way != Vec2::ZERO && !st.dying && !st.routed { f.pressure.level_ahead(st.p, way) } else { 0.0 };
+        let share = crate::sim::pressure::held_share(level);
+        let on = share > 0.0;
+        let walks = on && s.vel.xz().dot(way) >= crate::sim::pressure::GO;
+        Ahead {
+            on,
+            way,
+            slack: if on { crate::sim::pressure::slack_at(share) } else { f32::INFINITY },
+            margin: if on && !walks { crate::sim::pressure::start_margin(s.i) } else { 0.0 },
+            may: f32::INFINITY,
+            room: f32::INFINITY,
+        }
+    }
+
+    /// A neighbour on his level (`d` points from the neighbour to him),
+    /// whose body and his overlap nearer than `hard`.
+    #[inline(always)]
+    fn see(&mut self, n: &Near, hard: f32) {
+        if !self.on || n.o_dying || n.d2 <= 1e-8 || n.d2 >= SEP_RADIUS * SEP_RADIUS {
+            return;
+        }
+        let along = -n.d.dot(self.way);
+        if along <= 0.0 {
+            return;
+        }
+        let len = n.d2.sqrt();
+        let counts = ((along / len - 0.5) * (1.0 / (0.866_025_4 - 0.5))).min(1.0);
+        if counts <= 0.0 {
+            return;
+        }
+        let room = len - hard;
+        self.room = self.room.min(room);
+        let leaves = crate::sim::pressure::leaves(room, n.o_vel.dot(self.way), self.margin);
+        self.may = self.may.min(leaves / counts);
+    }
+
+    /// How far he presses on the body ahead with his slack, 0 to 1
+    /// (sim/pressure.rs `pressing`).
+    #[inline]
+    fn pressing(&self) -> f32 {
+        if self.on { crate::sim::pressure::pressing(self.slack, self.room) } else { 0.0 }
+    }
+
+    #[inline]
+    fn hand_on(&self, st: &mut Step) {
+        st.scan.may = self.may;
+        st.scan.slack = self.slack;
     }
 }
 
