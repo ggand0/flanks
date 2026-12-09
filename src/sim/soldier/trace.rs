@@ -219,7 +219,7 @@ fn write_line(f: &Field, s: &Soldier, st: &Step, r: &Rec) {
         st.walk.side.y,
         *s.stuck,
         r.slack,
-        *s.tired,
+        s.tired.length(),
     );
     if let Ok(mut file) = c.file.lock() {
         let _ = file.write_all(line.as_bytes());

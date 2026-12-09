@@ -46,8 +46,10 @@
 //! they could. A soldier who presses on a man of his own unit and makes no
 //! way for some seconds, each for his own time, gives it up and keeps his
 //! distance to that man as he would in a deep mass, until he has walked
-//! free again (`tired_next`, `tired_share`). On a soldier of another unit
-//! he keeps pressing, which is how units pass through each other.
+//! free again or his wish turns another way (`tired_next`, `tired_along`,
+//! `tired_share`): a soldier ordered off a fight presses his way out of
+//! his own ranks like a fresh one. On a soldier of another unit he keeps
+//! pressing, which is how units pass through each other.
 //!
 //! Nothing is moved by the grid itself, and nothing a soldier does is
 //! timed by it. The potential tells where bodies are pressed and how deep
@@ -231,6 +233,19 @@ pub(crate) fn tired_next(i: usize, tired: f32, presses: f32, along: f32, dt: f32
     let pressed = presses * (1.0 - along * (1.0 / GAIN_PACE)) * dt / time;
     let free = (1.0 - presses) * along.max(0.0) * dt * (1.0 / REST);
     (tired + pressed - free).clamp(0.0, 1.0)
+}
+
+/// A wish within 45 degrees of the way he pressed is still that press.
+const SAME_WAY: f32 = 0.707;
+/// How far a soldier has given up pressing along `way` (a unit vector), 0
+/// to 1: the length of `gave_up`, the way he pressed and how far he gave
+/// it up, while his wish still points that way (`SAME_WAY`), and nothing
+/// once it has turned off. A soldier ordered somewhere else is fresh for
+/// the new way.
+#[inline]
+pub(crate) fn tired_along(gave_up: Vec2, way: Vec2) -> f32 {
+    let tired = gave_up.length();
+    if tired > 0.0 && gave_up.dot(way) >= SAME_WAY * tired { tired.min(1.0) } else { 0.0 }
 }
 
 /// The share of the hold on a soldier who has given up pressing by `tired`,
@@ -1118,5 +1133,20 @@ mod tests {
         assert!((tired_share(0.0, 0.5) - 0.5).abs() < 1e-6);
         assert!(slack_at(tired_share(0.25, 0.6)) < slack_at(0.25));
         assert_eq!(slack_at(tired_share(0.25, 1.0)), 0.0);
+    }
+
+    /// What a soldier has given up counts while his wish points the way he
+    /// pressed, within 45 degrees; a wish turned off that way finds him
+    /// fresh, and so does one turned back.
+    #[test]
+    fn a_new_way_finds_him_fresh() {
+        let gave_up = Vec2::new(0.0, 0.8);
+        assert_eq!(tired_along(gave_up, Vec2::new(0.0, 1.0)), 0.8);
+        assert!((tired_along(gave_up, Vec2::new(0.5, 0.866_025_4)) - 0.8).abs() < 1e-6);
+        assert_eq!(tired_along(gave_up, Vec2::new(0.866_025_4, 0.5)), 0.0);
+        assert_eq!(tired_along(gave_up, Vec2::new(1.0, 0.0)), 0.0);
+        assert_eq!(tired_along(gave_up, Vec2::new(0.0, -1.0)), 0.0);
+        assert_eq!(tired_along(Vec2::ZERO, Vec2::new(0.0, 1.0)), 0.0);
+        assert_eq!(tired_along(Vec2::new(0.0, 1.5), Vec2::new(0.0, 1.0)), 1.0);
     }
 }

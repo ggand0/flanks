@@ -740,10 +740,11 @@ impl Arm {
 /// How much of this acts on him, the hold's share, is read in two places.
 /// The mass: the potential ahead on his way (`level_ahead`), in full into a
 /// deep pressed mass and hardly at all into a shallow one. And his own
-/// pressing: when the nearest body ahead is a man of his own unit and
-/// pressing on him has got the soldier nowhere for some seconds, he has
-/// given it up and the hold acts on him in full whatever the potential
-/// (sim/pressure.rs `tired_next`, `tired_share`). The ranks of a unit
+/// pressing: when the bodies ahead that he touches are men of his own
+/// unit (`own_share`) and pressing on them has got the soldier nowhere for
+/// some seconds on this way, he has given it up and the hold acts on him
+/// in full whatever the potential (sim/pressure.rs `tired_next`,
+/// `tired_along`, `tired_share`). The ranks of a unit
 /// behind its own fight then stand a body apart, however few they are. On
 /// a soldier of another unit he presses as the potential lets him: that is
 /// how units pass through each other. With no share from either he is not
@@ -765,7 +766,8 @@ struct Ahead {
     /// it counts by the share that acts.
     margin: f32,
     /// What the bodies ahead leave him (m/s): with his margin by `share`,
-    /// by `tired_share`, and with none (`Scanned::may_bare`).
+    /// by `tired_share`, and what the bodies he touches leave him with none
+    /// (`Scanned::may_bare`).
     may: f32,
     may_tired: f32,
     may_bare: f32,
@@ -773,6 +775,11 @@ struct Ahead {
     /// and whether that body is a man of his own unit.
     room: f32,
     own: bool,
+    /// Of the bodies ahead he touches, how much is of his own unit and how
+    /// much there is in all, each by how far he touches it and how far ahead
+    /// it lies (`own_share`).
+    own_touch: f32,
+    all_touch: f32,
 }
 
 impl Ahead {
@@ -783,7 +790,8 @@ impl Ahead {
         let level = if wishes { f.pressure.level_ahead(st.p, way) } else { 0.0 };
         let share = crate::sim::pressure::held_share(level);
         let gives_up = wishes && crate::sim::pressure::gives_up();
-        let tired_share = if gives_up { crate::sim::pressure::tired_share(share, *s.tired) } else { share };
+        let tired = if gives_up && *s.tired != Vec2::ZERO { crate::sim::pressure::tired_along(*s.tired, way) } else { 0.0 };
+        let tired_share = if gives_up { crate::sim::pressure::tired_share(share, tired) } else { share };
         let sees = share > 0.0 || gives_up;
         let walks = sees && s.vel.xz().dot(way) >= crate::sim::pressure::GO;
         Ahead {
@@ -799,6 +807,8 @@ impl Ahead {
             may_bare: f32::INFINITY,
             room: f32::INFINITY,
             own: false,
+            own_touch: 0.0,
+            all_touch: 0.0,
         }
     }
 
@@ -826,24 +836,43 @@ impl Ahead {
             return;
         }
         let room = len - hard;
+        let own = n.same && crate::spatial::meta_group(n.o.meta) == self.gi;
         if room < self.room {
             self.room = room;
-            self.own = n.same && crate::spatial::meta_group(n.o.meta) == self.gi;
+            self.own = own;
         }
         let ahead = n.o_vel.dot(self.way);
+        // Only a body he touches counts for his pressing.
+        if room < crate::sim::pressure::TOUCH_ROOM {
+            let touch = crate::sim::pressure::touches(room) * counts;
+            self.all_touch += touch;
+            if own {
+                self.own_touch += touch;
+            }
+            self.may_bare = self.may_bare.min(crate::sim::pressure::leaves(room, ahead, 0.0) / counts);
+        }
         self.may = self.may.min(crate::sim::pressure::leaves(room, ahead, self.margin * self.share) / counts);
         if self.tired_share != self.share {
             let leaves = crate::sim::pressure::leaves(room, ahead, self.margin * self.tired_share);
             self.may_tired = self.may_tired.min(leaves / counts);
         }
-        self.may_bare = self.may_bare.min(crate::sim::pressure::leaves(room, ahead, 0.0) / counts);
     }
 
-    /// The share of the hold that acts on him this tick: against a man of
-    /// his own unit the one his pressing has left him, else the mass's.
+    /// How far the bodies ahead of him are men of his own unit, 0 to 1: of
+    /// the bodies he touches, by how far he touches each; with none touched,
+    /// the nearest one. It goes over smoothly where bodies of several units
+    /// stand mixed: a share that switched with the nearest body would put
+    /// the hold on and off from tick to tick.
+    #[inline]
+    fn own_share(&self) -> f32 {
+        if self.all_touch > 0.0 { self.own_touch / self.all_touch } else { self.own as u8 as f32 }
+    }
+
+    /// The share of the hold that acts on him this tick: against men of his
+    /// own unit the one his pressing has left him, else the mass's.
     #[inline]
     fn acts(&self) -> f32 {
-        if self.own { self.tired_share } else { self.share }
+        self.share + (self.tired_share - self.share) * self.own_share()
     }
 
     /// How far he presses on the body ahead with his slack, 0 to 1
@@ -858,11 +887,24 @@ impl Ahead {
     fn hand_on(&self, st: &mut Step) {
         let share = self.acts();
         if share > 0.0 {
-            st.scan.may = if self.own && self.tired_share != self.share { self.may_tired } else { self.may };
+            st.scan.may = if self.tired_share != self.share {
+                let own = self.own_share();
+                if own <= 0.0 {
+                    self.may
+                } else if own >= 1.0 {
+                    self.may_tired
+                } else {
+                    // Both are finite here or both are not: the same bodies.
+                    let (a, b) = (self.may.min(1e6), self.may_tired.min(1e6));
+                    a + (b - a) * own
+                }
+            } else {
+                self.may
+            };
             st.scan.slack = crate::sim::pressure::slack_on(crate::sim::pressure::slack_at(share), self.room);
         }
         st.scan.may_bare = self.may_bare;
-        st.scan.own_touch = if self.own { crate::sim::pressure::touches(self.room) } else { 0.0 };
+        st.scan.own_touch = crate::sim::pressure::touches(self.room) * self.own_share();
     }
 }
 

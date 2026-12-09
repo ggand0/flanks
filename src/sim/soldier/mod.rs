@@ -167,9 +167,9 @@ pub(crate) struct Soldier<'a> {
     pub pose: &'a mut u8,
     pub quarry: &'a mut u32,
     pub stuck: &'a mut u16,
-    /// How far he has given up pressing on his own unit's men ahead
-    /// (`yield_to_pressure`); read by the scan, then written anew.
-    pub tired: &'a mut f32,
+    /// The way he pressed on his own unit's men ahead, as long as he has
+    /// given it up (`yield_to_pressure`); read by the scan, then written anew.
+    pub tired: &'a mut Vec2,
     pub aim: &'a mut Vec2,
     pub imposed: &'a mut Vec2,
     /// He stood last tick (`steer`); read by the scan, then written anew.
@@ -200,7 +200,7 @@ pub(crate) struct Rows<'a> {
     pub pose: &'a mut [u8],
     pub quarry: &'a mut [u32],
     pub stuck: &'a mut [u16],
-    pub tired: &'a mut [f32],
+    pub tired: &'a mut [Vec2],
     pub aim: &'a mut [Vec2],
     pub imposed: &'a mut [Vec2],
     pub stood: &'a mut [bool],

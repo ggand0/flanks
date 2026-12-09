@@ -684,7 +684,7 @@ struct RowsIn<'a> {
     pose: &'a [u8],
     quarry: &'a [u32],
     stuck: &'a [u16],
-    tired: &'a [f32],
+    tired: &'a [Vec2],
     aim: &'a [Vec2],
     imposed: &'a [Vec2],
     stood: &'a [bool],
