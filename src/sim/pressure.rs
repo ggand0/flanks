@@ -97,7 +97,9 @@ const HOLD: f32 = 1.0;
 /// the foot of a stair as behind a mass fifty ranks deep. Its height is
 /// not: it grows with the square of a pressed mass's depth, under 1 in a
 /// queue at a stair, in a crossing and where two regiments meet head-on,
-/// 2 to 5 and more in a mass of tens of thousands.
+/// 2 to 5 and more in a mass of tens of thousands. FL_PRESS_LEVEL sets it:
+/// lower, shallower crowds are held too, and soldiers at a stair and in a
+/// crossing press on less, so those take longer.
 const FULL_LEVEL: f32 = 2.0;
 /// How far ahead on his own way (m) a soldier's hold reads the potential
 /// (`level_ahead`): a few ranks into the mass he walks at. At its edge the
@@ -160,6 +162,7 @@ struct Tune {
     lean: f32,
     hold: f32,
     steady: bool,
+    full_level: f32,
 }
 fn tune() -> &'static Tune {
     static T: std::sync::OnceLock<Tune> = std::sync::OnceLock::new();
@@ -168,6 +171,7 @@ fn tune() -> &'static Tune {
         lean: crate::util::env_or("FL_PRESS_LEAN", LEAN).clamp(0.0, 1.0),
         hold: crate::util::env_or("FL_PRESS_HOLD", HOLD).clamp(0.0, 1.0),
         steady: crate::util::env_or("FL_PRESS_STEP", 1u32) == 0,
+        full_level: crate::util::env_or("FL_PRESS_LEVEL", FULL_LEVEL).max(1e-3),
     })
 }
 /// `DEPTH`, or what FL_PRESS_DEPTH sets.
@@ -187,10 +191,11 @@ pub(crate) fn hold() -> f32 {
 }
 
 /// The share of the hold that acts on a soldier with the potential
-/// `level` ahead on his way (`CrowdPressure::level_ahead`, `FULL_LEVEL`).
+/// `level` ahead on his way (`CrowdPressure::level_ahead`, `FULL_LEVEL` or
+/// what FL_PRESS_LEVEL sets).
 #[inline]
 pub(crate) fn held_share(level: f32) -> f32 {
-    (level * (1.0 / FULL_LEVEL)).min(1.0)
+    (level * (1.0 / tune().full_level)).min(1.0)
 }
 
 /// How much faster than the bodies ahead leave him a soldier may walk
