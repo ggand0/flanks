@@ -711,6 +711,24 @@ fn in_bow_range(g: &GroupData, t: &GroupData, t_vel: Vec2, terrain: &Terrain) ->
     edge_gap(g, t) <= bow_reach_toward(g, g.centroid, t, t_vel, terrain)
 }
 
+/// Whether archer regiment `g` passes over regiment `e` in a target it
+/// chooses itself: the AI's order, fire at will and the other blocks its
+/// men fall back on (`bows_target`). A tower's garrison (garrison.rs)
+/// shoots from its tower's cover, and nobody takes its crew as a target
+/// unless it is the only enemy regiment within the bows' range
+/// (`in_bow_range`, each regiment at its velocity `vel`). A player's order
+/// to shoot one is obeyed, and an arrow that flies at a tower strikes
+/// there.
+pub(crate) fn spares(gl: &Groups, g: usize, e: usize, terrain: &Terrain, vel: impl Fn(usize) -> Vec2) -> bool {
+    let gd = &gl.list[g];
+    let in_range = |o: usize| in_bow_range(gd, &gl.list[o], vel(o), terrain);
+    gl.list[e].garrison.is_some()
+        && (!in_range(e)
+            || gl.list.iter().enumerate().any(|(o, og)| {
+                og.team != gd.team && og.count > 0 && !og.state.is_broken() && og.garrison.is_none() && in_range(o)
+            }))
+}
+
 /// Whether `g`'s frame about `centre` is in range of `t`: the block as
 /// it dresses there, not the men's average, which a straggler caught in
 /// a friendly block drags off it. The test of a fire order's stand-off.
@@ -1762,7 +1780,7 @@ fn bows_target(
         let mut free: Vec<(f32, usize)> = Vec::new();
         let mut busy: Vec<(f32, usize)> = Vec::new();
         for e in 0..n_groups {
-            if !live(e) {
+            if !live(e) || spares(gl, g, e, terrain, vel) {
                 continue;
             }
             let eg = &gl.list[e];

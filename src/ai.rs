@@ -77,6 +77,8 @@ fn ai_think(
     outcome: Res<BattleOutcome>,
     config: Res<crate::game_state::BattleConfig>,
     mut state: Local<PerBattle<(f32, Vec<Option<usize>>)>>,
+    terrain: Res<crate::terrain::Terrain>,
+    tracks: Res<crate::arrows::RegTracks>,
 ) {
     if !config.ai_enabled || !ai_enabled() || outcome.0.is_some() {
         return;
@@ -101,6 +103,22 @@ fn ai_think(
             && !alive_player(&groups, tg)
         {
             *target = None;
+        }
+    }
+    // Archers the AI sent at a tower's garrison while it was the only
+    // enemy in their range choose again once it is not
+    // (`sim::job::spares`).
+    let vel = |e: usize| tracks.vel.get(e).copied().unwrap_or(Vec2::ZERO);
+    for (g, target) in targets.iter_mut().enumerate() {
+        let gr = &groups.list[g];
+        if let Some(tg) = *target
+            && gr.team == AI_TEAM
+            && gr.kind == crate::unit_types::KIND_ARCHER
+            && gr.order == Some(crate::orders::Order::Attack(tg as u32))
+            && crate::sim::job::spares(&groups, g, tg, &terrain, vel)
+        {
+            *target = None;
+            groups.list[g].order = None;
         }
     }
     // Commitment load per player regiment (for the spread penalty).
@@ -131,7 +149,7 @@ fn ai_think(
         // damage swing.
         let archer = gr.kind == crate::unit_types::KIND_ARCHER;
         let Some((best, _)) = (0..groups.list.len())
-            .filter(|&tg| alive_player(&groups, tg))
+            .filter(|&tg| alive_player(&groups, tg) && !(archer && crate::sim::job::spares(&groups, g, tg, &terrain, vel)))
             .map(|tg| {
                 let mut cost =
                     from.distance(groups.list[tg].centroid) + SPREAD_PENALTY * load[tg] as f32;
