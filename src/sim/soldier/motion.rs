@@ -522,16 +522,25 @@ fn tower_step(f: &Field, s: &mut Soldier, st: &Step, nav: &crate::nav::NavGrid, 
     Some((q, th))
 }
 
+/// An enemy in a drum as an attacker reads him (`assault_step`): his
+/// distance squared, where he stands and his feet.
+type DrumFoe = (f32, Vec2, f32);
+
 /// The walk of a man whose regiment is ordered to attack a regiment that
 /// holds a drum (sim/job.rs `assault`), who holds no place in a drum
-/// himself: in the drum, or near it, up its stair by the drum's own ways,
-/// as a man whose place is on its roof (nav.rs `tower_target` to the
-/// stair's head); on its roof, to the nearest enemy he sees on it, where
-/// the men fight; with nobody there, at the stair's head. Farther off his
-/// regiment's route leads him to the drum's door (orders.rs
-/// `Groups::goal`). None for any other man.
+/// himself. On a floor of the drum (its hall or its roof) he goes at the
+/// nearest enemy on that floor he walks to straight (nav.rs
+/// `walk_line_on`), else along his floor's way to the nearest one on it;
+/// with nobody on his floor, to the floor that still has an enemy: up the
+/// stair to its head (nav.rs `tower_target`, as a man whose place is on
+/// the roof) while anyone stands on the roof, else down to the hall. Out
+/// of the drum he walks straight to an enemy in its hall he walks to, or
+/// with none on the roof up the stair. With no enemy in the drum, at the
+/// stair's head. Farther off his regiment's route leads him to the drum's
+/// door (orders.rs `Groups::goal`). None for any other man.
 #[inline]
 fn assault_step(f: &Field, s: &mut Soldier, st: &Step, nav: &crate::nav::NavGrid, slot: Vec2) -> Option<(Vec2, bool)> {
+    use crate::town_fill::steps;
     let (i, p) = (s.i, st.p);
     if f.place[i].x.is_finite() {
         return None;
@@ -539,25 +548,82 @@ fn assault_step(f: &Field, s: &mut Soldier, st: &Step, nav: &crate::nav::NavGrid
     let t = nav.towers().get(*f.assault.get(st.gi)? as usize)?;
     let feet = f.pos_prev[i].y - crate::unit_types::half_height(f.kind[i] as usize);
     let head = t.head();
-    if t.holds(p) && crate::town_fill::steps(feet, t.roof) {
-        let mut near: Option<(f32, Vec2)> = None;
-        f.grid.for_each_candidate(p, 2.0 * t.radius, |o| {
-            let j = o.idx as usize;
-            if (o.meta & crate::spatial::META_DYING) != 0 || f.team[j] == f.team[i] {
-                return;
-            }
-            let q = f.pos_prev[j];
-            if !t.holds(q.xz()) || (q.y - f.pos_prev[i].y).abs() > 1.0 {
-                return;
-            }
-            let d = q.xz().distance_squared(p);
-            if near.is_none_or(|(b, _)| d < b) {
-                near = Some((d, q.xz()));
-            }
-        });
-        let at = near.map_or(head.xz(), |(_, q)| q);
+    // The living enemies in the drum on its hall's floor and on its roof's,
+    // each with his feet and his distance from him.
+    let (mut hall, mut roof): (Vec<DrumFoe>, Vec<DrumFoe>) = (Vec::new(), Vec::new());
+    f.grid.for_each_candidate(t.centre, t.radius + 1.0, |o| {
+        let j = o.idx as usize;
+        if (o.meta & crate::spatial::META_DYING) != 0 || f.team[j] == f.team[i] {
+            return;
+        }
+        let q = f.pos_prev[j].xz();
+        if !t.holds(q) {
+            return;
+        }
+        let o_feet = f.pos_prev[j].y - crate::unit_types::half_height(f.kind[j] as usize);
+        let man = (q.distance_squared(p), q, o_feet);
+        if steps(o_feet, t.roof) {
+            roof.push(man);
+        } else if steps(o_feet, t.walk) {
+            hall.push(man);
+        }
+    });
+    let go = |at: Vec2, s: &mut Soldier| {
         *s.way = Vec2::INFINITY;
-        return Some((at, at.distance_squared(p) > 0.09));
+        Some((at, at.distance_squared(p) > 0.09))
+    };
+    // The nearest of `men` he walks to straight on his floor.
+    let straight = |men: &mut Vec<DrumFoe>| {
+        men.sort_by(|a, b| a.0.total_cmp(&b.0));
+        men.iter().find(|m| nav.walk_line_on(p, feet, m.1, Some(m.2))).map(|m| m.1)
+    };
+    let in_drum = t.holds(p);
+    let mine = if in_drum && steps(feet, t.roof) {
+        Some(&mut roof)
+    } else if in_drum && steps(feet, t.walk) {
+        Some(&mut hall)
+    } else {
+        None
+    };
+    if let Some(men) = mine
+        && !men.is_empty()
+    {
+        if let Some(q) = straight(men) {
+            return go(q, s);
+        }
+        // Nobody on his floor in a straight line: the next step of his
+        // floor's way to the nearest of them, read as his route is
+        // (`follow_route`): every LOOK_TICKS or on reaching it.
+        let kept = *s.way;
+        if kept.x.is_finite() && p.distance_squared(kept) >= 0.04 && !(i as u32).wrapping_add(f.tick).is_multiple_of(LOOK_TICKS) {
+            return Some((kept, true));
+        }
+        let (_, q, o_feet) = men[0];
+        let r = crate::sim::soldier::ready_body() * 0.5;
+        let way = f.terrain.fine().and_then(|fine| fine.way(Vec3::new(p.x, feet, p.y), Vec3::new(q.x, o_feet, q.y), r));
+        if let Some(n) = way.and_then(|w| w.iter().skip(1).find(|n| n.xz().distance_squared(p) > 0.25 * r * r).copied()) {
+            *s.way = n.xz();
+            return Some((n.xz(), true));
+        }
+        return go(q, s);
+    }
+    if roof.is_empty() && !hall.is_empty() {
+        // Down to the hall from the stair or the roof; outside the drum,
+        // straight to a man in the hall he walks to.
+        if nav.on_upper(p, feet) {
+            let q = nav.stair_step(p, feet, false)?;
+            *s.way = q;
+            return Some((q, true));
+        }
+        if !in_drum
+            && let Some(q) = straight(&mut hall)
+        {
+            return go(q, s);
+        }
+        return None;
+    }
+    if in_drum && roof.is_empty() && steps(feet, t.roof) {
+        return go(head.xz(), s);
     }
     let (at, through) = nav.tower_target(p, feet, head, slot)?;
     *s.way = if through { at } else { Vec2::INFINITY };
