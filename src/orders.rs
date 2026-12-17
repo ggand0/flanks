@@ -493,6 +493,23 @@ impl Groups {
         }
     }
 
+    /// The floor the men at `goal(g)` stand on, where it is the target's
+    /// own ground: an attack order's goal on the target's centroid or its
+    /// outline is a point of the target, whose men's feet stand at its
+    /// floor (`GroupData::floor`), and that point may lie in a drum it
+    /// stands on both sides of or out over the ground at the foot of the
+    /// walk it stands on. None for a move order, a drum's door mouth (on
+    /// the ground) and an archer regiment's firing place (its own ground).
+    pub fn goal_floor(&self, g: usize) -> Option<f32> {
+        let gd = &self.list[g];
+        let Some(Order::Attack(t)) = gd.order else { return None };
+        let td = &self.list[t as usize];
+        if td.count == 0 || td.garrison.is_some() || (gd.fire_place.is_some() && gd.standoff_target == Some(t)) {
+            return None;
+        }
+        Some(td.floor)
+    }
+
     /// The attack front: for regiment `g` attacking `t`, None when no
     /// living friend stands between them (`outline_contact`), else (the
     /// goal, the contact point).

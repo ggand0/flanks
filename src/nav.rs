@@ -180,6 +180,12 @@ pub struct PlanRequest {
     /// walk straight to the goal or nowhere, and gives up after `MAN_CELLS`
     /// cells.
     pub man: bool,
+    /// The floor the goal's men stand on, where the goal is a point of
+    /// an enemy regiment on a map with the wall (orders.rs `goal_floor`):
+    /// the goal is reached on that level only, and out of reach it falls
+    /// back to the nearest reachable ground on that level. None: the
+    /// goal's own cell at any height.
+    pub floor: Option<f32>,
 }
 
 /// The planner's answer.
@@ -1203,6 +1209,16 @@ impl NavGrid {
         })
     }
 
+    /// The grid's ground at `p` is on `floor` (`PlanRequest::floor`):
+    /// within a standing man's height of it. True with no floor or off the
+    /// field.
+    pub fn on_floor(&self, p: Vec2, floor: Option<f32>) -> bool {
+        match (floor, self.cell_at(p)) {
+            (Some(f), Some(i)) => (self.heights[i] - f).abs() < crate::unit_types::tallest(),
+            _ => true,
+        }
+    }
+
     /// The straight way from `a` to `b` needs no route: a block of half
     /// width `w` walks it without meeting blocked ground or water.
     pub fn straight_ok(&self, a: Vec2, b: Vec2, w: f32) -> bool {
@@ -1519,10 +1535,14 @@ impl NavGrid {
             return search;
         };
         let region = self.region[start];
+        // A cell on the goal's floor (`PlanRequest::floor`): its ground
+        // within a standing man's height of it. A cell at the foot of the
+        // wall is no way to men on its walk above.
+        let level = |i: usize| self.on_floor(self.pos(i), req.floor);
         let goal_cell = if req.man {
             self.nearest_where(req.goal, MAN_GOAL_NEAR, |i| self.region[i] == region && self.walk_line(self.pos(i), req.goal))
         } else {
-            self.cell_at(req.goal).filter(|&i| self.region[i] == region)
+            self.cell_at(req.goal).filter(|&i| self.region[i] == region && level(i))
         };
         let (target, reached) = match goal_cell {
             Some(i) => (i, true),
@@ -1537,11 +1557,16 @@ impl NavGrid {
                 // the nearest reachable ground at all, within `NEAR_GOAL`
                 // (a ring search costs by the square of its radius); none
                 // in reach makes a route of one point, the start.
-                let roomy = self.nearest_where(req.goal, NEAR_GOAL, |i| {
-                    self.region[i] == region && self.clear[i] >= need
-                });
-                let any = || self.nearest_where(req.goal, NEAR_GOAL, |i| self.region[i] == region);
-                match roomy.or_else(any) {
+                // On the goal's floor first (`level`); where no reachable
+                // ground on it is near, as for a goal with no floor.
+                let roomy = |on: bool| {
+                    self.nearest_where(req.goal, NEAR_GOAL, |i| {
+                        self.region[i] == region && self.clear[i] >= need && (!on || level(i))
+                    })
+                };
+                let any = |on: bool| self.nearest_where(req.goal, NEAR_GOAL, |i| self.region[i] == region && (!on || level(i)));
+                let found = if req.floor.is_some() { roomy(true).or_else(|| any(true)) } else { None };
+                match found.or_else(|| roomy(false)).or_else(|| any(false)) {
                     Some(i) => (i, false),
                     None => (start, false),
                 }
@@ -1928,7 +1953,7 @@ mod tests {
     }
 
     fn req(start: Vec2, goal: Vec2) -> PlanRequest {
-        PlanRequest { g: 0, serial: 0, start, goal, half_w: 14.3, man: false }
+        PlanRequest { g: 0, serial: 0, start, goal, half_w: 14.3, man: false, floor: None }
     }
 
     /// Every segment of a route is walkable for a man.
@@ -2006,6 +2031,27 @@ mod tests {
     /// work out: 6 m on the walk and over the gatehouse's bridge, 2 m up a
     /// stair. Wall Debug has no houses, so its house roof check has nothing
     /// to check.
+    /// A regiment attacking men who stand on the walk on both sides of a
+    /// drum, their centroid in the drum: the route from the plain outside
+    /// ends on the walk beside the drum, not on the ground at the drum's
+    /// outer foot nearer the centroid. With no floor it ends at that foot.
+    #[test]
+    fn a_goal_on_the_walk_is_reached_on_the_walk() {
+        use crate::town_layout::{TOWERS_X, WALK, WALL_Z};
+        let terrain = build_terrain(MapKind::WallDebug);
+        let g = NavGrid::build(&terrain).expect("Wall Debug has a grid");
+        let start = Vec2::new(TOWERS_X[2], 60.0);
+        let goal = Vec2::new(TOWERS_X[2], WALL_Z);
+        let walk = terrain.ground_at(goal.x + 12.0, WALL_Z) + WALK;
+        let on = g.plan(&PlanRequest { floor: Some(walk), ..req(start, goal) });
+        let end = *on.points.last().expect("a route");
+        assert!(g.on_floor(end, Some(walk)), "the route ends at {end}, off the walk");
+        assert!((end.y - WALL_Z).abs() < 4.0, "the route ends at {end}, off the wall");
+        let off = g.plan(&req(start, goal));
+        let foot = *off.points.last().expect("a route");
+        assert!(!g.on_floor(foot, Some(walk)), "with no floor the route ends at {foot}, on the walk");
+    }
+
     #[test]
     fn the_walled_town_walk_is_reached_by_its_stairs_and_its_gate_is_closed() {
         use crate::town_layout::{pieces, spots, Kind, STAIRS_X, TOWERS_X, WALL_Z};
@@ -2028,7 +2074,7 @@ mod tests {
             // read from the model: a man's way along the walk from west of
             // the gatehouse to east of it crosses it, with points inside
             // both drums.
-            let along = PlanRequest { g: 0, serial: 0, start: Vec2::new(-30.0, WALL_Z), goal: Vec2::new(30.0, WALL_Z), half_w: CELL, man: true };
+            let along = PlanRequest { g: 0, serial: 0, start: Vec2::new(-30.0, WALL_Z), goal: Vec2::new(30.0, WALL_Z), half_w: CELL, man: true, floor: None };
             let plan = g.plan(&along);
             assert!(plan.reached, "{kind:?}: the way along the walk over the bridge");
             for cx in [-10.0, 10.0] {

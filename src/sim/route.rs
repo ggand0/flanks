@@ -548,6 +548,7 @@ fn take_asks(routes: &mut Routes) {
             goal: ask.goal,
             half_w: crate::terrain::CELL,
             man: true,
+            floor: None,
         });
     }
 }
@@ -646,7 +647,7 @@ fn notice_order(
                 let (start, goal) = (gd.centroid, crate::formation::hold_point(gd));
                 let w = half_width(gd, goal - start);
                 if !nav.straight_ok(start, goal, w) {
-                    request(routes, nav, g, start, goal, w);
+                    request(routes, nav, g, start, goal, w, None);
                 }
             }
             return;
@@ -664,10 +665,11 @@ fn notice_order(
                     .map(|i| units.pos[i].xz())
                     .max_by(|a, b| a.distance_squared(goal).total_cmp(&b.distance_squared(goal)))
                     .unwrap_or(start);
-                if nav.straight_ok(start, goal, w) && nav.straight_ok(far, goal, w) {
+                let floor = goal_floor(groups, nav, g);
+                if nav.straight_ok(start, goal, w) && nav.straight_ok(far, goal, w) && nav.on_floor(goal, floor) {
                     routes.per[g].state = State::None;
                 } else {
-                    request(routes, nav, g, start, goal, w);
+                    request(routes, nav, g, start, goal, w, floor);
                 }
             }
             _ => routes.per[g].state = State::None,
@@ -683,13 +685,14 @@ fn notice_order(
         let start = gd.centroid;
         let w = half_width(gd, goal - start);
         let r = &routes.per[g];
+        let floor = goal_floor(groups, nav, g);
         let replan = match r.state {
-            State::None => !nav.straight_ok(start, goal, w),
+            State::None => !nav.straight_ok(start, goal, w) || !nav.on_floor(goal, floor),
             State::Ready(_) => goal.distance(r.planned_goal) > w.max(crate::terrain::CELL * 4.0),
             State::Pending { .. } => false,
         };
         if replan {
-            request(routes, nav, g, start, goal, w);
+            request(routes, nav, g, start, goal, w, floor);
         }
     }
 }
@@ -805,8 +808,15 @@ pub(crate) fn frame_test(nav: &NavGrid, gd: &GroupData, points: &[Vec2], k: usiz
     Some(FrameTest { here, next, dist: gd.centroid.distance(here), w, clear: nav.straight_ok(gd.centroid, next, w) })
 }
 
+/// The floor regiment `g`'s goal is reached on (`Groups::goal_floor`),
+/// on a map with the wall; None on the other maps, which have one floor
+/// a block walks.
+fn goal_floor(groups: &Groups, nav: &NavGrid, g: usize) -> Option<f32> {
+    if nav.kind.has_wall() { groups.goal_floor(g) } else { None }
+}
+
 /// Queue a plan for regiment `g`, superseding any it waits for.
-fn request(routes: &mut Routes, nav: &NavGrid, g: usize, start: Vec2, goal: Vec2, half_w: f32) {
+fn request(routes: &mut Routes, nav: &NavGrid, g: usize, start: Vec2, goal: Vec2, half_w: f32, floor: Option<f32>) {
     // A regiment standing in a drum comes out of it by its door nearer the
     // goal (its men come down the stair and through the hall to it,
     // nav.rs `tower_target`): the route starts there.
@@ -814,7 +824,7 @@ fn request(routes: &mut Routes, nav: &NavGrid, g: usize, start: Vec2, goal: Vec2
     routes.serial = routes.serial.wrapping_add(1);
     let serial = routes.serial;
     routes.queue.retain(|q| q.g as usize != g);
-    routes.queue.push_back(PlanRequest { g: g as u32, serial, start, goal, half_w, man: false });
+    routes.queue.push_back(PlanRequest { g: g as u32, serial, start, goal, half_w, man: false, floor });
     let r = &mut routes.per[g];
     let old = match std::mem::take(&mut r.state) {
         State::Ready(route) => Some(route),
@@ -1232,7 +1242,7 @@ mod tests {
         let p = Vec2::new(16.0, -125.4);
         let cut = man_target(&nav, &route, frame, p, terrain.height_at(p.x, p.y), frame, 0);
         assert!(cut.ask, "the man at {p} sees the route: aims at {}", cut.at);
-        let req = PlanRequest { g: 0, serial: 0, start: p, goal: frame, half_w: crate::terrain::CELL, man: true };
+        let req = PlanRequest { g: 0, serial: 0, start: p, goal: frame, half_w: crate::terrain::CELL, man: true, floor: None };
         let plan = nav.plan(&req);
         assert!(plan.reached && plan.points.len() >= 2, "no way: {:?}", plan.points);
         assert!(plan.cells <= crate::nav::MAN_CELLS);
@@ -1311,7 +1321,7 @@ mod tests {
             seen.entry(key).or_default().push((n, q));
             let mut aim = man_target(nav, &route, place, q, feet, place, 0);
             if aim.ask {
-                let way = nav.plan(&PlanRequest { g: 0, serial: 0, start: q, goal: place, half_w: crate::terrain::CELL, man: true });
+                let way = nav.plan(&PlanRequest { g: 0, serial: 0, start: q, goal: place, half_w: crate::terrain::CELL, man: true, floor: None });
                 if way.reached && way.points.len() >= 2 {
                     let mut ways: Vec<Arc<[Vec2]>> = route.ways.as_deref().map(|w| w.to_vec()).unwrap_or_default();
                     ways.push(way.points.as_slice().into());
@@ -1357,7 +1367,7 @@ mod tests {
                 continue;
             }
             let plan = plans.entry((c.x.to_bits(), c.y.to_bits(), place.x.to_bits(), place.y.to_bits())).or_insert_with(|| {
-                nav.plan(&PlanRequest { g: 0, serial: 0, start: c, goal: place, half_w: 4.0, man: false })
+                nav.plan(&PlanRequest { g: 0, serial: 0, start: c, goal: place, half_w: 4.0, man: false, floor: None })
             });
             if !plan.reached || plan.points.len() < 2 {
                 failed.push(format!("no route from {c} to {place}"));
