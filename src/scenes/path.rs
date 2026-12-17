@@ -1300,7 +1300,7 @@ fn log_progress(
                     let aim = match (&view, routes.nav()) {
                         (Some(r), Some(nav)) => {
                             let feet = units.pos[i].y - crate::unit_types::half_height(units.kind[i] as usize);
-                            let aim = crate::sim::route::man_target(nav, r, slots_at, p, feet, slot, None, i);
+                            let aim = crate::sim::route::man_target(nav, r, slots_at, p, feet, slot, i);
                             format!("aims ({:.1}, {:.1}){}", aim.at.x, aim.at.y, if aim.through { " fast" } else { "" })
                         }
                         _ => "no route".into(),

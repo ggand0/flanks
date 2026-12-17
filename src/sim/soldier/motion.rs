@@ -447,7 +447,7 @@ fn on_route(
     let at_way = kept && way.x.is_finite() && p.distance_squared(way) < 4.0;
     if !kept || at_way || (i as u32).wrapping_add(f.tick).is_multiple_of(LOOK_TICKS) {
         let feet = f.pos_prev[i].y - crate::unit_types::half_height(f.kind[i] as usize);
-        let aim = crate::sim::route::man_target(nav, route, frame, p, feet, goal, way.is_finite().then_some(way), i);
+        let aim = crate::sim::route::man_target(nav, route, frame, p, feet, goal, i);
         if aim.ask {
             asks.push(crate::sim::route::WayAsk { g: gi as u32, p, goal: frame });
         }
