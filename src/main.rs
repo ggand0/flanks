@@ -26,6 +26,7 @@ mod orders;
 mod overlay;
 mod picker;
 mod play_log;
+mod pose_log;
 mod regiments;
 mod render_units;
 mod render_units_gpu;
@@ -140,6 +141,9 @@ fn main() -> AppExit {
     } else {
         // The windowed game, or with --headless --shots or --video the
         // same game drawing into an image with no window.
+        if !args.headless {
+            play_log::in_window();
+        }
         with_view(&mut app, !args.headless);
         if args.headless {
             shells::headless_render(&mut app);

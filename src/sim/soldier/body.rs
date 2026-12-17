@@ -249,14 +249,16 @@ pub(crate) fn mass_pairs() -> &'static [[(f32, f32); crate::unit_types::NUM_KIND
         })
     })
 }
-/// The friction contact, on by default; FL_CONTACT=share turns it off for
-/// the shared contact, where a man and the body he runs into share the
-/// closing speed by weight (half each between equal men), so a shove
-/// travels through a press and a deep mass pushes a line. Under the
-/// friction contact there is no spring between men, no grip, no
-/// stance and no contact speed. The setting apart moves him, his kept
-/// speed is where he ended up, and what the contacts put into that speed
-/// his feet take back at FEET (`steer`, `integrate`).
+/// The friction contact, on by default; `--physics old` (cli.rs) or
+/// FL_CONTACT=share turns it off for the shared contact, where a man and
+/// the body he runs into share the closing speed by weight (half each
+/// between equal men), so a shove travels through a press and a deep mass
+/// pushes a line. Under the friction contact there is no spring between
+/// men, no grip, no stance and no contact speed. The setting apart moves
+/// him, his kept speed is where he ended up, and what the contacts put
+/// into that speed his feet take back at FEET (`steer`, `integrate`). Two
+/// bodies that close fast share their closing speed all the same while
+/// `friction_share` is on.
 /// The one thing that stands in for a stance is the bracing: in the
 /// setting apart a man braced against a push (`brace_pairs`) holds his
 /// ground, and the man who walks into him takes most of it, for the first
@@ -265,7 +267,23 @@ pub(crate) fn mass_pairs() -> &'static [[(f32, f32); crate::unit_types::NUM_KIND
 #[inline]
 pub(crate) fn friction_contact() -> bool {
     static S: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *S.get_or_init(|| !std::env::var("FL_CONTACT").is_ok_and(|v| v == "share"))
+    *S.get_or_init(|| {
+        crate::cli::args().physics != crate::cli::Physics::Old
+            && !std::env::var("FL_CONTACT").is_ok_and(|v| v == "share")
+    })
+}
+/// The contact in force as one line for the log: `--physics` as the FL_
+/// switches leave it.
+pub(crate) fn physics_line() -> String {
+    if !friction_contact() {
+        "old: the shared contact".into()
+    } else if !friction_share() {
+        "friction: the friction contact alone".into()
+    } else if share_hit() > 0.0 {
+        format!("hybrid: the friction contact, bodies closing faster than {} m/s share their closing speed", share_hit())
+    } else {
+        "hybrid: the friction contact, bodies share their closing speed at every touch".into()
+    }
 }
 /// Under the friction contact, how many times his weight a man braced
 /// against a push counts for when two bodies are set apart: his feet are
@@ -395,6 +413,54 @@ pub(super) fn still_brake() -> bool {
     static S: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *S.get_or_init(|| friction_contact() && !std::env::var("FL_BRAKE").is_ok_and(|v| v == "density"))
 }
+/// Once his regiment charges, each soldier keeps running in until he
+/// himself is stopped by the men ahead of him, has an enemy within his
+/// reach, is at his place or leaves his rank, even after the regiment's
+/// crash has ended (motion.rs `keep_running_in`). FL_RUN_IN=0 ends
+/// every soldier's run with his regiment's crash.
+#[inline]
+pub(super) fn run_in_on() -> bool {
+    static S: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *S.get_or_init(|| crate::util::env_or("FL_RUN_IN", 1u8) != 0)
+}
+/// The shared speed under the friction contact: two soldiers whose bodies
+/// overlap and who close faster than `share_hit` share their closing speed
+/// by weight, along the line between the two bodies (`Contact::touch`), so
+/// a runner and the soldier he hits move on together. On under `--physics
+/// hybrid`, the default (cli.rs), and off under `--physics friction`;
+/// FL_SHARE=0 or 1 sets it under either of the two.
+#[inline]
+pub(super) fn friction_share() -> bool {
+    static S: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *S.get_or_init(|| {
+        let hybrid = crate::cli::args().physics == crate::cli::Physics::Hybrid;
+        friction_contact() && crate::util::env_or("FL_SHARE", hybrid as u32) != 0
+    })
+}
+/// Two overlapping bodies share their whole closing speed when they close
+/// faster than this, m/s, and nothing when they close slower
+/// (`Contact::touch`): a touch at a walking pace is left to the setting
+/// apart alone, as with the shared speed off, and a runner's hit is
+/// shared.
+const SHARE_HIT: f32 = 3.0;
+/// `SHARE_HIT`, or the speed FL_SHARE_HIT sets, never below 0. With
+/// FL_SHARE_HIT=0 every touch that closes shares.
+#[inline]
+pub(super) fn share_hit() -> f32 {
+    static S: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *S.get_or_init(|| crate::util::env_or("FL_SHARE_HIT", SHARE_HIT).max(0.0))
+}
+/// What a soldier's feet do with the shared speed a body hands him
+/// (`steer`, `integrate`). On by default: he keeps the part that carries
+/// him the way he wishes to go, no faster than he wishes to go, and his
+/// feet take back the rest like any push: the first FEET x dt of it on
+/// the tick it lands, the remainder on the ticks after. FL_SHARE_FEET=0
+/// turns it off, and his feet then take none of it back.
+#[inline]
+pub(super) fn share_feet() -> bool {
+    static S: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *S.get_or_init(|| crate::util::env_or("FL_SHARE_FEET", 1u32) != 0)
+}
 /// A soldier walking to the fight counts a comrade as in his way for his
 /// look within an arm's length (SEP_RADIUS), not a body and a short step
 /// ahead of him (`look_around`). His stop is the arm's length rule's
@@ -403,6 +469,14 @@ pub(super) fn still_brake() -> bool {
 pub(super) fn elbow_room() -> bool {
     static S: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *S.get_or_init(|| still_brake() && crate::util::env_or("FL_ROOM", 1u32) != 0)
+}
+/// A soldier walking to the fight who stands with a body pressed into his
+/// front, on the side ahead of his wish, stays standing whatever his wish
+/// (`keep_stood`). FL_STAND_PRESSED=0 turns it off.
+#[inline]
+pub(super) fn stand_pressed() -> bool {
+    static S: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *S.get_or_init(|| crate::util::env_or("FL_STAND_PRESSED", 1u32) != 0)
 }
 /// A soldier walking to the fight who stands behind comrades steps into
 /// an opening among the bodies just ahead of him that fits him

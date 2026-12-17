@@ -186,6 +186,13 @@ pub struct GroupData {
     /// The centroid's speed toward its attack target, smoothed (m/s): a
     /// charge runs only while the regiment closes on its target.
     pub approach_speed: f32,
+    /// The attack target the regiment's last charge ended on: it starts no
+    /// new charge at it while a friend stands between (frontline.rs
+    /// `no_second_charge`). None once its order names another target or none.
+    pub charge_spent_on: Option<u32>,
+    /// Log only: a charge start was refused last tick by the no second
+    /// charge rule alone, so its log line is written once a refusal.
+    pub charge_refused: bool,
     /// Ticks the crash may last at most: the block's depth over the
     /// charge pace, the time its rear needs to arrive.
     pub crash_cap: u16,
@@ -357,6 +364,8 @@ impl GroupData {
             crash_ticks: 0,
             adv_speed: 0.0,
             approach_speed: 0.0,
+            charge_spent_on: None,
+            charge_refused: false,
             crash_cap: 0,
             seen_target: None,
             retarget: false,
@@ -857,9 +866,11 @@ pub fn line_place(gd: &mut GroupData, anchor: Vec2, facing: f32, files: u32) {
 /// One line of the order log: every order the player gives, with the
 /// game clock, the regiment and what it was told, in a form that
 /// turns back into a setup file's timed orders, so a play can be rerun
-/// from its log.
+/// from its log. The play log keeps it in `orders.log` (play_log.rs).
 pub fn log_order(t: f32, g: usize, gd: &GroupData, what: &str) {
-    info!("[order] t={t:.1}s g{g} ({}, {} men): {what}", crate::unit_types::kind_name(gd.kind), gd.count);
+    let line = format!("[order] t={t:.1}s g{g} ({}, {} men): {what}", crate::unit_types::kind_name(gd.kind), gd.count);
+    info!("{line}");
+    crate::play_log::order_line(&line);
 }
 
 /// Lay `picked` regiments along a lane from `a` toward `b` (a click is
