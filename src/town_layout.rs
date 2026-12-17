@@ -721,6 +721,11 @@ pub struct FineGround {
     /// the union of the models' over it, slices over the drawn ground.
     col_base: Vec<u32>,
     col: Vec<u64>,
+    /// Per cell with a column, laid out as `col`: the height of the top of
+    /// its stone, its sub-samples' among it, or of the drawn ground where it
+    /// has none, as the map was built. A line that passes over it meets
+    /// nothing in the cell (`walk_stone`).
+    col_tops: Vec<f32>,
     /// Per cell with a column, laid out as `col`: where in `sub` its
     /// sixteen sub-samples' columns are (`u32::MAX` where they are all the
     /// cell's), row by row, a sixteenth of a metre each: a cell the face
@@ -1138,6 +1143,9 @@ const CLEAR_CAP: f32 = 8.0;
 const FLOOR_CLEAR_CAP: f32 = 2.0;
 /// The side of the fine ground's square blocks of cells (cells): 4 m.
 const BLOCK: usize = 16;
+/// How far over a cell's top a line passes it over (m): more than the
+/// rounding of either height.
+const TOP_SLACK: f32 = 0.01;
 /// A cell's sub-samples along a side, and in all.
 const SUB: usize = crate::town_fill::SUB;
 const SUBS: usize = SUB * SUB;
@@ -1779,13 +1787,28 @@ impl FineGround {
     /// open where the model has it open. `visit` gets the stretch of the
     /// line there (from, to), the cell's centre and the stone column there
     /// (slices over the drawn ground), and stops the walk by returning
-    /// false, which this returns. Cells off the grid are passed over.
-    pub fn walk_stone(&self, p: Vec2, dir: Vec2, s0: f32, s1: f32, mut visit: impl FnMut(f32, f32, Vec2, u64) -> bool) -> bool {
+    /// false, which this returns. Cells off the grid are passed over, and
+    /// so is a cell the line passes over: `low` gives the lowest height the
+    /// reader asks about over a stretch, and where that is over the cell's
+    /// top (`col_tops`) the cell has nothing for him.
+    pub fn walk_stone(
+        &self,
+        p: Vec2,
+        dir: Vec2,
+        s0: f32,
+        s1: f32,
+        low: impl Fn(f32, f32) -> f32,
+        mut visit: impl FnMut(f32, f32, Vec2, u64) -> bool,
+    ) -> bool {
         grid_walk(self.origin, FINE, p, dir, s0, s1, |i, k, a, b| {
             if i < 0 || k < 0 || i as usize >= self.nx || k as usize >= self.nz {
                 return true;
             }
             let (i, k) = (i as usize, k as usize);
+            let base = self.col_base[(k / BLOCK) * self.bx + i / BLOCK];
+            if base != u32::MAX && low(a, b) > self.col_tops[base as usize + (k % BLOCK) * BLOCK + i % BLOCK] + TOP_SLACK {
+                return true;
+            }
             let centre = self.cell_centre(i, k);
             match self.cell_stone(i, k) {
                 (c, None) => visit(a, b, centre, c),
@@ -2028,6 +2051,20 @@ fn grid_walk(origin: Vec2, size: f32, p: Vec2, dir: Vec2, s0: f32, s1: f32, mut 
             k += sz;
         }
     }
+}
+
+/// `FineGround::col_tops` of `fine`, whose columns are laid.
+fn column_tops(fine: &FineGround, ground: &impl Fn(Vec2) -> f32) -> Vec<f32> {
+    let mut tops = vec![0.0f32; fine.col.len()];
+    for (b, &base) in fine.col_base.iter().enumerate().filter(|(_, b)| **b != u32::MAX) {
+        for c in 0..BLOCK * BLOCK {
+            let (i, k) = (b % fine.bx * BLOCK + c % BLOCK, b / fine.bx * BLOCK + c / BLOCK);
+            let j = base as usize + c;
+            let subs = if fine.sub_base[j] == u32::MAX { 0 } else { fine.sub[fine.sub_base[j] as usize].iter().fold(0, |a, &c| a | c) };
+            tops[j] = ground(fine.cell_centre(i, k)) + crate::town_fill::col_top(fine.col[j] | subs);
+        }
+    }
+    tops
 }
 
 /// The fine ground over `pieces` (`FineGround`). `ground` is the drawn
@@ -2344,6 +2381,7 @@ pub fn fine_ground(
         block_drum,
         col_base,
         col,
+        col_tops: Vec::new(),
         sub_base,
         sub,
         ways: Vec::new(),
@@ -2351,6 +2389,7 @@ pub fn fine_ground(
         walk_gaps: Vec::new(),
         goal_fields: GoalFields::default(),
     };
+    fine.col_tops = column_tops(&fine, &ground);
     let t1 = std::time::Instant::now();
     fine.ways = drum_ways(&fine, pieces, &ground);
     let entrances = drum_entrances(&fine, pieces, &ground);

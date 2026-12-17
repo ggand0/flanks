@@ -222,6 +222,9 @@ pub struct Terrain {
     /// height, read before the vertex grid. None on the maps without the
     /// wall.
     fine: Option<std::sync::Arc<crate::town_layout::FineGround>>,
+    /// How far craters' rims have raised the ground anywhere since the map
+    /// was built, at most (m).
+    ground_risen: f32,
     pub kind: MapKind,
     /// True on maps without a river:
     /// skips the river carve, terraces, ground variety, and every
@@ -255,6 +258,13 @@ impl Terrain {
     /// the wall.
     pub fn fine(&self) -> Option<&std::sync::Arc<crate::town_layout::FineGround>> {
         self.fine.as_ref()
+    }
+
+    /// How far craters' rims have raised the ground anywhere since the map
+    /// was built, at most (m).
+    #[inline]
+    pub fn ground_risen(&self) -> f32 {
+        self.ground_risen
     }
 
     /// The drawn ground's vertex heights, laid out as `heights`.
@@ -1086,6 +1096,7 @@ impl Terrain {
         let z0 = (gmin.y.max(0.0)) as usize;
         let x1 = (gmax.x as usize).min(self.verts_x - 1);
         let z1 = (gmax.y as usize).min(self.verts_z - 1);
+        let mut risen = 0.0f32;
         for z in z0..=z1 {
             for x in x0..=x1 {
                 let p = self.origin + Vec2::new(x as f32, z as f32) * CELL;
@@ -1100,11 +1111,13 @@ impl Terrain {
                     continue;
                 };
                 self.heights[z * self.verts_x + x] += dh;
+                risen = risen.max(dh);
                 if let Some(ground) = &mut self.ground {
                     ground[z * self.verts_x + x] += dh;
                 }
             }
         }
+        self.ground_risen += risen;
         // Refresh the blocked mask over the touched area (one vertex of
         // margin: the slope rule reads 4-neighbors). Maps without
         // blocked ground never block.
@@ -1696,6 +1709,7 @@ pub(crate) fn build_terrain(kind: MapKind) -> Terrain {
         blocked,
         open,
         fine: None,
+        ground_risen: 0.0,
         kind,
         classic,
         origin,
@@ -2449,6 +2463,7 @@ mod tests {
             blocked: vec![false; VERTS_X * VERTS_Z],
             open: None,
             fine: None,
+            ground_risen: 0.0,
             kind: MapKind::Grassland,
             classic: true,
             origin: Vec2::ZERO,

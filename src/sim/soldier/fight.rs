@@ -1221,8 +1221,14 @@ fn pick_quarry(
         let mut near: [(f32, u32); QUARRY_TRIES as usize] = [(f32::NEG_INFINITY, u32::MAX); QUARRY_TRIES as usize];
         for &b in blocks {
             for &m in list_of(b) {
-                let to = (f.pos_prev[m as usize].xz() - p).normalize_or_zero();
-                let c = to.dot(out);
+                let to = f.pos_prev[m as usize].xz() - p;
+                // Most men stand farther off the way he faces than the three
+                // kept, which this tells without a root.
+                let (last, along) = (near[QUARRY_TRIES as usize - 1].0, to.dot(out));
+                if last > 1e-3 && (along <= 0.0 || along * along < last * last * to.length_squared() * (1.0 - 1e-5)) {
+                    continue;
+                }
+                let c = to.normalize_or_zero().dot(out);
                 if c > near[QUARRY_TRIES as usize - 1].0 && quarry_ok(f, p, my_team, reach2, shot, blocks, m) {
                     near[QUARRY_TRIES as usize - 1] = (c, m);
                     near.sort_by(|x, y| y.0.total_cmp(&x.0));

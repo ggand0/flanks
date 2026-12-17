@@ -404,7 +404,9 @@ fn miss_clears(line: &Line, tan: f32, vv: f32, spread: f32, terrain: &crate::ter
         let arc_y = |s: f32| line.from.y + s * tan - g * s * s * (1.0 + tan * tan) / (2.0 * vv);
         let apex = tan * vv / (g * (1.0 + tan * tan));
         let mut clear = true;
-        along_line(line.from.xz(), dir, line.d, line.start, terrain, |s0, s1, _, ground, col| {
+        // Every cell: the first with no stone ends the walk.
+        let low = |_: f32, _: f32| f32::NEG_INFINITY;
+        along_line(line.from.xz(), dir, line.d, line.start, terrain, low, |s0, s1, _, ground, col| {
             if col == 0 {
                 return false;
             }
@@ -493,7 +495,8 @@ fn flat_clears(
 fn arc_clears(line: &Line, arc_y: impl Fn(f32) -> f32, apex: f32, terrain: &crate::terrain::Terrain, heads: bool) -> bool {
     let head = crate::unit_types::tallest() + 0.2;
     let d = line.d;
-    along_line(line.from.xz(), line.dir, d, line.start, terrain, |s0, s1, p, g, col| {
+    let low = |s0: f32, s1: f32| arc_y(s0).min(arc_y(s1)) - if heads { head } else { 0.0 };
+    along_line(line.from.xz(), line.dir, d, line.start, terrain, low, |s0, s1, p, g, col| {
         let (ya, yb) = (arc_y(s0), arc_y(s1));
         let lo = ya.min(yb);
         let hi = if s0 < apex && apex < s1 { arc_y(apex) } else { ya.max(yb) };
@@ -587,7 +590,10 @@ const NEAR_TARGET: f32 = 4.0;
 /// in it (from, to), the cell's centre, the drawn ground there and the
 /// models' stone column over it. A stride over open ground ends where such
 /// a block begins, so no read steps over a piece. `visit` stops the walk by
-/// returning false, which this returns.
+/// returning false, which this returns. `low` is the lowest height `visit`
+/// asks about over a stretch (from, to): a fine cell whose ground and stone
+/// all lie under it is passed over without a visit. Minus infinity visits
+/// every cell.
 #[inline]
 fn along_line(
     from: Vec2,
@@ -595,17 +601,20 @@ fn along_line(
     d: f32,
     start: f32,
     terrain: &crate::terrain::Terrain,
+    low: impl Fn(f32, f32) -> f32,
     mut visit: impl FnMut(f32, f32, Vec2, f32, u64) -> bool,
 ) -> bool {
     let coarse = (d / 24.0).max(4.0);
     let fine = terrain.fine();
+    // A crater's rim stands over the tops read as the map was built.
+    let low = |a: f32, b: f32| low(a, b) - terrain.ground_risen();
     let mut s = start;
     while s < d {
         let p = from + dir * s;
         if let Some(f) = fine.filter(|f| f.by_a_piece(p.x, p.y)) {
             // To the end of this block, the stone cell by cell.
             let e = (s + f.block_exit(p, dir).max(1e-3)).min(d);
-            if !f.walk_stone(from, dir, s, e, |a, b, c, col| visit(a, b, c, terrain.ground_at(c.x, c.y), col)) {
+            if !f.walk_stone(from, dir, s, e, low, |a, b, c, col| visit(a, b, c, terrain.ground_at(c.x, c.y), col)) {
                 return false;
             }
             s = e;
@@ -645,17 +654,24 @@ pub fn seen(eye: Vec3, feet: Vec3, height: f32, start: f32, terrain: &crate::ter
         return 4;
     }
     let dir = flat / d;
-    let mut open = [true; 4];
-    along_line(eye.xz(), dir, d, start, terrain, |s0, s1, _, g, col| {
+    let y = |k: usize, s: f32| eye.y + (feet.y + SIGHT_SHARES[k] * height - eye.y) * s / d;
+    // The lines still open, a bit each: the lowest of them is the first.
+    let open = std::cell::Cell::new(0b1111u8);
+    let low = |s0: f32, s1: f32| {
+        let k = open.get().trailing_zeros() as usize;
+        y(k, s0).min(y(k, s1))
+    };
+    along_line(eye.xz(), dir, d, start, terrain, low, |s0, s1, _, g, col| {
         let excused = if s1 >= d - NEAR_TARGET { feet.y + 0.35 } else { f32::NEG_INFINITY };
-        for (k, share) in SIGHT_SHARES.iter().enumerate() {
-            let y = |s: f32| eye.y + (feet.y + share * height - eye.y) * s / d;
-            let (ya, yb) = (y(s0), y(s1));
-            open[k] &= !stone_in(g, col, ya.min(yb), ya.max(yb), excused);
+        for k in (0..4).filter(|k| open.get() >> k & 1 == 1) {
+            let (ya, yb) = (y(k, s0), y(k, s1));
+            if stone_in(g, col, ya.min(yb), ya.max(yb), excused) {
+                open.set(open.get() & !(1 << k));
+            }
         }
-        open.iter().any(|&o| o)
+        open.get() != 0
     });
-    open.iter().filter(|&&o| o).count() as u8
+    open.get().count_ones() as u8
 }
 
 #[allow(clippy::too_many_arguments)] // bevy system params
@@ -1225,7 +1241,7 @@ fn flight_hit(terrain: &crate::terrain::Terrain, a: Vec3, b: Vec3) -> Option<f32
     let dir = if len > 1e-6 { flat / len } else { Vec2::X };
     let y = |s: f32| if len > 1e-6 { a.y + (b.y - a.y) * s / len } else { a.y };
     let mut hit = None;
-    f.walk_stone(a.xz(), dir, 0.0, len, |s0, s1, c, col| {
+    f.walk_stone(a.xz(), dir, 0.0, len, |_, _| f32::NEG_INFINITY, |s0, s1, c, col| {
         let (ya, yb) = if len > 1e-6 { (y(s0), y(s1)) } else { (a.y, b.y) };
         // The drawn ground where the shaft is at either end of the
         // stretch; the stone stands on it at the cell's middle.
@@ -1748,7 +1764,7 @@ mod tests {
                 let flat = to.xz() - bow.xz();
                 let d = flat.length();
                 let mut met = false;
-                along_line(bow.xz(), flat / d, d, 0.0, terrain, |s0, s1, c, g, col| {
+                along_line(bow.xz(), flat / d, d, 0.0, terrain, |_, _| f32::NEG_INFINITY, |s0, s1, c, g, col| {
                     let y = |s: f32| bow.y + (to.y - bow.y) * s / d;
                     if c.distance(t.centre) < t.radius + FINE && stone_in(g, col, y(s0).min(y(s1)), y(s0).max(y(s1)), f32::NEG_INFINITY) {
                         met = true;
