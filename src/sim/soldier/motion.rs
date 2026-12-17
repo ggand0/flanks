@@ -664,8 +664,8 @@ fn assault_step(f: &Field, s: &mut Soldier, st: &Step, nav: &crate::nav::NavGrid
         }
         let (_, q, o_feet) = men[0];
         let r = crate::sim::soldier::ready_body() * 0.5;
-        let way = f.terrain.fine().and_then(|fine| fine.way(Vec3::new(p.x, feet, p.y), Vec3::new(q.x, o_feet, q.y), r));
-        if let Some(n) = way.and_then(|w| w.iter().skip(1).find(|n| n.xz().distance_squared(p) > 0.25 * r * r).copied()) {
+        let way = f.terrain.fine().and_then(|fine| fine.way_to(Vec3::new(p.x, feet, p.y), Vec3::new(q.x, o_feet, q.y), r));
+        if let Some(n) = way.and_then(|mut w| w.find(|n| n.xz().distance_squared(p) > 0.25 * r * r)) {
             *s.way = n.xz();
             return Some((n.xz(), true));
         }

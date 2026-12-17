@@ -610,8 +610,8 @@ impl NavGrid {
             return Some(q);
         }
         let r = crate::sim::soldier::ready_body() * 0.5;
-        let way = self.fine.as_ref()?.way(Vec3::new(p.x, feet, p.y), t.doors[d], r * 0.5)?;
-        way.get(1).map(|q| q.xz())
+        let mut way = self.fine.as_ref()?.way_to(Vec3::new(p.x, feet, p.y), t.doors[d], r * 0.5)?;
+        way.next().map(|q| q.xz())
     }
 
     /// `through_drum` by a drum's way from door to door alone; a man
@@ -659,9 +659,7 @@ impl NavGrid {
                 // it, and its first point.
                 let next = w[leg + 1];
                 let r = crate::sim::soldier::ready_body() * 0.5;
-                if let Some(way) = self.fine.as_ref().and_then(|f| f.way(Vec3::new(p.x, feet, p.y), next, r * 0.5))
-                    && let Some(step) = way.get(1)
-                {
+                if let Some(step) = self.fine.as_ref().and_then(|f| f.way_to(Vec3::new(p.x, feet, p.y), next, r * 0.5)?.next()) {
                     return Some(step.xz());
                 }
             }
@@ -673,8 +671,8 @@ impl NavGrid {
         let door = *order.last().expect("a way has ends");
         if p.distance(c) >= rad && p.distance(c) < rad + DOOR_NEAR {
             let r = crate::sim::soldier::ready_body() * 0.5;
-            let way = self.fine.as_ref()?.way(Vec3::new(p.x, feet, p.y), Vec3::new(door.x, feet, door.y), r * 0.5)?;
-            return way.get(1).map(|q| q.xz());
+            let mut way = self.fine.as_ref()?.way_to(Vec3::new(p.x, feet, p.y), Vec3::new(door.x, feet, door.y), r * 0.5)?;
+            return way.next().map(|q| q.xz());
         }
         None
     }
@@ -702,8 +700,8 @@ impl NavGrid {
         let mid = l.points[l.points.len() / 2];
         let to = Vec3::new(mid.x, feet, mid.y);
         let r = crate::sim::soldier::ready_body() * 0.5;
-        let way = fine.way(Vec3::new(p.x, feet, p.y), to, r * 0.5)?;
-        way.get(1).map(|q| q.xz())
+        let mut way = fine.way_to(Vec3::new(p.x, feet, p.y), to, r * 0.5)?;
+        way.next().map(|q| q.xz())
     }
 
     /// The drums with a way, as men climb them (town_layout.rs
@@ -784,7 +782,7 @@ impl NavGrid {
         };
         if !self.walk_line_on(p, feet, aim.xz(), Some(aim.y)) {
             let r = crate::sim::soldier::ready_body() * 0.5;
-            if let Some(q) = self.fine.as_ref().and_then(|f| f.way(Vec3::new(p.x, feet, p.y), aim, r * 0.5)).and_then(|w| w.get(1).copied()) {
+            if let Some(q) = self.fine.as_ref().and_then(|f| f.way_to(Vec3::new(p.x, feet, p.y), aim, r * 0.5)?.next()) {
                 return (q.xz(), true);
             }
         }
@@ -794,7 +792,7 @@ impl NavGrid {
     /// `along` forward, and where he walks straight to no point of the
     /// line (he stands in a corner of the drum's floor off it, as in the
     /// pocket under a stair's upper treads): the first step of the way on
-    /// the drum's floors (`FineGround::way`) to the line's farthest point on
+    /// the drum's floors (`FineGround::way_to`) to the line's farthest point on
     /// his own floor.
     fn along_or_way(&self, line: &[Vec3], p: Vec2, feet: f32) -> Option<Vec2> {
         if let Some(q) = self.along(line, p, feet, true) {
@@ -802,8 +800,8 @@ impl NavGrid {
         }
         let to = line.iter().rev().find(|q| crate::town_fill::steps(q.y, feet))?;
         let r = crate::sim::soldier::ready_body() * 0.5;
-        let way = self.fine.as_ref()?.way(Vec3::new(p.x, feet, p.y), *to, r * 0.5)?;
-        way.get(1).map(|q| q.xz())
+        let mut way = self.fine.as_ref()?.way_to(Vec3::new(p.x, feet, p.y), *to, r * 0.5)?;
+        way.next().map(|q| q.xz())
     }
 
     /// The stair of the drum `t` a man at `p` with his feet at `feet`
@@ -922,8 +920,8 @@ impl NavGrid {
         {
             let r = crate::sim::soldier::ready_body() * 0.5;
             let me = Vec3::new(p.x, feet, p.y);
-            let way = fine.way(me, head, r).or_else(|| fine.way(me, head, r * 0.5));
-            if let Some(q) = way.and_then(|w| w.iter().skip(1).find(|q| q.xz().distance_squared(p) > 0.25 * r * r).copied()) {
+            let way = fine.way_to(me, head, r).or_else(|| fine.way_to(me, head, r * 0.5));
+            if let Some(q) = way.and_then(|mut w| w.find(|q| q.xz().distance_squared(p) > 0.25 * r * r)) {
                 return Some((q.xz(), true));
             }
         }
