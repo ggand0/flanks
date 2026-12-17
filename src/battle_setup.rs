@@ -88,6 +88,19 @@ pub struct Placement {
     /// a unit that waits for the player's orders.
     #[serde(default)]
     pub script: Option<Scripted>,
+    /// Its spots on the wall's walk, for a unit standing there: it comes
+    /// back to the same spots.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub walk: Option<SavedWalk>,
+}
+
+/// A unit's spots on the walk in a setup file (formation.rs `WalkSpots`):
+/// each spot's point, in the order taken, and the lane's measure of the
+/// middle of the spots' file 0.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+pub struct SavedWalk {
+    pub file_u0: f32,
+    pub spots: Vec<[f32; 2]>,
 }
 
 /// A scripted order: when it is given, and what it is.
@@ -125,8 +138,7 @@ pub enum Then {
     /// Drop the order and hold where the block stands.
     Halt,
     /// A right-click at (x, z), as the mouse gives it (orders.rs
-    /// `click_order`): on the wall, the walk's places from the end of the
-    /// free stretch nearer the click.
+    /// `click_order`): on the wall, the walk's free spots about the click.
     Click { x: f32, z: f32 },
     /// A right-drag from (x, z) to (to_x, to_z), as the mouse gives it
     /// (orders.rs `line_order`): on the wall, the walk's places over it.
@@ -161,6 +173,9 @@ impl BattleSetup {
                     fire_at_will: g.fire_at_will,
                     skirmish: g.skirmish,
                     script: None,
+                    walk: crate::formation::walk_of(g)
+                        .filter(|w| w.at == g.anchor)
+                        .map(|w| SavedWalk { file_u0: w.file_u0, spots: w.points().map(|p| [p.x, p.y]).collect() }),
                 })
                 .collect(),
             orders: Vec::new(),
@@ -229,8 +244,13 @@ impl BattleSetup {
             gd.fire_at_will = p.fire_at_will;
             gd.skirmish = p.skirmish;
             let anchor = Vec2::new(p.x, p.z);
-            if (gd.anchor, gd.facing, gd.files, gd.shape, gd.spacing)
-                != (anchor, p.facing, p.files, p.shape, p.spacing)
+            gd.walk = p.walk.as_ref().map(|w| {
+                let offs = w.spots.iter().map(|q| Vec2::new(q[0], q[1]) - anchor).collect();
+                crate::formation::WalkSpots::new(anchor, offs, w.file_u0, p.spacing, gd.kind)
+            });
+            if gd.walk.is_some()
+                || (gd.anchor, gd.facing, gd.files, gd.shape, gd.spacing)
+                    != (anchor, p.facing, p.files, p.shape, p.spacing)
             {
                 gd.anchor = anchor;
                 gd.facing = p.facing;
@@ -379,6 +399,7 @@ fn demo_setup() -> BattleSetup {
             fire_at_will: true,
             skirmish: false,
             script,
+            walk: None,
         });
     };
     let counter = Some(Scripted { when: When::EnemyWithin(DEMO_COUNTER_WITHIN), then: Then::Charge });
@@ -537,7 +558,7 @@ pub(crate) fn run_setup_script(clock: Res<BattleClock>, mut script: ResMut<Setup
             }
             Then::Click { x, z } => {
                 let Some(terrain) = terrain.as_deref() else { continue };
-                if crate::orders::click_order_logged(&mut groups, terrain, &[g], Vec2::new(x, z), now) {
+                if crate::orders::click_order(&mut groups, terrain, &[g], Vec2::new(x, z)) {
                     crate::orders::log_order(now, g, &groups.list[g], &format!("click at ({x:.1}, {z:.1})"));
                 } else {
                     let why = crate::orders::no_room_why(&groups, terrain, &[g], Vec2::new(x, z), Vec2::new(x, z));
@@ -546,9 +567,7 @@ pub(crate) fn run_setup_script(clock: Res<BattleClock>, mut script: ResMut<Setup
             }
             Then::Drag { x, z, to_x, to_z } => {
                 let Some(terrain) = terrain.as_deref() else { continue };
-                let before = crate::orders::orders_now(&groups);
                 if crate::orders::line_order(&mut groups, terrain, &[g], Vec2::new(x, z), Vec2::new(to_x, to_z)) {
-                    crate::orders::log_made_room(now, &groups, &[g], &before);
                     let gd = &groups.list[g];
                     crate::orders::log_order(now, g, gd, &format!("drag from ({x:.1}, {z:.1}) to ({to_x:.1}, {to_z:.1}) files {}", gd.files));
                 } else {

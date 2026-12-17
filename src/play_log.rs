@@ -13,9 +13,8 @@
 //!   skirmish, its spacing and files, how far its men spread, and how
 //!   many stand off their places and how far.
 //! - `orders.log`: every `[order]` line (orders.rs `log_order`) as it is
-//!   given, the regiments an order onto the wall narrowed, slid or
-//!   unstacked to make room (`log_made_room`), every order the wall had
-//!   no room for with its arithmetic (`log_no_room`), and a line `[battle] <n> started t=<game clock>` on each
+//!   given, every order the wall had too few free spots for with its
+//!   men and free spots (`log_no_room`), and a line `[battle] <n> started t=<game clock>` on each
 //!   battle's first tick, so the orders read by battle and against its
 //!   start, with a `[physics]` line after it for the contact in force
 //!   (sim/soldier/ `physics_line`).

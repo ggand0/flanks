@@ -13,13 +13,13 @@
 //! converges).
 //!
 //! A click or a drag on a lane (the stone wall's walk,
-//! town_layout.rs `Lane`) takes the lane's own places instead
-//! (`lane_layout`): the ranks are as deep as the lane holds, the files
-//! run along it from the drag's start as far as the drag or the men need,
-//! the block faces out, and the run slides along the lane past the runs
-//! the team's other regiments hold there. A regiment coming onto the lane
-//! from off it fills its run from the far end as its men arrive
-//! (formation.rs `fill_lane_slots`), so nobody passes anybody on it.
+//! town_layout.rs `Lane`) takes the walk's free spots instead
+//! (`lane_layout`): the rows as deep as the walk holds, the files along it
+//! from the drag's start as far as the drag or the men need, facing out,
+//! in the spots the team's other regiments there leave free; nobody
+//! else's spots change. A regiment coming onto the lane from off it fills
+//! its spots from the far end as its men arrive (formation.rs
+//! `fill_lane_slots`), so nobody passes anybody on it.
 
 use bevy::prelude::*;
 use bevy::window::PrimaryWindow;
@@ -316,6 +316,10 @@ pub struct GroupData {
     /// apart (`formation::pitch_of`). Set by a lane order and kept in
     /// step with its order and anchor by `formation::fill_lane_slots`.
     pub lane: bool,
+    /// Its spots on the wall's walk, laid by its order there (orders.rs
+    /// `take_spots`): the places its men stand in while its block is the
+    /// lane's and faces out (`formation::walk_of`). None off the walk.
+    pub walk: Option<crate::formation::WalkSpots>,
     /// The living men past the waypoint its route's frame waits at, as
     /// (waypoint, men past, living men), counted from the tick's start
     /// positions (frontline.rs). The frame moves on once their share
@@ -421,6 +425,7 @@ impl GroupData {
             lane_fill: None,
             lane_settled: None,
             lane: false,
+            walk: None,
             frame_past: None,
             garrison: None,
         }
@@ -617,6 +622,8 @@ struct LinePlacement {
     files: u32,
     /// The placement is a run on a lane.
     lane: bool,
+    /// Its spots on the walk, for a run on a lane.
+    walk: Option<crate::formation::WalkSpots>,
 }
 
 /// RMB press/drag state for order issuing.
@@ -705,21 +712,11 @@ pub fn order_regiments(groups: &mut Groups, selected: &[usize], target: Vec2) {
     }
 }
 
-/// A click order on the map: on a lane, the lane's places from the end
-/// of the free stretch nearer the click (`lane_layout` with a line of no
-/// length); anywhere else
+/// A click order on the map: on a lane, the walk's free spots about the
+/// click (`lane_layout` with a line of no length); anywhere else
 /// `order_regiments`. Returns whether any regiment was ordered: a click
-/// on a lane with no room for any of them orders nobody, and is never a
-/// march to the point on the wall itself.
-/// `click_order`, with the `[order]` lines of the regiments it narrowed
-/// to make room (`log_made_room`).
-pub fn click_order_logged(groups: &mut Groups, terrain: &Terrain, selected: &[usize], target: Vec2, t: f32) -> bool {
-    let before = orders_now(groups);
-    let given = click_order(groups, terrain, selected, target);
-    log_made_room(t, groups, selected, &before);
-    given
-}
-
+/// on a lane with too few free spots for any of them orders nobody, and is
+/// never a march to the point on the wall itself.
 pub fn click_order(groups: &mut Groups, terrain: &Terrain, selected: &[usize], target: Vec2) -> bool {
     if lane_at(terrain, target).is_some() {
         let layout = line_layout(groups, terrain, selected, target, target, Vec2::ZERO, false);
@@ -923,7 +920,7 @@ fn line_layout(
         // Front rank ON the drawn line; the block center sits behind it.
         let line_pos = a + dir * centre;
         let anchor = line_pos - fwd * ((ranks - 1) as f32 * 0.5 * pitch.y);
-        placements.push(LinePlacement { g, anchor, facing, files, lane: false });
+        placements.push(LinePlacement { g, anchor, facing, files, lane: false, walk: None });
     }
     placements
 }
@@ -953,8 +950,8 @@ pub fn log_order(t: f32, g: usize, gd: &GroupData, what: &str) {
     crate::play_log::order_line(&line);
 }
 
-/// An order onto the wall that got none, for want of room: the clock, the
-/// regiments, where the order was and why there was no room
+/// An order onto the wall that got none, for want of free spots: the
+/// clock, the regiments, where the order was and the men and free spots
 /// (`no_room_why`), in the output and in the play log.
 pub fn log_no_room(t: f32, selected: &[usize], what: &str, why: &str) {
     let gs: Vec<String> = selected.iter().map(|g| format!("g{g}")).collect();
@@ -963,97 +960,17 @@ pub fn log_no_room(t: f32, selected: &[usize], what: &str, why: &str) {
     crate::play_log::order_line(&line);
 }
 
-/// The `[order]` lines of the regiments an order narrowed, slid or
-/// unstacked to make room on the walk (`make_room`): every regiment outside
-/// `selected` whose order or files differ from `before`; "unstacked" for
-/// one that stood behind or before another of the walk's regiments and
-/// now stands beside them.
-pub fn log_made_room(t: f32, groups: &Groups, selected: &[usize], before: &[(Option<Order>, u32)]) {
-    // Each regiment of the lane's stretch along it before the order and
-    // after it, the ordered ones left out.
-    let on_lane = |g: usize| groups.list[g].lane && !selected.contains(&g) && groups.list[g].count > 0;
-    let at = |g: usize, o: Option<Order>| match o {
-        Some(Order::Move(q)) => q,
-        _ => groups.list[g].anchor,
-    };
-    let stretch = |g: usize, (o, files): (Option<Order>, u32)| lane_stretch(&groups.list[g], at(g, o), files);
-    let was_runs: Vec<Option<(f32, f32)>> = (0..groups.list.len()).map(|g| on_lane(g).then(|| stretch(g, before[g]))).collect();
-    let now_runs: Vec<Option<(f32, f32)>> = (0..groups.list.len()).map(|g| on_lane(g).then(|| stretch(g, (groups.list[g].order, groups.list[g].files)))).collect();
-    let team = |g: usize, h: usize| groups.list[g].team == groups.list[h].team;
-    let over = |runs: &[Option<(f32, f32)>], g: usize| {
-        let Some(r) = runs[g] else { return false };
-        runs.iter().enumerate().any(|(h, s)| h != g && team(g, h) && s.is_some_and(|s| near_run(r, s)))
-    };
-    for (g, (gd, was)) in groups.list.iter().zip(before).enumerate() {
-        if selected.contains(&g) || (gd.order, gd.files) == *was {
-            continue;
-        }
-        if let Some(Order::Move(p)) = gd.order {
-            let from = at(g, was.0);
-            // Stood behind or before another regiment, and now beside them.
-            let how = if over(&was_runs, g) && !over(&now_runs, g) { "unstacked" } else { made_room_how(gd, (from, was.1), (p, gd.files)) };
-            log_order(t, g, gd, &format!("line to ({:.1}, {:.1}) facing {:.3} files {}, {how} to make room", p.x, p.y, gd.facing, gd.files));
-        }
-    }
-}
-
-/// How an order changed regiment `gd`'s block on the walk to make room,
-/// from `was` to `now` (its point and files): "slid" when it keeps its
-/// files, "narrowed" when it keeps an end of its block, else "narrowed and
-/// slid".
-fn made_room_how(gd: &GroupData, was: (Vec2, u32), now: (Vec2, u32)) -> &'static str {
-    let (a, b) = (lane_stretch(gd, was.0, was.1), lane_stretch(gd, now.0, now.1));
-    if was.1 == now.1 {
-        "slid"
-    } else if (a.0 - b.0).abs() < 0.01 || (a.1 - b.1).abs() < 0.01 {
-        "narrowed"
-    } else {
-        "narrowed and slid"
-    }
-}
-
-/// The stretch along the lane (`lane_u`) of regiment `gd`'s outer files'
-/// centres, the ranks' shift included, with its block's centre at `at`
-/// and `files` wide.
-fn lane_stretch(gd: &GroupData, at: Vec2, files: u32) -> (f32, f32) {
-    let pitch = crate::formation::lane_pitch(gd.chosen_spacing(), gd.kind).x;
-    let stagger = crate::formation::lane_stagger(gd.chosen_spacing(), gd.kind);
-    let n = (gd.count as u32).max(1);
-    let files = files.clamp(1, n);
-    let half = (files - 1) as f32 * 0.5 * pitch + if n > files { 0.5 * stagger } else { 0.0 };
-    let u = crate::town_layout::lane_u(at.x);
-    (u - half, u + half)
-}
-
-/// Every regiment's order and files, for `log_made_room`.
-pub fn orders_now(groups: &Groups) -> Vec<(Option<Order>, u32)> {
-    groups.list.iter().map(|gd| (gd.order, gd.files)).collect()
-}
-
-/// Lay `picked` regiments along a lane from `a` toward `b` (a click is
-/// `a == b`): each block faces out, its places are the lane's pitch apart
-/// with every other rank shifted half a file (`formation::lane_pitch`,
-/// `lane_stagger`), its files are the fewest its men need in the rows it
-/// stands in and one more for each file's pitch of its share of the drag,
-/// and its run starts at the order's point and goes along the drag; for a
-/// click it starts at the nearer end of the free stretch the click lands
-/// in and goes toward its other end (`click_start`); each regiment after
-/// the first goes on from the one before (`lane_run`). Over its stretch
-/// it takes the rows the team's other regiments there leave free (`lane_runs`):
-/// behind a regiment whose stretch its own meets, at the front where
-/// nobody stands, in front of or behind one that leaves rows free on both
-/// sides as the order's point across the lane is nearer. Where its stretch leaves it no row it
-/// slides along the lane past the regiment that fills them. The regiments
-/// keep their order along the drag, each run after the one before it.
-///
-/// A regiment gets a placement only where its whole run is on the lane
-/// in rows nobody else holds: where the drawn width has no such place it
-/// takes the least width the free rows allow, and where that has none
-/// either it gets no placement and keeps the order it had. Places are
-/// never laid past the lane's ends or over another regiment's.
+/// Lay `picked` regiments on a lane from `a` toward `b` (a click is
+/// `a == b`), each in the walk's free spots (`take_spots`): the first from
+/// the order's point, along the drag or about the click, each one after it
+/// from where the one before it ends along the drag. A spot is free where
+/// none of the team's other regiments on the walk (`walk_taken`) nor one
+/// laid before it in the same order has a spot nearer than two men's
+/// bodies. Nobody else's spots change. A regiment the walk has too few
+/// free spots for gets no placement and keeps the order it had.
 fn lane_layout(groups: &Groups, lane: &Lane, picked: &[usize], a: Vec2, b: Vec2) -> Vec<LinePlacement> {
-    let from = if a == b { LaneFrom::Click } else { LaneFrom::Point };
-    lane_layout_from(groups, lane, picked, a, b, from)
+    let from = if a == b { LaneFrom::Click } else { LaneFrom::Drag };
+    lane_layout_noted(groups, lane, picked, a, b, from, &mut Vec::new())
 }
 
 /// Regiment `g` ordered onto the walk at `from` as a drag that starts
@@ -1069,7 +986,7 @@ pub(crate) fn walk_order_from(groups: &mut Groups, terrain: &Terrain, g: usize, 
     if groups.list[g].count == 0 || groups.list[g].state.is_broken() {
         return false;
     }
-    let layout = lane_layout_from(groups, &lane, &[g], from, from, LaneFrom::Point);
+    let layout = lane_layout_noted(groups, &lane, &[g], from, from, LaneFrom::Drag, &mut Vec::new());
     if layout.is_empty() {
         return false;
     }
@@ -1077,28 +994,18 @@ pub(crate) fn walk_order_from(groups: &mut Groups, terrain: &Terrain, g: usize, 
     true
 }
 
-/// Where the first run of a lane order is laid.
+/// How an order onto the lane lays its first regiment.
 #[derive(Clone, Copy, PartialEq)]
 enum LaneFrom {
     /// From the order's point along the drag.
-    Point,
-    /// From the nearer end of the free stretch the click lands in
-    /// (`click_start`).
+    Drag,
+    /// About the order's point.
     Click,
-    /// About the order's point as its middle: a regiment standing there
-    /// keeps its stretch (`lane_fit`).
-    About,
-}
-
-/// `lane_layout`, its first run laid as `from` says.
-fn lane_layout_from(groups: &Groups, lane: &Lane, picked: &[usize], a: Vec2, b: Vec2, from: LaneFrom) -> Vec<LinePlacement> {
-    lane_layout_noted(groups, lane, picked, a, b, from, &mut Vec::new())
 }
 
 /// Why an order onto the walk at `a` (to `b`; a click is `a == b`) gives
-/// `selected` no room: for each regiment left without a placement, the
-/// room `make_room` measured and what the walk's regiments need of it.
-/// Empty off the walk.
+/// `selected` no placement: for each regiment left without one, its men
+/// and the free spots the walk has for it. Empty off the walk.
 pub fn no_room_why(groups: &Groups, terrain: &Terrain, selected: &[usize], a: Vec2, b: Vec2) -> String {
     let Some(lane) = lane_at(terrain, a).or_else(|| lane_at(terrain, b)) else { return String::new() };
     let picked: Vec<usize> = selected.iter().copied().filter(|&g| groups.list[g].count > 0 && !groups.list[g].state.is_broken()).collect();
@@ -1106,654 +1013,279 @@ pub fn no_room_why(groups: &Groups, terrain: &Terrain, selected: &[usize], a: Ve
         return String::new();
     }
     let mut notes = Vec::new();
-    let from = if a == b { LaneFrom::Click } else { LaneFrom::Point };
+    let from = if a == b { LaneFrom::Click } else { LaneFrom::Drag };
     lane_layout_noted(groups, &lane, &picked, a, b, from, &mut notes);
     notes.join("; ")
 }
 
-/// `lane_layout_from`, with the reason each regiment it leaves without a
-/// placement got none in `notes`.
+/// `lane_layout`, its first regiment laid as `from` says, with the reason
+/// each regiment it leaves without a placement got none in `notes`.
 fn lane_layout_noted(groups: &Groups, lane: &Lane, picked: &[usize], a: Vec2, b: Vec2, from: LaneFrom, notes: &mut Vec<String>) -> Vec<LinePlacement> {
-    use crate::town_layout::{lane_u, lane_x};
-    // Along the walk everything is measured with the drums left out
-    // (town_layout.rs `lane_u`): a run's stretch is its files' stretch, and
-    // its places skip the drums it is laid across.
-    let world_lane = lane;
-    let lane = &Lane { along: (lane_u(lane.along.0), lane_u(lane.along.1)), ..*lane };
-    let mut held = lane_runs(groups, world_lane, groups.list[picked[0]].team, picked);
-    let (mut cursor, dir) = if from == LaneFrom::Click {
-        let gd = &groups.list[picked[0]];
-        click_start(lane, &held, lane_u(a.x), crate::formation::lane_pitch(gd.chosen_spacing(), gd.kind).y)
-    } else {
-        (lane_u(a.x), if b.x >= a.x { 1.0 } else { -1.0 })
-    };
-    let facing = lane.facing();
-    let body = crate::sim::soldier::body_distance();
-    let mut segs: Vec<(usize, f32)> =
-        picked.iter().map(|&g| (g, groups.list[g].centroid.x * dir)).collect();
+    use crate::town_layout::lane_u;
+    let mut taken = SpotsTaken::new(walk_taken(groups, lane, groups.list[picked[0]].team, picked));
+    let dir = if b.x >= a.x { 1.0 } else { -1.0 };
+    let mut segs: Vec<(usize, f32)> = picked.iter().map(|&g| (g, groups.list[g].centroid.x * dir)).collect();
     segs.sort_unstable_by(|x, y| x.1.total_cmp(&y.1));
     let len = (lane_u(b.x) - lane_u(a.x)).abs();
     let total: usize = picked.iter().map(|&g| groups.list[g].count).sum();
-    let mut placements = Vec::with_capacity(segs.len());
-    // The standing regiments narrowed or slid to make room (`make_room`),
-    // and where along the lane the next regiment's order lands.
-    let mut narrowed: Vec<LinePlacement> = Vec::new();
-    let mut at = lane_u(a.x);
+    let mut cursor = lane_u(a.x);
+    let mut placements: Vec<LinePlacement> = Vec::with_capacity(segs.len());
     for (g, _) in segs {
         let gd = &groups.list[g];
         let pitch = crate::formation::lane_pitch(gd.chosen_spacing(), gd.kind);
-        let stagger = crate::formation::lane_stagger(gd.chosen_spacing(), gd.kind);
         let share = len * gd.count as f32 / total as f32;
-        let n = gd.count as u32;
-        let width = |files: u32| (files - 1) as f32 * pitch.x + if n > files { stagger } else { 0.0 } + body;
         // The drag widens the block from its deepest at once: each file's
-        // pitch of drag adds a file to the fewest the free rows allow.
+        // pitch of drag adds a file to the fewest the walk's rows allow.
         let extra = (share / pitch.x).floor() as u32;
-        let shape = RunShape { n, pitch: pitch.y, width: &width };
-        let centred = from == LaneFrom::About && placements.is_empty();
-        let placed = [extra, 0].into_iter().find_map(|extra| lane_run(lane, &held, cursor, centred, a.y, dir, extra, &shape));
-        // No room where the order lands: the regiments along the walk make
-        // room (`make_room`). A regiment that only keeps its stretch
-        // (`About`) moves nobody.
-        let placed = placed.or_else(|| {
-            if from == LaneFrom::About {
-                return None;
+        let placed = if from == LaneFrom::Click && placements.is_empty() {
+            kept_spots(gd, &taken, cursor).map_or_else(|| take_spots(lane, gd, &taken, Take::About(cursor)), Ok)
+        } else {
+            take_spots(lane, gd, &taken, Take::Drag { from: cursor, dir, extra })
+        };
+        match placed {
+            Ok(Placed { walk, run }) => {
+                cursor = if dir > 0.0 { run.1 + LINE_REG_GAP } else { run.0 - LINE_REG_GAP };
+                taken.add(&walk);
+                placements.push(LinePlacement { g, anchor: walk.at, facing: lane.facing(), files: walk.files, lane: true, walk: Some(walk) });
             }
-            let order = MadeRoomFor { g, at, click: from == LaneFrom::Click && placements.is_empty(), dir, across: a.y };
-            make_room(groups, lane, &mut held, &mut narrowed, &order, &shape).map_err(|why| notes.push(why)).ok()
-        });
-        let Some((files, run, front)) = placed else { continue };
-        let ranks = n.div_ceil(files);
-        let anchor = Vec2::new(lane_x((run.0 + run.1) * 0.5), front - (ranks - 1) as f32 * 0.5 * pitch.y);
-        cursor = if dir > 0.0 { run.1 + LINE_REG_GAP } else { run.0 - LINE_REG_GAP };
-        at = cursor;
-        held.push(Held { run, back: front - (ranks - 1) as f32 * pitch.y, front, g: None });
-        placements.push(LinePlacement { g, anchor, facing, files, lane: true });
+            Err((free, men)) => notes.push(format!("g{g} has {men} men and the walk {free} free spots for them")),
+        }
     }
-    placements.extend(narrowed);
     placements
 }
 
-/// Where an order onto the lane lands, for `make_room`: the regiment
-/// ordered, the point along the lane (`lane_u`), whether it is a click
-/// (laid from the nearer end of its stretch) or a drag (laid from the
-/// point along `dir`), and the point across the lane.
-struct MadeRoomFor {
-    g: usize,
-    at: f32,
-    click: bool,
-    dir: f32,
-    across: f32,
+/// The placement of regiment `g` standing or going to `at` on the lane
+/// with no placement of its own (its order ended in a halt there, it was
+/// sent there by a march, not a click, or its spacing changed): a click's
+/// at `at` (`lane_layout`), so a regiment whose spots hold `at` keeps
+/// them. Its anchor, files and spots; None where the walk has too few
+/// free spots for it.
+pub(crate) fn lane_fit(groups: &Groups, lane: &Lane, g: usize, at: Vec2) -> Option<(Vec2, u32, crate::formation::WalkSpots)> {
+    let p = lane_layout_noted(groups, lane, &[g], at, at, LaneFrom::Click, &mut Vec::new()).pop()?;
+    Some((p.anchor, p.files, p.walk?))
 }
 
-/// One block of the row along the lane (`make_room`): runs of `held`
-/// closer than `LINE_REG_GAP` to each other taken as one (a regiment
-/// standing behind or before another in its free rows), their stretch,
-/// their indices into `held`, and whether every one of them may be moved
-/// (`may_make_room`).
-struct RowBlock {
-    lo: f32,
-    hi: f32,
-    members: Vec<usize>,
-    movable: bool,
+/// One regiment's spots laid on the walk by `take_spots`, and its run:
+/// the stretch along the lane (`lane_u`) of its outer spots less and plus
+/// half a body.
+struct Placed {
+    walk: crate::formation::WalkSpots,
+    run: (f32, f32),
 }
 
-/// Whether regiment `gd` may be narrowed or slid along the lane to make
-/// room for another's order (`make_room`): one of the team's regiments
-/// laid on the lane (`GroupData::lane`) as a block facing out, not told to
-/// attack, not fighting, not broken and holding no tower.
-fn may_make_room(gd: &GroupData, lane: &Lane) -> bool {
-    gd.lane
-        && gd.shape == FormShape::Rect
-        && gd.garrison.is_none()
-        && !gd.engaged
-        && !gd.state.is_broken()
-        && !matches!(gd.order, Some(Order::Attack(_)))
-        && (gd.facing - lane.facing()).abs() < 1e-3
+/// How an order lays one regiment's spots on the walk (`take_spots`).
+#[derive(Clone, Copy)]
+enum Take {
+    /// A drag from `from` (the lane's measure, `lane_u`) along `dir`, its
+    /// block `extra` files wider than the walk's full depth needs.
+    Drag { from: f32, dir: f32, extra: u32 },
+    /// A click: about the point (the lane's measure) at the walk's full
+    /// depth.
+    About(f32),
 }
 
-/// A regiment the lane has no room for where its order lands, given room
-/// by the team's regiments along the lane. The row is the blocks of
-/// `held` from one end of the lane to the other (`RowBlock`); the order
-/// lands in the free stretch between two of them, or a block and the
-/// lane's end, that `order.at` is in; an order on a block lands beside it,
-/// on the side whose room changes the fewest regiments by the least, the
-/// side nearer the point where both change the same. When that
-/// stretch is shorter than the regiment at its fewest files (the lane's
-/// full depth of ranks), it is widened by the blocks on each side of it up
-/// to the nearest one that may not move (`may_make_room`) or the lane's
-/// end, which bound it (`room_at`). None of them is changed, and the
-/// reason is returned for the log, when no stretch the order lands in can
-/// be made long enough. Each regiment changed gets a placement in
-/// `narrowed` and its new run in `held`.
-fn make_room(groups: &Groups, lane: &Lane, held: &mut Vec<Held>, narrowed: &mut Vec<LinePlacement>, order: &MadeRoomFor, shape: &RunShape) -> Result<(u32, (f32, f32), f32), String> {
-    let deepest = rows_between(lane.across.1, lane.across.0, shape.pitch);
-    if deepest == 0 {
-        return Err(format!("g{} has no rank on the walk", order.g));
-    }
-    let need = (shape.width)(shape.n.div_ceil(deepest));
-    // Every regiment's files, those this order already changed as it
-    // changed them.
-    let files: Vec<u32> = (0..groups.list.len())
-        .map(|g| narrowed.iter().find(|q| q.g == g).map_or_else(|| groups.list[g].files.min(groups.list[g].count as u32), |q| q.files))
-        .collect();
-    let mut by_start: Vec<usize> = (0..held.len()).collect();
-    by_start.sort_unstable_by(|&i, &j| held[i].run.0.total_cmp(&held[j].run.0));
-    let mut row: Vec<RowBlock> = Vec::new();
-    for i in by_start {
-        let h = held[i];
-        let movable = h.g.is_some_and(|g| may_make_room(&groups.list[g], lane));
-        match row.last_mut() {
-            Some(b) if near_run(h.run, (b.lo, b.hi)) => {
-                b.hi = b.hi.max(h.run.1);
-                b.members.push(i);
-                b.movable &= movable;
-            }
-            _ => row.push(RowBlock { lo: h.run.0, hi: h.run.1, members: vec![i], movable }),
-        }
-    }
-    let p = order.at;
-    let slots: Vec<usize> = match row.iter().position(|b| p > b.lo - LINE_REG_GAP && p < b.hi + LINE_REG_GAP) {
-        None => vec![row.iter().take_while(|b| b.hi + LINE_REG_GAP <= p).count()],
-        Some(k) if p - row[k].lo <= row[k].hi - p => vec![k, k + 1],
-        Some(k) => vec![k + 1, k],
-    };
-    // Of the stretches the order lands in that can be made long enough,
-    // the one that changes the fewest regiments, then moves their blocks'
-    // ends the least, then the one nearer the point.
-    let mut why = Vec::new();
-    let mut best: Option<(usize, f32, Room)> = None;
-    for k in slots {
-        match room_at(groups, lane, held, &row, &files, k, need, order, shape) {
-            Ok(made) => {
-                let moved: f32 = held.iter().zip(&made.0).map(|(a, b)| (a.run.0 - b.run.0).abs().max((a.run.1 - b.run.1).abs())).sum();
-                let changed = made.1.len();
-                if best.as_ref().is_none_or(|b| changed < b.0 || (changed == b.0 && moved < b.1 - 1e-3)) {
-                    best = Some((changed, moved, made));
-                }
-            }
-            Err(e) => why.push(e),
-        }
-    }
-    let Some((_, _, (trial, made, placed))) = best else { return Err(why.join(", or ")) };
-    *held = trial;
-    for place in made {
-        narrowed.retain(|q| q.g != place.g);
-        narrowed.push(place);
-    }
-    Ok(placed)
-}
-
-/// One block that may move for `room_at`: its index in the row, the way
-/// the stretch is from it (+1: east of it), how far its near end is from
-/// the order's point, the free walk beyond it (to the next block outward
-/// less `LINE_REG_GAP`, or to the bound), and its regiment narrowed to its
-/// fewest files with the walk that frees, for a lone regiment wider than
-/// that. For a stack (a block of several regiments): the walk freed at its
-/// end nearer the stretch by narrowing the one regiment whose block alone
-/// reaches that end in the rows it has (`narrow`), that regiment, and the
-/// walk freed by laying its regiments side by side at their fewest files
-/// (`unstack`).
-struct Giver {
-    j: usize,
-    toward: f32,
-    dist: f32,
-    beyond: f32,
-    narrows: f32,
-    inrow: f32,
-    inrow_m: Option<usize>,
-    unstacks: f32,
-}
-
-/// The width along the lane of regiment `gd`'s block `files` wide, as
-/// `lane_layout` measures a run: its outer files' centres, the ranks'
-/// shift and a body.
-fn lane_width(gd: &GroupData, files: u32) -> f32 {
-    let pitch = crate::formation::lane_pitch(gd.chosen_spacing(), gd.kind).x;
-    let stagger = crate::formation::lane_stagger(gd.chosen_spacing(), gd.kind);
-    let n = gd.count as u32;
-    (files.max(1) - 1) as f32 * pitch + if n > files { stagger } else { 0.0 } + crate::sim::soldier::body_distance()
-}
-
-/// Regiment `gd`'s fewest files on the lane: its men in the lane's full
-/// depth of ranks.
-fn lane_fewest(gd: &GroupData, lane: &Lane) -> u32 {
-    let pitch = crate::formation::lane_pitch(gd.chosen_spacing(), gd.kind).y;
-    (gd.count as u32).div_ceil(rows_between(lane.across.1, lane.across.0, pitch).max(1))
-}
-
-/// The regiments of a stack (`members`, indices into `held`: regiments
-/// standing behind or before each other in their free rows) laid side by
-/// side along the lane, each alone across the lane's full depth, in the
-/// order their middles stand along it, from the stack's end away from the
-/// room to be made (`toward`: +1, the room is east of the stack),
-/// `LINE_REG_GAP` apart, no longer than `most` in all: each at its files,
-/// the one nearest the room narrowed first, only as far as needed and
-/// down to its fewest files (`lane_fewest`), then the next. Each block is
-/// laid as a drag from its end gives it (`lane_run`). Equal middles keep
-/// the stack's order. Returns each regiment's index in `held`, its run and
-/// its placement; None where they are longer than `most` at their fewest
-/// files, a regiment may not move (`may_make_room`) or a block is not laid
-/// where it goes.
-#[allow(clippy::type_complexity)]
-fn unstack(groups: &Groups, lane: &Lane, held: &[Held], members: &[usize], toward: f32, most: f32, files: &[u32]) -> Option<Vec<(usize, Held, LinePlacement)>> {
-    let mid = |m: usize| 0.5 * (held[m].run.0 + held[m].run.1) * toward;
-    let mut order = members.to_vec();
-    order.sort_by(|&a, &b| mid(a).total_cmp(&mid(b)));
-    // Each regiment's index in `held`, its number, its fewest files and
-    // the files it is laid at.
-    let mut parts: Vec<(usize, usize, u32, u32)> = Vec::with_capacity(order.len());
-    for &m in &order {
-        let g = held[m].g?;
-        let gd = &groups.list[g];
-        if !may_make_room(gd, lane) {
-            return None;
-        }
-        let fewest = lane_fewest(gd, lane);
-        parts.push((m, g, fewest, files[g].max(fewest)));
-    }
-    let width = |g: usize, f: u32| lane_width(&groups.list[g], f);
-    let total = |parts: &[(usize, usize, u32, u32)]| parts.iter().map(|p| width(p.1, p.3)).sum::<f32>() + (parts.len() - 1) as f32 * LINE_REG_GAP;
-    for i in (0..parts.len()).rev() {
-        let over = total(&parts) - most;
-        if over <= 0.0 {
-            break;
-        }
-        let (_, g, fewest, f) = parts[i];
-        let now = width(g, f);
-        parts[i].3 = (fewest..f).rev().find(|&k| now - width(g, k) >= over).unwrap_or(fewest);
-    }
-    if total(&parts) > most + 1e-3 {
+/// The spots regiment `gd` holds on the walk, where a click at `c` (the
+/// lane's measure) falls on its own stretch and every one of them is
+/// still free (`SpotsTaken`): a regiment clicked again on itself keeps
+/// them. None for a regiment with no spots or spots laid at another
+/// spacing.
+fn kept_spots(gd: &GroupData, taken: &SpotsTaken, c: f32) -> Option<Placed> {
+    let w = gd.walk.as_ref()?;
+    if w.spacing != gd.chosen_spacing() || w.offs.is_empty() {
         return None;
     }
-    let mut laid: Vec<Held> = held.iter().enumerate().filter(|(i, _)| !members.contains(i)).map(|(_, h)| *h).collect();
-    let lo = members.iter().map(|&m| held[m].run.0).fold(f32::INFINITY, f32::min);
-    let hi = members.iter().map(|&m| held[m].run.1).fold(f32::NEG_INFINITY, f32::max);
-    let mut cursor = if toward > 0.0 { lo } else { hi };
-    let mut out = Vec::with_capacity(parts.len());
-    for &(m, g, fewest, f) in &parts {
-        let gd = &groups.list[g];
-        let pitch = crate::formation::lane_pitch(gd.chosen_spacing(), gd.kind);
-        let w = |files: u32| lane_width(gd, files);
-        let shape = RunShape { n: gd.count as u32, pitch: pitch.y, width: &w };
-        let (got, run, front) = lane_run(lane, &laid, cursor, false, held[m].front, toward, f - fewest, &shape)?;
-        let start = if toward > 0.0 { run.0 } else { run.1 };
-        if got != f || (start - cursor).abs() > 0.01 {
-            return None;
-        }
-        let ranks = (gd.count as u32).div_ceil(got);
-        let h = Held { run, back: front - (ranks - 1) as f32 * pitch.y, front, g: Some(g) };
-        let anchor = Vec2::new(crate::town_layout::lane_x((run.0 + run.1) * 0.5), front - (ranks - 1) as f32 * 0.5 * pitch.y);
-        laid.push(h);
-        out.push((m, h, LinePlacement { g, anchor, facing: lane.facing(), files: got, lane: true }));
-        cursor = if toward > 0.0 { run.1 + LINE_REG_GAP } else { run.0 - LINE_REG_GAP };
-    }
-    Some(out)
-}
-
-/// Room made on the lane (`room_at`): every run, the placements of the
-/// regiments changed, and the ordered regiment's files, run and front.
-type Room = (Vec<Held>, Vec<LinePlacement>, (u32, (f32, f32), f32));
-
-/// `make_room` in the free stretch between row blocks `k - 1` and `k`
-/// (`k == 0`: from the lane's start; `k == row.len()`: to its end). The
-/// blocks that may move on each side of it, outward to the first that may
-/// not or to the lane's end, are taken nearest the order's point first
-/// until what they can give covers the stretch's shortfall: each lone
-/// regiment wider than its fewest files can be narrowed to them, and each
-/// block slid over the free walk beyond it. Of those taken, the regiments
-/// wider than their fewest files are narrowed first, nearest first and
-/// only as far as needed, keeping the end of the block away from the
-/// stretch (`narrow`); then the blocks are slid away from the stretch,
-/// nearest first and only as far as needed, keeping their order along the
-/// lane, their files and their rows. A block nearer the stretch than a
-/// narrowed regiment slides into the walk it frees. The regiment then
-/// stands in the stretch at its fewest files: a click's from the
-/// stretch's end nearer the click, a drag's from its point along the drag,
-/// moved inside the stretch. Returns the new runs, the placements of the
-/// regiments changed and the ordered regiment's run; or the room between
-/// the bounds and what the blocks between them and the ordered regiment
-/// need of it at their fewest files.
-///
-/// Where every block taken so gives too little, the stacks (blocks of
-/// several regiments standing behind or before each other in their free
-/// rows) give the rest, nearest first, each only as far as needed and
-/// keeping its end away from the stretch: where narrowing in its rows the
-/// one regiment whose block alone reaches its end nearer the stretch is
-/// enough (`narrow`), that one is narrowed; else its regiments are laid
-/// side by side (`unstack`). The arithmetic counts each stack at the
-/// least of the two.
-#[allow(clippy::too_many_arguments)]
-fn room_at(groups: &Groups, lane: &Lane, held: &[Held], row: &[RowBlock], files: &[u32], k: usize, need: f32, order: &MadeRoomFor, shape: &RunShape) -> Result<Room, String> {
-    let gap = LINE_REG_GAP;
-    let west_fixed = (0..k).rev().find(|&j| !row[j].movable);
-    let east_fixed = (k..row.len()).find(|&j| !row[j].movable);
-    // The blocks that may move, outward from the stretch, and the bound
-    // beyond them on each side.
-    let west: Vec<usize> = (west_fixed.map_or(0, |j| j + 1)..k).rev().collect();
-    let east: Vec<usize> = (k..east_fixed.unwrap_or(row.len())).collect();
-    let west_bound = west_fixed.map_or(lane.along.0, |j| row[j].hi + gap);
-    let east_bound = east_fixed.map_or(lane.along.1, |j| row[j].lo - gap);
-    let lo = west.first().map_or(west_bound, |&j| row[j].hi + gap);
-    let hi = east.first().map_or(east_bound, |&j| row[j].lo - gap);
-    let p = order.at;
-    let narrowest = |j: usize, toward: f32| {
-        let [m] = row[j].members[..] else { return None };
-        let g = held[m].g?;
-        narrow(groups, lane, held, m, toward, f32::INFINITY, files[g]).map(|(h, _)| (held[m].run.1 - held[m].run.0) - (h.run.1 - h.run.0))
-    };
-    // What a stack can give at its end nearer the stretch (`toward`: +1,
-    // the stretch is east of it): the walk freed by narrowing in its rows
-    // the one regiment whose block alone reaches that end until it stands
-    // within the stretch of the others behind or before it, as a run laid
-    // in their free rows stands (`lane_run`), and that regiment; and the
-    // walk freed by laying its regiments side by side at their fewest
-    // files (`unstack`).
-    let stack_gives = |j: usize, toward: f32| -> (f32, Option<usize>, f32) {
-        let members = &row[j].members;
-        if members.len() < 2 {
-            return (0.0, None, 0.0);
-        }
-        let near = |run: (f32, f32)| if toward > 0.0 { run.1 } else { -run.0 };
-        let m = members.iter().copied().max_by(|&a, &b| near(held[a].run).total_cmp(&near(held[b].run))).unwrap_or(members[0]);
-        let next = members.iter().filter(|&&o| o != m).map(|&o| near(held[o].run)).fold(f32::NEG_INFINITY, f32::max);
-        let inrow = held[m]
-            .g
-            .and_then(|g| narrow(groups, lane, held, m, toward, f32::INFINITY, files[g]))
-            .map_or(0.0, |(h, _)| near(held[m].run) - near(h.run).max(next));
-        let side_by_side: f32 = members.iter().filter_map(|&o| held[o].g).map(|g| lane_width(&groups.list[g], lane_fewest(&groups.list[g], lane))).sum::<f32>() + (members.len() - 1) as f32 * gap;
-        (inrow.max(0.0), Some(m), (row[j].hi - row[j].lo - side_by_side).max(0.0))
-    };
-    let mut givers: Vec<Giver> = Vec::new();
-    for (t, &j) in west.iter().enumerate() {
-        let beyond = west.get(t + 1).map_or(row[j].lo - west_bound, |&n| row[j].lo - gap - row[n].hi);
-        let (inrow, inrow_m, unstacks) = stack_gives(j, 1.0);
-        givers.push(Giver { j, toward: 1.0, dist: p - row[j].hi, beyond: beyond.max(0.0), narrows: narrowest(j, 1.0).unwrap_or(0.0), inrow, inrow_m, unstacks });
-    }
-    for (t, &j) in east.iter().enumerate() {
-        let beyond = east.get(t + 1).map_or(east_bound - row[j].hi, |&n| row[n].lo - gap - row[j].hi);
-        let (inrow, inrow_m, unstacks) = stack_gives(j, -1.0);
-        givers.push(Giver { j, toward: -1.0, dist: row[j].lo - p, beyond: beyond.max(0.0), narrows: narrowest(j, -1.0).unwrap_or(0.0), inrow, inrow_m, unstacks });
-    }
-    givers.sort_by(|x, y| x.dist.total_cmp(&y.dist));
-    // The arithmetic: the room between the bounds and the blocks in it,
-    // the ordered regiment among them, at their fewest files with a gap
-    // between each two; a stack that gives more laid side by side than in
-    // its rows, as its regiments side by side.
-    let name = |j: usize| {
-        let gs: Vec<String> = row[j].members.iter().map(|&m| held[m].g.map_or("the order's run".to_string(), |g| format!("g{g}"))).collect();
-        if gs.len() > 1 { format!("{} stacked", gs.join("+")) } else { gs.join("+") }
-    };
-    let giver = |j: usize| givers.iter().find(|x| x.j == j);
-    let side_by_side = |j: usize| giver(j).is_some_and(|x| x.unstacks > x.inrow);
-    let fewest_of = |j: usize| {
-        let w = row[j].hi - row[j].lo;
-        w - giver(j).map_or(0.0, |x| x.narrows + x.inrow.max(x.unstacks))
-    };
-    let term = |j: usize| {
-        if !side_by_side(j) {
-            return format!("{} {:.2}", name(j), fewest_of(j));
-        }
-        let mut ms = row[j].members.clone();
-        ms.sort_by(|&a, &b| (held[a].run.0 + held[a].run.1).total_cmp(&(held[b].run.0 + held[b].run.1)));
-        let gs: Vec<String> = ms.iter().filter_map(|&m| held[m].g).map(|g| format!("g{g} {:.2}", lane_width(&groups.list[g], lane_fewest(&groups.list[g], lane)))).collect();
-        gs.join(" + ")
-    };
-    let bound = |fixed: Option<usize>, end: &str| fixed.map_or(end.to_string(), |j| format!("{} (may not move)", name(j)));
-    let mut terms: Vec<String> = west.iter().rev().map(|&j| term(j)).collect();
-    terms.push(format!("g{} {:.2}", order.g, need));
-    terms.extend(east.iter().map(|&j| term(j)));
-    let gaps = west.len() + east.len() + west.iter().chain(&east).filter(|&&j| side_by_side(j)).map(|&j| row[j].members.len() - 1).sum::<usize>();
-    let sum: f32 = west.iter().chain(&east).map(|&j| fewest_of(j)).sum::<f32>() + need + (west.len() + east.len()) as f32 * gap;
-    let room = east_bound - west_bound;
-    let arithmetic = format!(
-        "between {} and {}, {room:.2} m: {} + {gaps} {} of {gap:.0} = {sum:.2} m {} {room:.2}",
-        bound(west_fixed, "the walk's west end"),
-        bound(east_fixed, "the walk's east end"),
-        terms.join(" + "),
-        if gaps == 1 { "gap" } else { "gaps" },
-        if sum <= room { "<=" } else { ">" },
-    );
-    let mut trial = held.to_vec();
-    let mut made: Vec<LinePlacement> = Vec::new();
-    let (mut lo2, mut hi2) = (lo, hi);
-    let short = need - (hi - lo);
-    if short > 0.0 {
-        // A thousandth of a metre over: the stretch then holds the run with
-        // the gap on both sides whole.
-        let short = short + 1e-3;
-        let mut taken = 0;
-        let mut can = 0.0;
-        while can < short && taken < givers.len() {
-            can += givers[taken].narrows + givers[taken].beyond;
-            taken += 1;
-        }
-        // Still short with every regiment narrowed and every block slid:
-        // the stacks give the rest.
-        let stacked: f32 = if can < short - 2e-3 { givers.iter().map(|x| x.inrow.max(x.unstacks)).sum() } else { 0.0 };
-        if can + stacked < short - 2e-3 {
-            return Err(format!("{arithmetic}, {:.2} of {short:.2} m to be made", can + stacked));
-        }
-        let mut left = short;
-        let (mut west_d, mut east_d) = (0.0f32, 0.0f32);
-        for x in givers[..taken].iter().filter(|x| x.narrows > 0.0) {
-            if left <= 0.0 {
-                break;
-            }
-            let m = row[x.j].members[0];
-            let Some(g) = trial[m].g else { continue };
-            let Some((h, place)) = narrow(groups, lane, &trial, m, x.toward, left, files[g]) else { continue };
-            let gave = (trial[m].run.1 - trial[m].run.0) - (h.run.1 - h.run.0);
-            trial[m] = h;
-            made.push(place);
-            left -= gave;
-            *(if x.toward > 0.0 { &mut west_d } else { &mut east_d }) += gave;
-        }
-        for x in &givers[..taken] {
-            if left <= 0.0 {
-                break;
-            }
-            let slide = left.min(x.beyond);
-            left -= slide;
-            *(if x.toward > 0.0 { &mut west_d } else { &mut east_d }) += slide;
-        }
-        let span = |trial: &[Held], j: usize| {
-            row[j].members.iter().fold((f32::INFINITY, f32::NEG_INFINITY), |s, &m| (s.0.min(trial[m].run.0), s.1.max(trial[m].run.1)))
-        };
-        // The stacks, nearest first, each as far as needed, keeping its
-        // end away from the stretch: the one regiment reaching its near end
-        // narrowed in its rows where that is enough, as far as it must to
-        // stand within the others' stretch, else its regiments laid side by
-        // side (`unstack`).
-        if stacked > 0.0 {
-            for x in givers.iter().filter(|x| x.inrow.max(x.unstacks) > 0.0) {
-                if left <= 0.0 {
-                    break;
-                }
-                let near = |s: (f32, f32)| if x.toward > 0.0 { s.1 } else { -s.0 };
-                let was = span(&trial, x.j);
-                let in_rows = x.inrow >= left || x.inrow >= x.unstacks;
-                if let (true, Some(m)) = (in_rows, x.inrow_m) {
-                    let Some(g) = trial[m].g else { continue };
-                    let Some((h, place)) = narrow(groups, lane, &trial, m, x.toward, left.max(x.inrow), files[g]) else { continue };
-                    trial[m] = h;
-                    made.push(place);
-                } else {
-                    let most = (was.1 - was.0 - left).max(was.1 - was.0 - x.unstacks);
-                    let Some(laid) = unstack(groups, lane, &trial, &row[x.j].members, x.toward, most, files) else {
-                        return Err(format!("{arithmetic}, {} not laid side by side", name(x.j)));
-                    };
-                    for (m, h, place) in laid {
-                        trial[m] = h;
-                        made.push(place);
-                    }
-                }
-                let gave = near(was) - near(span(&trial, x.j));
-                left -= gave;
-                *(if x.toward > 0.0 { &mut west_d } else { &mut east_d }) += gave;
-            }
-        }
-        // Each block pushed only as far as the one nearer the stretch
-        // needs, so a block beyond free walk stays.
-        let mut shifted: Vec<(usize, f32)> = Vec::new();
-        let mut edge = lo - west_d;
-        for &j in &west {
-            let (blo, bhi) = span(&trial, j);
-            let to = bhi.min(edge - gap);
-            if to >= bhi - 1e-6 {
-                break;
-            }
-            shifted.extend(row[j].members.iter().map(|&m| (m, to - bhi)));
-            edge = blo + (to - bhi);
-        }
-        let mut edge = hi + east_d;
-        for &j in &east {
-            let (blo, bhi) = span(&trial, j);
-            let to = blo.max(edge + gap);
-            if to <= blo + 1e-6 {
-                break;
-            }
-            shifted.extend(row[j].members.iter().map(|&m| (m, to - blo)));
-            edge = bhi + (to - blo);
-        }
-        for &(m, d) in &shifted {
-            trial[m].run = (trial[m].run.0 + d, trial[m].run.1 + d);
-            let Some(g) = trial[m].g else { continue };
-            let h = trial[m];
-            let anchor = Vec2::new(crate::town_layout::lane_x((h.run.0 + h.run.1) * 0.5), (h.back + h.front) * 0.5);
-            match made.iter_mut().find(|q| q.g == g) {
-                Some(q) => q.anchor = anchor,
-                None => made.push(LinePlacement { g, anchor, facing: lane.facing(), files: files[g], lane: true }),
-            }
-        }
-        let past = |m: usize| trial[m].run.0 < lane.along.0 - 1e-3 || trial[m].run.1 > lane.along.1 + 1e-3;
-        if shifted.iter().any(|&(m, _)| past(m)) {
-            return Err(format!("{arithmetic}, a block slid past the walk's end"));
-        }
-        lo2 = west.first().map_or(west_bound, |&j| span(&trial, j).1 + gap);
-        hi2 = east.first().map_or(east_bound, |&j| span(&trial, j).0 - gap);
-        if hi2 - lo2 < need - 1e-3 {
-            return Err(format!("{arithmetic}, {:.2} m made of {need:.2}", hi2 - lo2));
-        }
-    }
-    let (start, dir) = if order.click {
-        if (p - lo2).abs() <= (hi2 - p).abs() { (lo2, 1.0) } else { (hi2, -1.0) }
-    } else if order.dir > 0.0 {
-        (p.clamp(lo2, (hi2 - need).max(lo2)), 1.0)
-    } else {
-        (p.clamp((lo2 + need).min(hi2), hi2), -1.0)
-    };
-    let placed = lane_run(lane, &trial, start, false, order.across, dir, 0, shape).filter(|placed| placed.1 .0 >= lo2 - 1e-3 && placed.1 .1 <= hi2 + 1e-3);
-    let Some(placed) = placed else {
-        return Err(format!("{arithmetic}, no run laid in the {:.2} m made", hi2 - lo2));
-    };
-    Ok((trial, made, placed))
-}
-
-/// The regiment of `held[i]`, `files` wide, narrowed so the free walk on
-/// its side `toward` (+1: east of it) grows by `short`, or as far as its
-/// fewest files allow: its block from its far end toward that side as a
-/// drag from there gives it (`lane_run`), at the most files that still
-/// free `short`. None where it may not be narrowed (`may_make_room`),
-/// stands at its fewest files already, or would not keep its far end.
-fn narrow(groups: &Groups, lane: &Lane, held: &[Held], i: usize, toward: f32, short: f32, files: u32) -> Option<(Held, LinePlacement)> {
-    let h = held[i];
-    let g = h.g?;
-    let gd = &groups.list[g];
-    if !may_make_room(gd, lane) {
+    let half = 0.5 * crate::sim::soldier::body_distance();
+    let (lo, hi) = w.stretch();
+    if c < lo - half || c > hi + half || !w.offs.iter().all(|&o| taken.free(w.at + o)) {
         return None;
     }
-    let others: Vec<Held> = held.iter().enumerate().filter(|&(j, _)| j != i).map(|(_, h)| *h).collect();
-    let pitch = crate::formation::lane_pitch(gd.chosen_spacing(), gd.kind);
-    let stagger = crate::formation::lane_stagger(gd.chosen_spacing(), gd.kind);
+    Some(Placed { walk: w.clone(), run: (lo - half, hi + half) })
+}
+
+/// The spots of `gd`'s men on the walk for an order `how`. The block an
+/// empty walk gives the order comes first: a drag's from its point along
+/// the drag at the walk's full depth of rows and `extra` files more, a
+/// click's about its point at full depth, kept inside the walk's ends
+/// (`block_run`), its last rank as `slot_offsets` lays it. Where all its
+/// spots are free (no other regiment's spot nearer than two men's bodies,
+/// `SpotsTaken`), it takes them. Otherwise it takes the free spots of
+/// that block's grid (its files' pitch, its rows from the walk's front,
+/// every other row shifted half a file) over the block's stretch, the front
+/// row first, then the next row back, and each row's from the middle of
+/// the stretch outward. With fewer free spots there than men, the stretch
+/// widens outward from both its ends, a file at a time on each side whose
+/// next file has a free spot, so the spots join up; where neither side's
+/// has one, to the nearest file with a free spot on either side, past
+/// another regiment's full block. Returns its spots, laid about the
+/// middle of their stretch and rows, in the order taken; or, where the
+/// whole walk has fewer free spots than men, the free spots and the men.
+fn take_spots(lane: &Lane, gd: &GroupData, taken: &SpotsTaken, how: Take) -> Result<Placed, (usize, usize)> {
+    use crate::formation::{WalkSpots, lane_home};
+    use crate::town_layout::{lane_u, lane_x};
+    let ul = Lane { along: (lane_u(lane.along.0), lane_u(lane.along.1)), ..*lane };
+    let spacing = gd.chosen_spacing();
+    let pitch = crate::formation::lane_pitch(spacing, gd.kind);
+    let stagger = crate::formation::lane_stagger(spacing, gd.kind);
     let body = crate::sim::soldier::body_distance();
     let n = gd.count as u32;
+    let rows = rows_between(ul.across.1, ul.across.0, pitch.y);
+    if n == 0 || rows == 0 {
+        return Err((0, n as usize));
+    }
     let width = |files: u32| (files - 1) as f32 * pitch.x + if n > files { stagger } else { 0.0 } + body;
     let shape = RunShape { n, pitch: pitch.y, width: &width };
-    let far = if toward > 0.0 { h.run.0 } else { h.run.1 };
-    let keeps = |run: (f32, f32)| (if toward > 0.0 { run.0 } else { run.1 } - far).abs() < 0.01;
-    let (fewest, run, _) = lane_run(lane, &others, far, false, h.front, toward, 0, &shape)?;
-    if files <= fewest || !keeps(run) {
-        return None;
-    }
-    let now = h.run.1 - h.run.0;
-    let to = (fewest..files).rev().find(|&f| now - width(f) >= short).unwrap_or(fewest);
-    let (files, run, front) = lane_run(lane, &others, far, false, h.front, toward, to - fewest, &shape)?;
-    if files != to || !keeps(run) {
-        return None;
-    }
+    let block = match how {
+        Take::Drag { from, dir, extra } => [extra, 0].into_iter().find_map(|e| block_run(&ul, from, false, dir, e, &shape)),
+        Take::About(c) => block_run(&ul, c, true, 1.0, 0, &shape),
+    };
+    // A regiment longer than the walk at its full depth has the grid of the
+    // longest block the walk holds, for the count of its free spots.
+    let (files, run, front) = match block {
+        Some(b) => b,
+        None => {
+            let most = ((ul.along.1 - ul.along.0 - body - stagger) / pitch.x).floor().max(0.0) as u32 + 1;
+            (most, (ul.along.0, ul.along.0 + width(most)), ul.across.1)
+        }
+    };
     let ranks = n.div_ceil(files);
-    let anchor = Vec2::new(crate::town_layout::lane_x((run.0 + run.1) * 0.5), front - (ranks - 1) as f32 * 0.5 * pitch.y);
-    let held = Held { run, back: front - (ranks - 1) as f32 * pitch.y, front, g: Some(g) };
-    Some((held, LinePlacement { g, anchor, facing: lane.facing(), files, lane: true }))
-}
-
-/// The lane placement of regiment `g` standing or going to `at` on the
-/// lane with no placement of its own (its order ended in a halt there, or
-/// it was sent there by a march, not a click): a click's block
-/// (`lane_layout`) laid about `at` as its middle, so a regiment standing
-/// there keeps its stretch; its anchor and files, so its ranks stand in
-/// the walk's free rows. None where the lane has no room for it.
-pub(crate) fn lane_fit(groups: &Groups, lane: &Lane, g: usize, at: Vec2) -> Option<(Vec2, u32)> {
-    lane_layout_from(groups, lane, &[g], at, at, LaneFrom::About).first().map(|p| (p.anchor, p.files))
-}
-
-/// Where a click at `c` along the lane lays its first run, and which way
-/// the runs go from there (+1 or -1 along the lane): from the end nearer
-/// `c` of the free stretch `c` lands in, toward its other end. A free
-/// stretch is the lane between its ends and the regiments of `held` whose
-/// stretch leaves no row free at the rank pitch `pitch` (`free_rows`),
-/// `LINE_REG_GAP` clear of them. Over regiments that leave rows free the
-/// stretch is the one they cover, so the run stands in their free rows
-/// (`lane_run`). A click on a regiment that leaves no row free starts at
-/// the click, and the run slides past that regiment (`lane_run`).
-fn click_start(lane: &Lane, held: &[Held], c: f32, pitch: f32) -> (f32, f32) {
-    let full = |h: &Held| free_rows(lane, std::slice::from_ref(h), h.run, pitch).is_empty();
-    let (mut lo, mut hi) = lane.along;
-    let mut over: Option<(f32, f32)> = None;
-    for h in held {
-        if !full(h) {
-            if (h.run.0..=h.run.1).contains(&c) {
-                over = Some(over.map_or(h.run, |s| (s.0.min(h.run.0), s.1.max(h.run.1))));
+    let anchor = Vec2::new(lane_x((run.0 + run.1) * 0.5), front - (ranks - 1) as f32 * 0.5 * pitch.y);
+    let fwd = facing_dir(lane.facing());
+    let right = Vec2::new(fwd.y, -fwd.x);
+    let ua = lane_u(anchor.x);
+    let full = (files - 1) as f32 / 2.0;
+    let half_depth = (ranks - 1) as f32 / 2.0;
+    // Each row's shift along the walk, as `slot_offsets` lays the block:
+    // every other rank half a file over, none in a block of one rank, whose
+    // grid has its next row back half a file over from it.
+    let staggered = ranks > 1;
+    let shift = |r: u32| match (staggered, r % 2 == 1) {
+        (true, true) => 0.5 * stagger,
+        (true, false) => -0.5 * stagger,
+        (false, true) => stagger,
+        (false, false) => 0.0,
+    };
+    // The lane's measure of file 0's middle: every row's spots a quarter of
+    // a file either side of their file's middle.
+    let file_u0 = ua - full * pitch.x + if staggered { 0.0 } else { 0.5 * stagger };
+    if block.is_some() {
+        let slots = slot_offsets(n as usize, files as usize, pitch, stagger);
+        let offs: Vec<Vec2> = slots.iter().map(|s| lane_home(anchor, right, fwd, *s)).collect();
+        if offs.iter().all(|&o| taken.free(anchor + o)) {
+            // In the order taken: rank by rank, each from its middle out.
+            let mut order: Vec<usize> = Vec::with_capacity(offs.len());
+            for r in 0..ranks {
+                let mut idx: Vec<usize> = ((r * files) as usize..((r + 1) * files).min(n) as usize).collect();
+                let row_shift = if staggered { shift(r) } else { 0.0 };
+                let mid = |k: usize| (slots[k].x - row_shift).abs();
+                idx.sort_by(|&a, &b| mid(a).total_cmp(&mid(b)).then(slots[a].x.total_cmp(&slots[b].x)));
+                order.extend(idx);
             }
+            let offs = order.into_iter().map(|k| offs[k]).collect();
+            return Ok(Placed { walk: WalkSpots::new(anchor, offs, file_u0, spacing, gd.kind), run });
+        }
+    }
+    // The grid: file c of row r, the block's first file 0.
+    let slot = |c: i32, r: u32| Vec2::new((c as f32 - full) * pitch.x + shift(r), (half_depth - r as f32) * pitch.y);
+    let u_of = |c: i32, r: u32| ua + slot(c, r).x;
+    let (lo_ok, hi_ok) = (ul.along.0 + 0.5 * body - 0.01, ul.along.1 - 0.5 * body + 0.01);
+    let cmin = ((lo_ok - ua) / pitch.x + full).floor() as i32 - 2;
+    let cmax = ((hi_ok - ua) / pitch.x + full).ceil() as i32 + 2;
+    let cols = (cmax - cmin + 1) as usize;
+    let col = |c: i32| (c - cmin) as usize;
+    let nr = rows as usize;
+    // Which of each file's rows is free.
+    let mut free = vec![false; cols * nr];
+    let mut col_free = vec![0u32; cols];
+    for c in cmin..=cmax {
+        for r in 0..rows {
+            let u = u_of(c, r);
+            if u >= lo_ok && u <= hi_ok && taken.free(anchor + lane_home(anchor, right, fwd, slot(c, r))) {
+                free[col(c) * nr + r as usize] = true;
+                col_free[col(c)] += 1;
+            }
+        }
+    }
+    let all: u32 = col_free.iter().sum();
+    if all < n {
+        return Err((all as usize, n as usize));
+    }
+    let (mut lo, mut hi) = (0i32.clamp(cmin, cmax), (files as i32 - 1).clamp(cmin, cmax));
+    let mut count: u32 = (lo..=hi).map(|c| col_free[col(c)]).sum();
+    while count < n {
+        let west = lo > cmin && col_free[col(lo - 1)] > 0;
+        let east = hi < cmax && col_free[col(hi + 1)] > 0;
+        if west {
+            lo -= 1;
+            count += col_free[col(lo)];
+        }
+        if east {
+            hi += 1;
+            count += col_free[col(hi)];
+        }
+        if west || east {
             continue;
         }
-        let (west, east) = (h.run.0 - LINE_REG_GAP, h.run.1 + LINE_REG_GAP);
-        if c > west && c < east {
-            return (c, 1.0);
+        // Neither next file has a free spot: on to the nearest that has,
+        // past the files between.
+        let w = (cmin..lo).rev().find(|&c| col_free[col(c)] > 0);
+        let e = (hi + 1..=cmax).find(|&c| col_free[col(c)] > 0);
+        match (w, e) {
+            (Some(w), Some(e)) if lo - w <= e - hi => lo = w,
+            (Some(w), None) => lo = w,
+            (_, Some(e)) => hi = e,
+            (None, None) => break,
         }
-        if east <= c {
-            lo = lo.max(east);
-        } else {
-            hi = hi.min(west);
-        }
+        count = (lo..=hi).map(|c| col_free[col(c)]).sum();
     }
-    if let Some((a, b)) = over {
-        (lo, hi) = (lo.max(a), hi.min(b));
+    // The front row first, each row's spots from the stretch's middle out.
+    let mid = 0.5 * (lo + hi) as f32;
+    let mut picked: Vec<(i32, u32)> = Vec::with_capacity(n as usize);
+    for r in 0..rows {
+        let mut row: Vec<i32> = (lo..=hi).filter(|&c| free[col(c) * nr + r as usize]).collect();
+        row.sort_by(|&a, &b| (a as f32 - mid).abs().total_cmp(&(b as f32 - mid).abs()).then(a.cmp(&b)));
+        let left = (n as usize).saturating_sub(picked.len());
+        picked.extend(row.into_iter().take(left).map(|c| (c, r)));
     }
-    if c - lo <= hi - c { (lo, 1.0) } else { (hi, -1.0) }
+    // Laid about the middle of their stretch along the walk and their rows.
+    let world: Vec<Vec2> = picked.iter().map(|&(c, r)| anchor + lane_home(anchor, right, fwd, slot(c, r))).collect();
+    let (umin, umax) = picked.iter().map(|&(c, r)| u_of(c, r)).fold((f32::INFINITY, f32::NEG_INFINITY), |(a, b), u| (a.min(u), b.max(u)));
+    let (zmin, zmax) = world.iter().fold((f32::INFINITY, f32::NEG_INFINITY), |(a, b), p| (a.min(p.y), b.max(p.y)));
+    let at = Vec2::new(lane_x(0.5 * (umin + umax)), 0.5 * (zmin + zmax));
+    let offs = world.into_iter().map(|p| p - at).collect();
+    Ok(Placed { walk: WalkSpots::new(at, offs, file_u0, spacing, gd.kind), run: (umin - 0.5 * body, umax + 0.5 * body) })
 }
 
-/// Whether two stretches along the lane come closer than `LINE_REG_GAP`
-/// to each other: the regiments on them stand behind or before each other,
-/// not beside each other. Two laid the gap apart are beside each other;
-/// the hundredth of a metre keeps the rounding of a run measured again from
-/// its block's centre from putting them closer.
-fn near_run(a: (f32, f32), b: (f32, f32)) -> bool {
-    a.0 < b.1 + LINE_REG_GAP - 0.01 && a.1 > b.0 - LINE_REG_GAP + 0.01
-}
-
-/// A regiment's stretch of the lane (x, its outer places less and plus
-/// half a body) and the centres of its places nearest the lane's back
-/// and front edges, across the lane.
-#[derive(Clone, Copy, Debug)]
-struct Held {
-    run: (f32, f32),
-    back: f32,
-    front: f32,
-    /// The regiment standing there, for one of the team's regiments
-    /// (`lane_runs`); none for a run of the order being laid.
-    g: Option<usize>,
+/// The block an empty lane gives `shape`'s men at the lane's full depth of
+/// rows and `extra` files more (never more files than men): its run from
+/// `start` along `dir`, or with `centred` about `start` as its middle,
+/// moved back inside the lane where it would pass an end. None where the
+/// lane has no row or the block is longer than the lane. Returns the
+/// files, the run (its outer places less and plus half a body) and the
+/// front rank's centre across the lane.
+fn block_run(lane: &Lane, start: f32, centred: bool, dir: f32, extra: u32, shape: &RunShape) -> Option<(u32, (f32, f32), f32)> {
+    let rows = rows_between(lane.across.1, lane.across.0, shape.pitch);
+    if rows == 0 {
+        return None;
+    }
+    let files = (shape.n.div_ceil(rows) + extra).min(shape.n).max(1);
+    let w = (shape.width)(files);
+    if w > lane.along.1 - lane.along.0 + 0.01 {
+        return None;
+    }
+    let mut run = if centred {
+        (start - 0.5 * w, start + 0.5 * w)
+    } else if dir > 0.0 {
+        (start, start + w)
+    } else {
+        (start - w, start)
+    };
+    if run.1 > lane.along.1 {
+        run = (lane.along.1 - w, lane.along.1);
+    }
+    if run.0 < lane.along.0 {
+        run = (lane.along.0, lane.along.0 + w);
+    }
+    Some((files, run, lane.across.1))
 }
 
 /// The block a lane run is laid for: `n` men, ranks `pitch` deep, and
@@ -1769,194 +1301,72 @@ struct RunShape<'a> {
 /// and a ten-thousandth of a rank, keep a rank whose centre falls on the
 /// rear edge from being rounded away: at FL_BODY=1.4 the walk gives a
 /// man's centre 4.6 m, which a shieldwall's five ranks 1.15 m apart fill
-/// exactly, and a shieldwall behind one four ranks deep has its front rank
-/// on the back edge. At the default body every spacing's depth is a
-/// hundredth of a rank or more from a whole number of ranks, and the
-/// margins change nothing.
+/// exactly. At the default body every spacing's depth is a hundredth of a
+/// rank or more from a whole number of ranks, and the margins change
+/// nothing.
 fn rows_between(front: f32, rear: f32, pitch: f32) -> u32 {
     if front < rear - 1e-4 { 0 } else { ((front - rear) / pitch + 1e-4).floor() as u32 + 1 }
 }
 
-/// The rows across the lane a run of the stretch `run` may stand in: the
-/// stretches between the regiments of `held` whose runs come within
-/// `LINE_REG_GAP` of it, a rank `pitch` clear of each, as (rear, front)
-/// centres, back to front.
-fn free_rows(lane: &Lane, held: &[Held], run: (f32, f32), pitch: f32) -> Vec<(f32, f32)> {
-    let mut blocked: Vec<(f32, f32)> = held
-        .iter()
-        .filter(|h| near_run(run, h.run))
-        .map(|h| (h.back - pitch, h.front + pitch))
-        .collect();
-    blocked.sort_unstable_by(|x, y| x.0.total_cmp(&y.0));
-    let mut gaps = Vec::new();
-    let mut rear = lane.across.0;
-    for (lo, hi) in blocked {
-        if lo >= rear - 1e-4 {
-            gaps.push((rear, lo.min(lane.across.1)));
-        }
-        rear = rear.max(hi);
+/// The spots on the walk the team's regiments hold (world points, by x),
+/// for the free test: a spot is free where none of them is nearer than
+/// two men's bodies, half a body each (`ready_body`).
+struct SpotsTaken {
+    at: Vec<Vec2>,
+    need: f32,
+}
+
+impl SpotsTaken {
+    fn new(mut at: Vec<Vec2>) -> Self {
+        at.sort_unstable_by(|a, b| a.x.total_cmp(&b.x));
+        Self { at, need: crate::sim::soldier::ready_body() }
     }
-    gaps.push((rear, lane.across.1));
-    gaps.retain(|&(r, f)| rows_between(f, r, pitch) > 0);
-    // A rear a hair in front of the front (`rows_between`'s margin) is the
-    // one row at the front.
-    gaps.iter().map(|&(r, f)| (r.min(f), f)).collect()
+
+    fn free(&self, p: Vec2) -> bool {
+        let from = self.at.partition_point(|q| q.x < p.x - self.need);
+        self.at[from..].iter().take_while(|q| q.x <= p.x + self.need).all(|q| q.distance(p) >= self.need - 1e-4)
+    }
+
+    fn add(&mut self, w: &crate::formation::WalkSpots) {
+        self.at.extend(w.offs.iter().map(|&o| w.at + o));
+        self.at.sort_unstable_by(|a, b| a.x.total_cmp(&b.x));
+    }
 }
 
-/// A run on the lane for `shape` from `start` along `dir`, or with
-/// `centred` about `start` as its middle, and the rows it stands in: of
-/// the rows its stretch leaves free (`free_rows`), those nearest `across`,
-/// the order's point across the lane; its front rank at their front. Its
-/// files are the fewest those rows allow and `extra` more, and the run is
-/// widened until its men fit the rows its whole width leaves free, a
-/// centred run about its middle. Where its stretch
-/// leaves no row free it slides past the regiment there along `dir`, from
-/// that regiment's end on, and failing that the other way; a run
-/// that would pass the lane's end is moved back inside it. It stands in
-/// the rows left free behind or before other regiments only where it fits
-/// within the stretch they cover, moved inside it; wider, it slides past
-/// them as if no row were free.
-/// None where the lane has no room. Returns the files, the run and the front rank's
-/// centre across the lane.
-#[allow(clippy::too_many_arguments)]
-fn lane_run(
-    lane: &Lane,
-    held: &[Held],
-    start: f32,
-    centred: bool,
-    across: f32,
-    dir: f32,
-    extra: u32,
-    shape: &RunShape,
-) -> Option<(u32, (f32, f32), f32)> {
-    let n = shape.n;
-    let along = |dir: f32| {
-        let mut from = start;
-        let mut centred = centred;
-        // Each pass widens the run or slides it past a regiment, and the
-        // files never pass `n` nor a slide the lane's end: the loop ends.
-        let mut files = 1;
-        loop {
-            let w = (shape.width)(files);
-            if w > lane.along.1 - lane.along.0 + 0.01 {
-                return None;
-            }
-            let mut run = if centred {
-                (from - 0.5 * w, from + 0.5 * w)
-            } else if dir > 0.0 {
-                (from, from + w)
-            } else {
-                (from - w, from)
-            };
-            if run.1 > lane.along.1 {
-                run = (lane.along.1 - w, lane.along.1);
-            }
-            if run.0 < lane.along.0 {
-                run = (lane.along.0, lane.along.0 + w);
-            }
-            // The rows left free behind or before other regiments are its
-            // only where it fits behind them: no wider than the stretch
-            // they cover, and moved within it, no farther than their ends.
-            // A run wider than that is not stretched thinner over them; it
-            // goes beside them on the open walk, as where no row is free.
-            let over = |run: (f32, f32)| {
-                held.iter().filter(|h| near_run(run, h.run)).fold(None, |s: Option<(f32, f32)>, h| Some(s.map_or(h.run, |s| (s.0.min(h.run.0), s.1.max(h.run.1)))))
-            };
-            let mut fits = true;
-            let stretch = over(run);
-            if let Some((lo, hi)) = stretch {
-                if w <= hi - lo + 0.01 {
-                    let from = run.0.min(hi - w).max(lo);
-                    run = (from, from + w);
-                    fits = over(run).is_some_and(|(lo2, hi2)| run.0 >= lo2 - 0.01 && run.1 <= hi2 + 0.01);
-                } else {
-                    fits = false;
-                }
-            }
-            let gaps = if fits { free_rows(lane, held, run, shape.pitch) } else { Vec::new() };
-            let off = |g: &(f32, f32)| (across.clamp(g.0, g.1) - across).abs();
-            let Some(&(rear, front)) = gaps.iter().min_by(|x, y| off(x).total_cmp(&off(y))) else {
-                // No row free over this stretch: past the regiment it meets
-                // first along the way.
-                let hit = held
-                    .iter()
-                    .filter(|h| near_run(run, h.run))
-                    .map(|h| if dir > 0.0 { h.run.1 + LINE_REG_GAP } else { h.run.0 - LINE_REG_GAP })
-                    .reduce(|p, q| if dir > 0.0 { p.min(q) } else { p.max(q) })?;
-                // A run from `from` on must get farther along; a centred
-                // run reaches both ways from its middle, so the regiment's
-                // far end is farther along for it wherever its middle is.
-                let reached = if !centred {
-                    from
-                } else if dir > 0.0 {
-                    run.0
-                } else {
-                    run.1
-                };
-                if (hit - reached) * dir <= 1e-4 || !(lane.along.0..=lane.along.1).contains(&hit) {
-                    return None;
-                }
-                from = hit;
-                centred = false;
-                files = 1;
-                continue;
-            };
-            // Behind other regiments a drag widens it only up to their
-            // ends.
-            let fewest = n.div_ceil(rows_between(front, rear, shape.pitch));
-            let mut need = (fewest + extra).min(n);
-            if let Some((lo, hi)) = stretch {
-                let most = (fewest..=need).take_while(|&f| (shape.width)(f) <= hi - lo + 0.01).last().unwrap_or(fewest);
-                need = need.min(most);
-            }
-            if need <= files {
-                return Some((files, run, front));
-            }
-            files = need;
+/// The spots on the lane (world points) the team's regiments other than
+/// `skip` hold or are going to: each one's whose order's point, or its
+/// anchor without an order, is on the lane, and a regiment of the lane's
+/// that was told to attack, for as long as its men are still on it
+/// (archers shooting from the wall keep their spots). A regiment's spots
+/// are its own (`GroupData::walk`) where it has them at its spacing,
+/// else its block's places as its slots lay them about that point.
+fn walk_taken(groups: &Groups, lane: &Lane, team: u8, skip: &[usize]) -> Vec<Vec2> {
+    let mut out = Vec::new();
+    for (g, gd) in groups.list.iter().enumerate() {
+        if gd.team != team || gd.count == 0 || skip.contains(&g) || gd.shape != FormShape::Rect || gd.garrison.is_some() {
+            continue;
         }
-    };
-    along(dir).or_else(|| along(-dir))
-}
-
-/// The stretches of the lane (x ranges) the team's regiments other than
-/// `skip` stand on or are going to, each with the centres of its places
-/// nearest the lane's back and front edges, across the lane, its block taken at its
-/// facing (a block facing out has its rear rank there, one facing along
-/// the lane its outer file on that side): each one whose order's point,
-/// or its anchor without an order, is on the lane; and a regiment of the
-/// lane that was told to attack, for as long as its men are still on it
-/// (archers shooting from the wall keep their places).
-fn lane_runs(groups: &Groups, lane: &Lane, team: u8, skip: &[usize]) -> Vec<Held> {
-    let body = crate::sim::soldier::body_distance();
-    groups
-        .list
-        .iter()
-        .enumerate()
-        .filter(|(g, gd)| gd.team == team && gd.count > 0 && !skip.contains(g) && gd.shape == FormShape::Rect && gd.garrison.is_none())
-        .filter_map(|(g, gd)| {
-            let at = match gd.order {
-                Some(Order::Move(p)) => p,
-                Some(Order::Attack(_)) if gd.lane && lane.contains(gd.centroid) => gd.anchor,
-                Some(Order::Attack(_)) => return None,
-                None => gd.anchor,
-            };
-            if !lane.contains(at) {
-                return None;
-            }
-            let files = if gd.files == 0 { crate::formation::default_files(gd.count) } else { gd.files };
-            let pitch = crate::formation::lane_pitch(gd.chosen_spacing(), gd.kind);
-            let files = files.min(gd.count as u32);
-            let shift = if (gd.count as u32) > files { crate::formation::lane_stagger(gd.chosen_spacing(), gd.kind) } else { 0.0 };
-            let half_w = (files - 1) as f32 * 0.5 * pitch.x + 0.5 * shift;
-            let half_d = (gd.count as u32).div_ceil(files).saturating_sub(1) as f32 * 0.5 * pitch.y;
-            // The block as its slots lay it, at its facing (formation.rs
-            // `assign_slots`), on the lane's axes.
-            let reach = crate::formation::turned_half_extents(half_w, half_d, gd.facing);
-            let half = reach.x + body * 0.5;
-            let u = crate::town_layout::lane_u(at.x);
-            Some(Held { run: (u - half, u + half), back: at.y - reach.y, front: at.y + reach.y, g: Some(g) })
-        })
-        .collect()
+        let at = match gd.order {
+            Some(Order::Move(p)) => p,
+            Some(Order::Attack(_)) if gd.lane && lane.contains(gd.centroid) => gd.anchor,
+            Some(Order::Attack(_)) => continue,
+            None => gd.anchor,
+        };
+        if !lane.contains(at) {
+            continue;
+        }
+        if let Some(w) = gd.walk.as_ref().filter(|w| w.spacing == gd.chosen_spacing()) {
+            out.extend(w.offs.iter().map(|&o| w.at + o));
+            continue;
+        }
+        let files = if gd.files == 0 { crate::formation::default_files(gd.count) } else { gd.files };
+        let pitch = crate::formation::lane_pitch(gd.chosen_spacing(), gd.kind);
+        let stagger = crate::formation::lane_stagger(gd.chosen_spacing(), gd.kind);
+        let fwd = facing_dir(gd.facing);
+        let right = Vec2::new(fwd.y, -fwd.x);
+        out.extend(slot_offsets(gd.count, files as usize, pitch, stagger).into_iter().map(|s| at + crate::formation::lane_home(at, right, fwd, s)));
+    }
+    out
 }
 
 fn apply_line_order(groups: &mut Groups, layout: Vec<LinePlacement>, a: Vec2, b: Vec2) {
@@ -1967,6 +1377,7 @@ fn apply_line_order(groups: &mut Groups, layout: Vec<LinePlacement>, a: Vec2, b:
         let gd = &mut groups.list[p.g];
         line_place(gd, p.anchor, p.facing, p.files);
         gd.lane = p.lane;
+        gd.walk = p.walk;
         // Coming onto the lane from off it: the men take their places as
         // they arrive. Already on it, they keep their order as any
         // reform does.
@@ -2068,15 +1479,19 @@ fn clamp_layout_to_zone(
     for p in layout {
         let gd = &groups.list[p.g];
         if p.lane {
-            // A lane's run is on the lane's own places already
+            // A lane's run is on the walk's own spots already
             // (`lane_layout`), which the route grid's coarse cells do not
             // see: only the zone can move it, and moved it is a block on
             // the ground.
-            let he = crate::formation::block_half_extents(gd, p.files, p.facing, true);
-            if clamp_anchor(p.anchor, he, terrain, None) == p.anchor {
+            let (lo, hi) = deploy_zone(terrain);
+            if p.walk.as_ref().is_none_or(|w| w.offs.iter().all(|&o| {
+                let q = w.at + o;
+                q.x >= lo.x && q.x <= hi.x && q.y >= lo.y && q.y <= hi.y
+            })) {
                 continue;
             }
             p.lane = false;
+            p.walk = None;
         }
         let he = crate::formation::block_half_extents(gd, p.files, p.facing, false);
         p.anchor = clamp_anchor(p.anchor, he, terrain, nav);
@@ -2101,6 +1516,7 @@ fn deploy_place_line(
         gd.order = None;
         gd.auto_order = false;
         gd.lane = p.lane;
+        gd.walk = p.walk;
         crate::formation::snap_to_slots(units, terrain, p.g as u32, gd);
     }
     info!("deployment: placed {n} regiments");
@@ -2290,14 +1706,8 @@ fn drag_release(
         cues.write(crate::audio::UiCue::Deploy);
     } else {
         for p in &layout {
-            let gd = &groups.list[p.g];
-            let was = match gd.order {
-                Some(Order::Move(q)) => q,
-                _ => gd.anchor,
-            };
-            let made_room = if selected.contains(&p.g) { String::new() } else { format!(", {} to make room", made_room_how(gd, (was, gd.files), (p.anchor, p.files))) };
             let what = format!(
-                "line to ({:.1}, {:.1}) facing {:.3} files {}{made_room}",
+                "line to ({:.1}, {:.1}) facing {:.3} files {}",
                 p.anchor.x, p.anchor.y, p.facing, p.files
             );
             log_order(t, p.g, &groups.list[p.g], &what);
@@ -2355,7 +1765,7 @@ fn click_release(
                 log_order(t, g, gd, &format!("attack g{e}"));
             }
         }
-    } else if !click_order_logged(groups, terrain, selected, start, t) {
+    } else if !click_order(groups, terrain, selected, start) {
         let why = no_room_why(groups, terrain, selected, start, start);
         log_no_room(t, selected, &format!("click at ({:.1}, {:.1})", start.x, start.y), &why);
     } else {
@@ -2422,7 +1832,16 @@ fn draw_order_preview(
             if p.lane { p.anchor + crate::formation::lane_home(p.anchor, right, fwd, off) } else { p.anchor + right * off.x + fwd * off.y }
         };
 
-        if total <= PREVIEW_CIRCLE_CAP {
+        if let Some(w) = &p.walk {
+            // The spots the release gives.
+            for off in &w.offs {
+                gizmos.circle(
+                    Isometry3d::new(lift(w.at + *off, 0.25), Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2)),
+                    crate::selection_rings::RADIUS,
+                    slot_col,
+                );
+            }
+        } else if total <= PREVIEW_CIRCLE_CAP {
             for off in slot_offsets(gd.count, p.files as usize, pitch, stagger) {
                 gizmos.circle(
                     Isometry3d::new(
@@ -2627,73 +2046,6 @@ mod tests {
         Lane { along: (crate::town_layout::lane_u(lane.along.0), crate::town_layout::lane_u(lane.along.1)), ..*lane }
     }
 
-    /// A run of `width` on the lane from `start` along `dir`, past the
-    /// runs of `taken`, which fill every row.
-    fn free_run(lane: &Lane, taken: &[(f32, f32)], start: f32, dir: f32, width: f32) -> Option<(f32, f32)> {
-        let held: Vec<Held> = taken.iter().map(|&run| Held { run, back: lane.across.0, front: lane.across.1, g: None }).collect();
-        let width = move |_: u32| width;
-        let shape = RunShape { n: 1, pitch: 1.0, width: &width };
-        lane_run(lane, &held, start, false, lane.across.1, dir, 0, &shape).map(|placed| placed.1)
-    }
-
-    #[test]
-    fn a_run_slides_past_a_taken_one_and_stays_on_the_lane() {
-        let lane = walk();
-        assert_eq!(free_run(&lane, &[(0.0, 50.0)], 10.0, 1.0, 30.0), Some((53.0, 83.0)));
-        // No room on that side of the taken run: the other way.
-        let run = free_run(&lane, &[(100.0, 150.0)], 120.0, 1.0, 30.0).expect("room to the west");
-        assert_eq!(run, (67.0, 97.0));
-        // A start past the lane's end comes back inside it.
-        let run = free_run(&lane, &[], 150.0, 1.0, 30.0).expect("an empty lane");
-        assert!((run.1 - lane.along.1).abs() < 1e-4 && (run.1 - run.0 - 30.0).abs() < 1e-4);
-    }
-
-    #[test]
-    fn a_lane_with_no_room_gives_no_run() {
-        let lane = walk();
-        // One regiment holds from the gate to the east end, the next is
-        // dragged westward from west of the gate and needs 174.8 m of the
-        // 136 m left.
-        assert_eq!(free_run(&lane, &[(-16.4, 158.4)], -39.3, -1.0, 174.8), None);
-        // Wider than the lane itself.
-        assert_eq!(free_run(&lane, &[], 0.0, 1.0, lane.along.1 - lane.along.0 + 1.0), None);
-    }
-
-    /// A regiment clicked onto the walk where another stands takes the rows
-    /// left free behind it only where it fits behind it: 200 men behind a
-    /// 61-file block with one row free would stand 200 files wide in one
-    /// rank, so they stand beside it at the walk's five ranks; 150 men
-    /// behind a two-rank line of 50 files fit its three free rows at 50
-    /// files, so they stand behind it.
-    #[test]
-    fn a_regiment_stands_behind_another_only_where_it_fits_behind_it() {
-        let lane = walk();
-        let behind = Vec2::new(0.0, crate::town_layout::WALL_Z - 50.0);
-        let pitch = crate::formation::lane_pitch(crate::formation::FormSpacing::Normal, crate::unit_types::KIND_ARCHER).x;
-        let clear = |a: (f32, f32), b: (f32, f32)| b.1 + LINE_REG_GAP <= a.0 + 0.01 || a.1 + LINE_REG_GAP <= b.0 + 0.01;
-        // On the curtain east of the gatehouse: 40 files at five ranks and
-        // 21 more for the drag, 61 files four deep, one row free.
-        let mut groups = Groups { list: vec![archers(200, behind), archers(200, behind)] };
-        assert!(lane_order(&mut groups, &lane, 0, 20.0, 20.0 + 21.0 * pitch + 0.01));
-        assert_eq!((groups.list[0].files, crate::formation::grid(&groups.list[0]).1), (61, 4));
-        let a = run_of(&groups.list[0]);
-        let mid = crate::town_layout::lane_x(0.5 * (a.0 + a.1));
-        assert!(lane_order(&mut groups, &lane, 1, mid, mid));
-        assert_eq!(crate::formation::grid(&groups.list[1]).1, 5, "beside it at five ranks");
-        assert!(clear(a, run_of(&groups.list[1])), "beside it, not over it");
-        // A two-rank line of 100 men in 50 files, and 150 men clicked at
-        // its end: its three free rows hold them at 50 files.
-        let mut groups = Groups { list: vec![archers(100, behind), archers(150, behind)] };
-        assert!(lane_order(&mut groups, &lane, 0, 20.0, 20.0 + 30.0 * pitch + 0.01));
-        assert_eq!((groups.list[0].files, crate::formation::grid(&groups.list[0]).1), (50, 2));
-        let a = run_of(&groups.list[0]);
-        let end = crate::town_layout::lane_x(a.0);
-        assert!(lane_order(&mut groups, &lane, 1, end, end));
-        assert_eq!((groups.list[1].files, crate::formation::grid(&groups.list[1]).1), (50, 3), "behind it in its three free rows");
-        let b = run_of(&groups.list[1]);
-        assert!(b.0 >= a.0 - 0.01 && b.1 <= a.1 + 0.01, "within its stretch: {b:?} in {a:?}");
-    }
-
     /// Three regiments of 400 sent onto the walk one after the other: the
     /// first two fit, each whole on the lane and clear of the other; the
     /// third has no room, gets no order and stays what it was.
@@ -2730,638 +2082,6 @@ mod tests {
         let terrain = crate::terrain::build_terrain(crate::terrain::MapKind::WallDebug);
         assert!(!click_order(&mut groups, &terrain, &[2], Vec2::new(0.0, crate::town_layout::WALL_Z)));
         assert!(groups.list[2].order.is_none());
-    }
-
-    /// The walk's west end, its middle and its east end, in x, the points
-    /// the click tests click at. The walk's ends lie in the end drums'
-    /// stretches, which its measure leaves out (`lane_u`).
-    fn walk_points(lane: &Lane) -> [f32; 3] {
-        let ul = lane_measure(lane);
-        [lane.along.0, crate::town_layout::lane_x(0.5 * (ul.along.0 + ul.along.1)), lane.along.1]
-    }
-
-    /// A click on the walk lays the block against the nearer end of the
-    /// free stretch the click lands in, so a unit standing in the block a
-    /// click laid, clicked again anywhere in its own block on the same half
-    /// of that stretch, keeps its block: the same point and files, and
-    /// every man's place where it was.
-    #[test]
-    fn a_click_in_a_standing_units_block_keeps_its_block() {
-        let terrain = crate::terrain::build_terrain(crate::terrain::MapKind::WallDebug);
-        let z = crate::town_layout::WALL_Z;
-        let ul = lane_measure(&walk());
-        for (men, first) in [(120, 40.0), (120, -40.0), (500, 0.0), (500, 100.0)] {
-            let mut units = Units::default();
-            let mut groups = Groups::default();
-            crate::regiments::spawn_regiment(&mut units, &terrain, &mut groups.list, 0, crate::unit_types::KIND_ARCHER, Vec2::new(first, z - 40.0), men, -1.0);
-            assert!(click_order(&mut groups, &terrain, &[0], Vec2::new(first, z)));
-            let Some(Order::Move(at)) = groups.list[0].order else { panic!("no order") };
-            let files = groups.list[0].files;
-            let run = run_of(&groups.list[0]);
-            let west = crate::town_layout::lane_u(first) <= 0.5 * (ul.along.0 + ul.along.1);
-            let end = if west { run.0 - ul.along.0 } else { ul.along.1 - run.1 };
-            assert!(end.abs() < 1e-3, "{men} clicked at {first}: the run {run:?} against the nearer end of {:?}", ul.along);
-            // The unit arrives: every man on his place, the order done.
-            crate::formation::assign_slots(&mut units, 0, &mut groups.list[0]);
-            for i in 0..units.len() {
-                let h = at + units.home[i];
-                units.pos[i] = Vec3::new(h.x, units.pos[i].y, h.y);
-            }
-            let gd = &mut groups.list[0];
-            (gd.anchor, gd.centroid, gd.order, gd.reform) = (at, at, None, false);
-            let homes = units.home.to_vec();
-            // Its block's two ends and its middle, at the walk's middle line
-            // and its front.
-            let walk = walk();
-            for u in [run.0, 0.5 * (run.0 + run.1), run.1] {
-                for across in [z, z + 2.0] {
-                    let click = Vec2::new(crate::town_layout::lane_x(u).clamp(walk.along.0, walk.along.1), across);
-                    assert!(click_order(&mut groups, &terrain, &[0], click));
-                    let gd = &groups.list[0];
-                    assert!(gd.order == Some(Order::Move(at)) && gd.files == files, "{men}, clicked again at {click}: the same block");
-                    crate::formation::assign_slots(&mut units, 0, &mut groups.list[0]);
-                    for (i, h) in homes.iter().enumerate() {
-                        assert!(units.home[i].distance(*h) < 1e-4, "man {i} keeps his place: {:?} against {h:?}", units.home[i]);
-                    }
-                    let gd = &mut groups.list[0];
-                    (gd.order, gd.reform) = (None, false);
-                }
-            }
-        }
-    }
-
-    /// Two regiments of 500 clicked onto an empty walk stand end to end
-    /// wherever the two clicks are and in either order: the first against
-    /// the walk's end nearer its click, the second against the first or
-    /// against the walk's other end, whichever end of the stretch the first
-    /// leaves free is nearer its click, and the walk has no room for a
-    /// third.
-    #[test]
-    fn two_clicks_anywhere_lay_two_regiments_end_to_end() {
-        let lane = walk();
-        let z = crate::town_layout::WALL_Z;
-        let ul = lane_measure(&lane);
-        let points = walk_points(&lane);
-        for p in points {
-            for q in points {
-                let mut groups = Groups { list: (0..3).map(|k| archers(500, Vec2::new(-60.0 + 60.0 * k as f32, z - 40.0))).collect() };
-                assert!(lane_order(&mut groups, &lane, 0, p, p), "the first at {p}");
-                assert!(lane_order(&mut groups, &lane, 1, q, q), "the second at {q} after the first at {p}");
-                let (a, b) = (run_of(&groups.list[0]), run_of(&groups.list[1]));
-                let (lo, hi) = ul.along;
-                let mid = |u: f32| u <= 0.5 * (lo + hi);
-                let first_west = mid(crate::town_layout::lane_u(p));
-                assert!(if first_west { (a.0 - lo).abs() < 1e-3 } else { (a.1 - hi).abs() < 1e-3 }, "the first at {p}: {a:?} against the nearer end of {:?}", ul.along);
-                // The stretch the first leaves free, and the second against
-                // its end nearer the second's click, or past the first's
-                // end where its click is on the first.
-                let free = if first_west { (a.1 + LINE_REG_GAP, hi) } else { (lo, a.0 - LINE_REG_GAP) };
-                let c = crate::town_layout::lane_u(q);
-                let on_first = c > a.0 - LINE_REG_GAP && c < a.1 + LINE_REG_GAP;
-                let to_west = if on_first { first_west } else { c - free.0 <= free.1 - c };
-                assert!(if to_west { (b.0 - free.0).abs() < 1e-3 } else { (b.1 - free.1).abs() < 1e-3 }, "clicks at {p}, {q}: the second {b:?} against an end of {free:?}");
-                assert!(b.1 + LINE_REG_GAP <= a.0 + 1e-3 || a.1 + LINE_REG_GAP <= b.0 + 1e-3, "clicks at {p}, {q}: {b:?} clear of {a:?}");
-                for r in points {
-                    assert!(!lane_order(&mut groups, &lane, 2, r, r), "no room for a third at {r}");
-                    assert!(groups.list[2].order.is_none());
-                }
-            }
-        }
-    }
-
-    /// The width of `men` archers on the walk at `files`, as `lane_layout`
-    /// measures a run.
-    fn walk_width(men: u32, files: u32) -> f32 {
-        let normal = crate::formation::FormSpacing::Normal;
-        let pitch = crate::formation::lane_pitch(normal, crate::unit_types::KIND_ARCHER).x;
-        let stagger = crate::formation::lane_stagger(normal, crate::unit_types::KIND_ARCHER);
-        (files - 1) as f32 * pitch + if men > files { stagger } else { 0.0 } + crate::sim::soldier::body_distance()
-    }
-
-    /// Regiment `g` laid on the walk from one end by a drag `files` wide:
-    /// from the west end eastward, or with `east` from the east end
-    /// westward.
-    fn laid_from_end(groups: &mut Groups, lane: &Lane, g: usize, east: bool, files: u32) {
-        let ul = lane_measure(lane);
-        let pitch = crate::formation::lane_pitch(crate::formation::FormSpacing::Normal, crate::unit_types::KIND_ARCHER).x;
-        let fewest = groups.list[g].count.div_ceil(5) as u32;
-        let len = (files - fewest) as f32 * pitch + 0.5 * pitch;
-        let (a, b) = if east { (ul.along.1, ul.along.1 - len) } else { (ul.along.0, ul.along.0 + len) };
-        let x = crate::town_layout::lane_x;
-        assert!(lane_order(groups, lane, g, x(a), x(b)));
-        assert_eq!(groups.list[g].files, files, "laid {files} files wide");
-        let run = run_of(&groups.list[g]);
-        assert!((if east { ul.along.1 - run.1 } else { run.0 - ul.along.0 }).abs() < 1e-3, "{run:?} at its end of {:?}", ul.along);
-    }
-
-    /// The orders onto the rest of the walk a test gives the second
-    /// regiment, in the lane's measure: clicks at the free stretch's ends,
-    /// its middle and on the first block, and drags from there both ways.
-    fn orders_on(free: (f32, f32), first: (f32, f32)) -> Vec<(f32, f32)> {
-        let mid = 0.5 * (free.0 + free.1);
-        let on = 0.5 * (first.0 + first.1);
-        let mut orders = Vec::new();
-        for p in [free.0 + 0.5, mid, free.1 - 0.5, on, first.1 - 2.0, first.0 + 2.0] {
-            orders.push((p, p));
-            orders.push((p, p + 20.0));
-            orders.push((p, p - 20.0));
-            orders.push((p, p + 80.0));
-        }
-        orders
-    }
-
-    /// A regiment of 500 laid 115 files wide from one end of
-    /// the walk leaves 98 m, short of the 110.65 m a second 500 needs at
-    /// five ranks. Every click and drag of the second, on the rest of the
-    /// walk or on the first, is given: the first is narrowed toward the
-    /// end it stands at, only as far as needed, and the second stands
-    /// beside it at its fewest files, both five ranks deep, clear of each
-    /// other and on the walk. The same from the other end.
-    #[test]
-    fn a_second_regiment_narrows_a_wide_one_to_stand_beside_it() {
-        let lane = walk();
-        let z = crate::town_layout::WALL_Z;
-        let ul = lane_measure(&lane);
-        let x = crate::town_layout::lane_x;
-        for east in [false, true] {
-            let laid = || {
-                let mut groups = Groups { list: vec![archers(500, Vec2::new(-60.0, z - 40.0)), archers(500, Vec2::new(60.0, z - 40.0))] };
-                laid_from_end(&mut groups, &lane, 0, east, 115);
-                groups
-            };
-            let first = run_of(&laid().list[0]);
-            let free = if east { (ul.along.0, first.0 - LINE_REG_GAP) } else { (first.1 + LINE_REG_GAP, ul.along.1) };
-            assert!(free.1 - free.0 < walk_width(500, 100), "the rest {free:?} is short of a 500 at five ranks");
-            for (p, q) in orders_on(free, first) {
-                let mut groups = laid();
-                assert!(lane_order(&mut groups, &lane, 1, x(p), x(q)), "east {east}: the second at {p} to {q} gets its order");
-                let (a, b) = (&groups.list[0], &groups.list[1]);
-                let (ra, rb) = (run_of(a), run_of(b));
-                println!("east {east}, {p:.1} to {q:.1}: first {} files {ra:?}, second {} files {rb:?}", a.files, b.files);
-                assert_eq!(b.files, 100, "the second at its fewest files");
-                assert_eq!((crate::formation::grid(a).1, crate::formation::grid(b).1), (5, 5));
-                assert!(a.files >= 100 && a.files < 115, "the first narrowed: {} files", a.files);
-                assert!((if east { ul.along.1 - ra.1 } else { ra.0 - ul.along.0 }).abs() < 1e-3, "the first keeps its end: {ra:?}");
-                let gap = if east { ra.0 - rb.1 } else { rb.0 - ra.1 };
-                assert!(gap >= LINE_REG_GAP - 1e-3, "{gap} m between them");
-                assert!(rb.0 >= ul.along.0 - 1e-3 && rb.1 <= ul.along.1 + 1e-3, "the second {rb:?} on the walk");
-                // Narrowed only as far as needed: a file more would not
-                // leave the second its room.
-                let room = ul.along.1 - ul.along.0 - walk_width(500, b.files) - LINE_REG_GAP;
-                assert!(walk_width(500, a.files + 1) > room + 1e-3, "the first at {} files could stand wider", a.files);
-                assert!(a.lane && a.reform && matches!(a.order, Some(Order::Move(_))), "the first re-dresses as an order of its own gives");
-            }
-        }
-    }
-
-    /// Three regiments of 150 clicked onto the walk beside a 500 laid wide
-    /// from its east end: the first two fit, the third narrows the 500.
-    /// And a 500 clicked beside three 150s laid wide end to end from the
-    /// west end narrows the nearest of them.
-    #[test]
-    fn small_regiments_and_a_large_one_share_the_walk() {
-        let lane = walk();
-        let z = crate::town_layout::WALL_Z;
-        let ul = lane_measure(&lane);
-        let x = crate::town_layout::lane_x;
-        let mut groups = Groups { list: vec![archers(500, Vec2::new(60.0, z - 40.0))] };
-        groups.list.extend((0..3).map(|k| archers(150, Vec2::new(-60.0 + 20.0 * k as f32, z - 40.0))));
-        laid_from_end(&mut groups, &lane, 0, true, 120);
-        for g in 1..4 {
-            assert!(lane_order(&mut groups, &lane, g, x(ul.along.0 + 1.0), x(ul.along.0 + 1.0)), "the 150 number {g}");
-        }
-        let runs: Vec<(f32, f32)> = groups.list.iter().map(run_of).collect();
-        println!("{runs:?}, the 500 at {} files", groups.list[0].files);
-        assert!(groups.list[0].files < 120, "the 500 narrowed");
-        assert!((runs[0].1 - ul.along.1).abs() < 1e-3, "keeping its east end");
-        for i in 0..4 {
-            assert_eq!(crate::formation::grid(&groups.list[i]).1, 5);
-            for j in 0..i {
-                assert!(runs[i].1 + LINE_REG_GAP <= runs[j].0 + 1e-3 || runs[j].1 + LINE_REG_GAP <= runs[i].0 + 1e-3, "{:?} clear of {:?}", runs[i], runs[j]);
-            }
-        }
-        // Three 150s end to end from the west end, 30, 30 and 50 files
-        // wide, and a 500 clicked east of them.
-        let pitch = crate::formation::lane_pitch(crate::formation::FormSpacing::Normal, crate::unit_types::KIND_ARCHER).x;
-        let mut groups = Groups { list: (0..3).map(|k| archers(150, Vec2::new(-60.0 + 20.0 * k as f32, z - 40.0))).collect() };
-        groups.list.push(archers(500, Vec2::new(60.0, z - 40.0)));
-        let mut from = ul.along.0;
-        for (g, files) in [(0, 30), (1, 30), (2, 50)] {
-            assert!(lane_order(&mut groups, &lane, g, x(from), x(from + (files - 30) as f32 * pitch + 0.5 * pitch)));
-            assert_eq!(groups.list[g].files, files);
-            from = run_of(&groups.list[g]).1 + LINE_REG_GAP;
-        }
-        let free = ul.along.1 - from;
-        assert!(free < walk_width(500, 100) && free + walk_width(150, 50) - walk_width(150, 30) >= walk_width(500, 100), "the nearest 150 alone makes the room");
-        assert!(lane_order(&mut groups, &lane, 3, x(ul.along.1 - 1.0), x(ul.along.1 - 1.0)));
-        let runs: Vec<(f32, f32)> = groups.list.iter().map(run_of).collect();
-        println!("{runs:?}, files {:?}", groups.list.iter().map(|g| g.files).collect::<Vec<_>>());
-        assert_eq!((groups.list[0].files, groups.list[1].files), (30, 30), "the two farther 150s untouched");
-        assert!(groups.list[2].files < 50 && (runs[2].0 - runs[1].1 - LINE_REG_GAP).abs() < 1e-3, "the nearest narrowed, keeping its west end");
-        assert!(runs[2].1 + LINE_REG_GAP <= runs[3].0 + 1e-3 && runs[3].1 <= ul.along.1 + 1e-3);
-    }
-
-    /// A walk full at every regiment's fewest files: two 500s at 100 files
-    /// leave no room for a third, wherever it is clicked or dragged, and
-    /// the two keep their blocks.
-    #[test]
-    fn a_full_walk_refuses_a_third_regiment() {
-        let lane = walk();
-        let z = crate::town_layout::WALL_Z;
-        let ul = lane_measure(&lane);
-        let x = crate::town_layout::lane_x;
-        let mut groups = Groups { list: (0..3).map(|k| archers(500, Vec2::new(-60.0 + 60.0 * k as f32, z - 40.0))).collect() };
-        assert!(lane_order(&mut groups, &lane, 0, x(ul.along.0), x(ul.along.0)));
-        assert!(lane_order(&mut groups, &lane, 1, x(ul.along.1), x(ul.along.1)));
-        let kept = |groups: &Groups| (groups.list[0].order, groups.list[0].files, groups.list[1].order, groups.list[1].files);
-        let before = kept(&groups);
-        for p in [ul.along.0 + 1.0, 0.5 * (ul.along.0 + ul.along.1), ul.along.1 - 1.0] {
-            for q in [p, p + 30.0, p - 30.0] {
-                assert!(!lane_order(&mut groups, &lane, 2, x(p), x(q)), "no room for a third at {p} to {q}");
-                assert!(groups.list[2].order.is_none());
-                assert!(kept(&groups) == before, "the two keep their blocks");
-            }
-        }
-    }
-
-    /// A regiment told to attack, or fighting, is not narrowed: the order
-    /// that would need it gets none.
-    #[test]
-    fn a_regiment_attacking_or_fighting_is_not_narrowed() {
-        let lane = walk();
-        let z = crate::town_layout::WALL_Z;
-        let ul = lane_measure(&lane);
-        let x = crate::town_layout::lane_x;
-        for fighting in [false, true] {
-            let mut groups = Groups { list: (0..3).map(|k| archers(500, Vec2::new(-60.0 + 60.0 * k as f32, z - 40.0))).collect() };
-            laid_from_end(&mut groups, &lane, 0, false, 115);
-            let gd = &mut groups.list[0];
-            let Some(Order::Move(at)) = gd.order else { panic!("no order") };
-            (gd.anchor, gd.centroid) = (at, at);
-            if fighting {
-                gd.engaged = true;
-            } else {
-                gd.order = Some(Order::Attack(2));
-            }
-            let before = (groups.list[0].order, groups.list[0].files);
-            assert!(!lane_order(&mut groups, &lane, 1, x(ul.along.1 - 1.0), x(ul.along.1 - 1.0)), "fighting {fighting}: no order");
-            assert!((groups.list[0].order, groups.list[0].files) == before, "fighting {fighting}: the first untouched");
-        }
-    }
-
-    /// A 500 dragged thin, three ranks over most of the walk: a second 500
-    /// clicked or dragged anywhere, on the first or beside it, cannot stand
-    /// behind it as a block (it would need 250 files in the two free rows),
-    /// so the first is narrowed and both stand five ranks deep side by
-    /// side. A 200 stands behind the thin 500 in its free rows, the 500
-    /// untouched.
-    #[test]
-    fn a_thin_regiment_is_narrowed_or_stood_behind() {
-        let lane = walk();
-        let z = crate::town_layout::WALL_Z;
-        let ul = lane_measure(&lane);
-        let x = crate::town_layout::lane_x;
-        let laid = || {
-            let mut groups = Groups { list: vec![archers(500, Vec2::new(-60.0, z - 40.0)), archers(500, Vec2::new(60.0, z - 40.0)), archers(200, Vec2::new(0.0, z - 40.0))] };
-            laid_from_end(&mut groups, &lane, 0, false, 167);
-            groups
-        };
-        let mut groups = laid();
-        assert_eq!(crate::formation::grid(&groups.list[0]).1, 3);
-        let first = run_of(&groups.list[0]);
-        println!("the thin 500: {first:?}, {} m", first.1 - first.0);
-        let free = (first.1 + LINE_REG_GAP, ul.along.1);
-        for (p, q) in orders_on(free, first) {
-            let mut groups = laid();
-            assert!(lane_order(&mut groups, &lane, 1, x(p), x(q)), "the second at {p} to {q} gets its order");
-            let (a, b) = (&groups.list[0], &groups.list[1]);
-            let (ra, rb) = (run_of(a), run_of(b));
-            println!("{p:.1} to {q:.1}: first {} files {ra:?}, second {} files {rb:?}", a.files, b.files);
-            assert_eq!((crate::formation::grid(a).1, crate::formation::grid(b).1), (5, 5), "both five ranks deep");
-            assert!(rb.0 >= ra.1 + LINE_REG_GAP - 1e-3 || rb.1 + LINE_REG_GAP <= ra.0 + 1e-3, "side by side: {ra:?} {rb:?}");
-            assert!(ra.0 >= ul.along.0 - 1e-3 && rb.1 <= ul.along.1 + 1e-3 && rb.0 >= ul.along.0 - 1e-3);
-        }
-        // The 200 clicked on the thin 500 stands behind it.
-        let before = (groups.list[0].order, groups.list[0].files);
-        let on = x(0.5 * (first.0 + first.1));
-        assert!(lane_order(&mut groups, &lane, 2, on, on));
-        let small = run_of(&groups.list[2]);
-        assert!((groups.list[0].order, groups.list[0].files) == before, "the thin 500 untouched");
-        assert!(small.0 >= first.0 - 1e-3 && small.1 <= first.1 + 1e-3, "the 200 {small:?} behind it over {first:?}");
-        assert!(crate::formation::grid(&groups.list[2]).1 <= 2, "in the two free rows");
-    }
-
-    /// Two ranks of 500 are 250 files, 275 m: longer than the walk. A drag
-    /// over the whole walk asks for more files than the walk holds and
-    /// gets the fewest, five ranks; the widest a drag gives is the most
-    /// files the walk holds, three ranks.
-    #[test]
-    fn a_drag_over_the_whole_walk_gives_no_two_rank_line() {
-        let lane = walk();
-        let z = crate::town_layout::WALL_Z;
-        let ul = lane_measure(&lane);
-        let x = crate::town_layout::lane_x;
-        assert!(walk_width(500, 250) > ul.along.1 - ul.along.0);
-        let mut groups = Groups { list: vec![archers(500, Vec2::new(0.0, z - 40.0))] };
-        assert!(lane_order(&mut groups, &lane, 0, x(ul.along.0), x(ul.along.1)));
-        let gd = &groups.list[0];
-        println!("a drag over the whole walk: {} files, {} ranks", gd.files, crate::formation::grid(gd).1);
-        assert_eq!((gd.files, crate::formation::grid(gd).1), (100, 5));
-        let most = (100..=500).take_while(|&f| walk_width(500, f) <= ul.along.1 - ul.along.0 + 0.01).last().unwrap();
-        println!("the most files the walk holds: {most}, {} ranks", 500u32.div_ceil(most));
-        assert_eq!(500u32.div_ceil(most), 3);
-    }
-
-    /// Regiment `g` laid on the walk at its fewest files from `from` (the
-    /// lane's measure) along `dir`: a drag shorter than a file's pitch.
-    fn laid_at(groups: &mut Groups, lane: &Lane, g: usize, from: f32, dir: f32) {
-        let x = crate::town_layout::lane_x;
-        assert!(lane_order(groups, lane, g, x(from), x(from + 0.5 * dir)));
-        assert_eq!(groups.list[g].files as usize, groups.list[g].count.div_ceil(5), "at its fewest files");
-    }
-
-    /// The checks every order of the sliding tests makes: every regiment
-    /// on the walk, the ones in `fewest` at their fewest files five ranks
-    /// deep, each two `LINE_REG_GAP` clear of each other.
-    fn walk_holds(groups: &Groups, ul: &Lane, fewest: &[usize]) -> Vec<(f32, f32)> {
-        // A regiment told to attack stands at its anchor.
-        let runs: Vec<(f32, f32)> = groups
-            .list
-            .iter()
-            .map(|gd| match gd.order {
-                Some(Order::Attack(_)) => run_at(gd, gd.anchor),
-                _ => run_of(gd),
-            })
-            .collect();
-        for (i, r) in runs.iter().enumerate() {
-            assert!(r.0 >= ul.along.0 - 1e-3 && r.1 <= ul.along.1 + 1e-3, "g{i} {r:?} on the walk {:?}", ul.along);
-            for (j, s) in runs.iter().enumerate().take(i) {
-                assert!(r.1 + LINE_REG_GAP <= s.0 + 1e-3 || s.1 + LINE_REG_GAP <= r.0 + 1e-3, "g{i} {r:?} clear of g{j} {s:?}");
-            }
-        }
-        for &g in fewest {
-            let gd = &groups.list[g];
-            assert_eq!((gd.files as usize, crate::formation::grid(gd).1), (gd.count.div_ceil(5), 5), "g{g} at its fewest files");
-        }
-        runs
-    }
-
-    /// Round 4's sweep, set-up 27: a 300 laid thin from one end of the walk
-    /// (100 files, three ranks) and a 300 clicked beside it at its fewest
-    /// files leave 44.2 m, short of the 66.65 m a third 300 needs. Every
-    /// click and drag of the third in that stretch or on the second is
-    /// given: the thin one is narrowed keeping its end at the walk's end,
-    /// only as far as needed, and the second slides toward it, so the third
-    /// stands at its fewest files. The same from the other end.
-    #[test]
-    fn a_regiment_beside_a_thin_one_slides_for_it_to_narrow() {
-        let lane = walk();
-        let z = crate::town_layout::WALL_Z;
-        let ul = lane_measure(&lane);
-        let x = crate::town_layout::lane_x;
-        let len = ul.along.1 - ul.along.0;
-        for east in [false, true] {
-            let laid = || {
-                let mut groups = Groups { list: (0..3).map(|k| archers(300, Vec2::new(-60.0 + 40.0 * k as f32, z - 40.0))).collect() };
-                laid_from_end(&mut groups, &lane, 0, east, 100);
-                assert_eq!(crate::formation::grid(&groups.list[0]).1, 3);
-                let a = run_of(&groups.list[0]);
-                laid_at(&mut groups, &lane, 1, if east { a.0 - LINE_REG_GAP } else { a.1 + LINE_REG_GAP }, if east { -1.0 } else { 1.0 });
-                groups
-            };
-            let groups = laid();
-            let (a, b) = (run_of(&groups.list[0]), run_of(&groups.list[1]));
-            assert!(if east { b.1 + LINE_REG_GAP <= a.0 + 1e-3 } else { a.1 + LINE_REG_GAP <= b.0 + 1e-3 }, "the second beside the thin one");
-            let free = if east { (ul.along.0, b.0 - LINE_REG_GAP) } else { (b.1 + LINE_REG_GAP, ul.along.1) };
-            println!("east {east}: thin {a:?}, second {b:?}, free {free:?}, {:.2} m", free.1 - free.0);
-            assert!((free.1 - free.0 - 44.2).abs() < 0.05 && free.1 - free.0 < walk_width(300, 60));
-            for (p, q) in orders_on(free, b) {
-                let mut groups = laid();
-                assert!(lane_order(&mut groups, &lane, 2, x(p), x(q)), "east {east}: the third at {p:.1} to {q:.1} gets its order");
-                let runs = walk_holds(&groups, &ul, &[1, 2]);
-                let thin = &groups.list[0];
-                println!("east {east}, {p:.1} to {q:.1}: thin {} files {:?}, second {:?}, third {:?}", thin.files, runs[0], runs[1], runs[2]);
-                assert!(thin.files >= 60 && thin.files < 100, "the thin one narrowed: {} files", thin.files);
-                assert!((if east { ul.along.1 - runs[0].1 } else { runs[0].0 - ul.along.0 }).abs() < 1e-3, "the thin one keeps its end at the walk's end");
-                // Narrowed only as far as needed: a file more would not
-                // leave the other two their room.
-                let room = len - 2.0 * walk_width(300, 60) - 2.0 * LINE_REG_GAP;
-                assert!(walk_width(300, thin.files + 1) > room + 1e-3, "the thin one at {} files could stand wider", thin.files);
-                if p > free.0 && p < free.1 {
-                    let order = if east { runs[2].1 < runs[1].0 && runs[1].1 < runs[0].0 } else { runs[0].1 < runs[1].0 && runs[1].1 < runs[2].0 };
-                    assert!(order, "the third on its click's side of the second");
-                }
-                for g in [0, 1] {
-                    let gd = &groups.list[g];
-                    assert!(gd.lane && gd.reform && matches!(gd.order, Some(Order::Move(_))), "g{g} re-dresses as an order of its own gives");
-                }
-            }
-        }
-    }
-
-    /// Round 4's sweep, set-up 27 later: two 300s side by side at their
-    /// fewest files with 41 m of free walk on one side and 44.2 m on the
-    /// other; a third needs 66.65 m. Every click and drag of the third in
-    /// either stretch or on the two is given: the two slide away from the
-    /// order's point, keeping their order and files, each only as far as
-    /// the stretch is short. Mirrored.
-    #[test]
-    fn regiments_at_their_fewest_files_slide_to_join_the_free_walk() {
-        let lane = walk();
-        let z = crate::town_layout::WALL_Z;
-        let ul = lane_measure(&lane);
-        let x = crate::town_layout::lane_x;
-        for east in [false, true] {
-            let s = if east { -1.0 } else { 1.0 };
-            let laid = || {
-                let mut groups = Groups { list: (0..3).map(|k| archers(300, Vec2::new(-60.0 + 40.0 * k as f32, z - 40.0))).collect() };
-                let from = if east { ul.along.1 - 44.0 } else { ul.along.0 + 44.0 };
-                laid_at(&mut groups, &lane, 0, from, s);
-                let a = run_of(&groups.list[0]);
-                laid_at(&mut groups, &lane, 1, if east { a.0 - LINE_REG_GAP } else { a.1 + LINE_REG_GAP }, s);
-                groups
-            };
-            let groups = laid();
-            let (a, b) = (run_of(&groups.list[0]), run_of(&groups.list[1]));
-            let (lo, hi) = (a.0.min(b.0), a.1.max(b.1));
-            let stretches = [(ul.along.0, lo - LINE_REG_GAP), (hi + LINE_REG_GAP, ul.along.1)];
-            println!("east {east}: {a:?} {b:?}, free {:.2} and {:.2} m", stretches[0].1 - stretches[0].0, stretches[1].1 - stretches[1].0);
-            let need = walk_width(300, 60);
-            let mut orders: Vec<(f32, f32)> = Vec::new();
-            for st in stretches {
-                assert!(st.1 - st.0 < need);
-                orders.extend(orders_on(st, a).into_iter().chain(orders_on(st, b)));
-            }
-            for (p, q) in orders {
-                let mut groups = laid();
-                assert!(lane_order(&mut groups, &lane, 2, x(p), x(q)), "east {east}: the third at {p:.1} to {q:.1} gets its order");
-                let runs = walk_holds(&groups, &ul, &[0, 1, 2]);
-                println!("east {east}, {p:.1} to {q:.1}: {runs:?}");
-                assert!((runs[1].0 - runs[0].0) * s > 0.0, "the two keep their order");
-                if let Some(st) = stretches.iter().find(|st| p > st.0 && p < st.1) {
-                    let short = need - (st.1 - st.0);
-                    for (g, was) in [(0, a), (1, b)] {
-                        let moved = (runs[g].0 - was.0).abs();
-                        assert!(moved <= short + 0.01, "g{g} slid {moved:.2} m, the stretch was {short:.2} m short");
-                    }
-                    let side = if st.0 == ul.along.0 { runs[2].1 < runs[0].0.min(runs[1].0) } else { runs[2].0 > runs[0].1.max(runs[1].1) };
-                    assert!(side, "the third on its click's side");
-                }
-            }
-        }
-    }
-
-    /// A regiment told to attack is neither narrowed nor slid and bounds
-    /// what may move: with it beside a regiment at its fewest files, 41 m
-    /// free on its other side and 44.2 m beyond the regiment, a third is
-    /// refused in either stretch though all three fit the walk, and the
-    /// refusal names it; with it at one end of the walk and a regiment 40 m
-    /// from the other, a third ordered between them is given, the regiment
-    /// slid away from it and the one attacking untouched. Mirrored.
-    #[test]
-    fn a_regiment_attacking_bounds_the_slide() {
-        let lane = walk();
-        let z = crate::town_layout::WALL_Z;
-        let ul = lane_measure(&lane);
-        let x = crate::town_layout::lane_x;
-        let attacking = |groups: &mut Groups, g: usize| {
-            let gd = &mut groups.list[g];
-            let Some(Order::Move(at)) = gd.order else { panic!("no order") };
-            (gd.anchor, gd.centroid) = (at, at);
-            gd.order = Some(Order::Attack(9));
-        };
-        let kept = |groups: &Groups| groups.list.iter().map(|gd| (gd.order, gd.files)).collect::<Vec<_>>();
-        for east in [false, true] {
-            let s = if east { -1.0 } else { 1.0 };
-            let mut groups = Groups { list: (0..3).map(|k| archers(300, Vec2::new(-60.0 + 40.0 * k as f32, z - 40.0))).collect() };
-            laid_at(&mut groups, &lane, 0, if east { ul.along.1 - 44.0 } else { ul.along.0 + 44.0 }, s);
-            let a = run_of(&groups.list[0]);
-            laid_at(&mut groups, &lane, 1, if east { a.0 - LINE_REG_GAP } else { a.1 + LINE_REG_GAP }, s);
-            attacking(&mut groups, 0);
-            let b = run_of(&groups.list[1]);
-            let (lo, hi) = (a.0.min(b.0), a.1.max(b.1));
-            let before = kept(&groups);
-            for p in [ul.along.0 + 1.0, lo - LINE_REG_GAP - 1.0, hi + LINE_REG_GAP + 1.0, ul.along.1 - 1.0] {
-                let mut notes = Vec::new();
-                let layout = lane_layout_noted(&groups, &lane, &[2], Vec2::new(x(p), z), Vec2::new(x(p), z), LaneFrom::Click, &mut notes);
-                println!("east {east}, click at {p:.1}: {}", notes.join("; "));
-                assert!(layout.is_empty(), "east {east}: no room for the third at {p:.1}");
-                assert!(notes.iter().any(|n| n.contains("g0 (may not move)")), "the refusal names the one attacking");
-                assert!(!lane_order(&mut groups, &lane, 2, x(p), x(p)));
-                assert!(kept(&groups) == before, "nobody changed");
-            }
-            let total = 3.0 * walk_width(300, 60) + 2.0 * LINE_REG_GAP;
-            assert!(total <= ul.along.1 - ul.along.0, "all three fit the walk: {total:.2} m");
-            // The one attacking at the walk's end, a regiment 40 m from the
-            // other end.
-            let mut groups = Groups { list: (0..3).map(|k| archers(300, Vec2::new(-60.0 + 40.0 * k as f32, z - 40.0))).collect() };
-            laid_at(&mut groups, &lane, 0, if east { ul.along.0 } else { ul.along.1 }, -s);
-            let a = run_of(&groups.list[0]);
-            attacking(&mut groups, 0);
-            laid_at(&mut groups, &lane, 1, if east { ul.along.1 - 40.0 } else { ul.along.0 + 40.0 }, s);
-            let b = run_of(&groups.list[1]);
-            let between = if east { (a.1 + LINE_REG_GAP, b.0 - LINE_REG_GAP) } else { (b.1 + LINE_REG_GAP, a.0 - LINE_REG_GAP) };
-            assert!(between.1 - between.0 < walk_width(300, 60));
-            let attack = groups.list[0].order;
-            let p = 0.5 * (between.0 + between.1);
-            assert!(lane_order(&mut groups, &lane, 2, x(p), x(p)), "east {east}: the third between them gets its order");
-            let runs = walk_holds(&groups, &ul, &[1, 2]);
-            println!("east {east}, between: {runs:?}");
-            assert!(groups.list[0].order == attack, "the one attacking keeps its order");
-            assert!((runs[1].0 - b.0) * s < -1.0, "the regiment slid away from the third");
-            assert!(if east { a.1 + LINE_REG_GAP <= runs[2].0 + 1e-3 && runs[2].1 < runs[1].0 } else { runs[1].1 < runs[2].0 && runs[2].1 + LINE_REG_GAP <= a.0 + 1e-3 }, "the third between them");
-        }
-    }
-
-    /// A regiment of 100 clicked onto the walk beside one of 500 finds the
-    /// room left, wherever the click is.
-    #[test]
-    fn a_small_regiment_finds_the_room_beside_a_large_one() {
-        let lane = walk();
-        let z = crate::town_layout::WALL_Z;
-        let ul = lane_measure(&lane);
-        let points = walk_points(&lane);
-        for p in points {
-            for q in points {
-                let mut groups = Groups { list: vec![archers(500, Vec2::new(0.0, z - 40.0)), archers(100, Vec2::new(0.0, z - 60.0))] };
-                assert!(lane_order(&mut groups, &lane, 0, p, p));
-                assert!(lane_order(&mut groups, &lane, 1, q, q), "the 100 at {q} beside the 500 at {p}");
-                let (a, b) = (run_of(&groups.list[0]), run_of(&groups.list[1]));
-                assert!(b.1 + LINE_REG_GAP <= a.0 + 1e-3 || a.1 + LINE_REG_GAP <= b.0 + 1e-3, "at {p}, {q}: {b:?} clear of {a:?}");
-                assert!(b.0 >= ul.along.0 - 1e-3 && b.1 <= ul.along.1 + 1e-3, "at {p}, {q}: {b:?} on the walk");
-            }
-        }
-    }
-
-    /// Regiments selected together and clicked onto the walk stand end to
-    /// end from the end of the free stretch nearer the click.
-    #[test]
-    fn a_click_with_several_selected_lays_them_end_to_end_from_the_nearer_end() {
-        let lane = walk();
-        let z = crate::town_layout::WALL_Z;
-        let ul = lane_measure(&lane);
-        let [west, _, east] = walk_points(&lane);
-        for (p, from_west) in [(crate::town_layout::lane_x(ul.along.0 + 20.0), true), (west, true), (east, false), (crate::town_layout::lane_x(ul.along.1 - 20.0), false)] {
-            let groups = Groups { list: vec![archers(200, Vec2::new(-20.0, z - 40.0)), archers(200, Vec2::new(20.0, z - 40.0))] };
-            let at = Vec2::new(p, z);
-            let layout = lane_layout(&groups, &lane, &[0, 1], at, at);
-            assert_eq!(layout.len(), 2);
-            let mut groups = groups;
-            apply_line_order(&mut groups, layout, at, at);
-            let (a, b) = (run_of(&groups.list[0]), run_of(&groups.list[1]));
-            let (w, e) = if a.0 < b.0 { (a, b) } else { (b, a) };
-            assert!((e.0 - w.1 - LINE_REG_GAP).abs() < 1e-3, "at {p}: {w:?} and {e:?} end to end");
-            let end = if from_west { w.0 - ul.along.0 } else { ul.along.1 - e.1 };
-            assert!(end.abs() < 1e-3, "at {p}: {w:?} and {e:?} from the nearer end of {:?}", ul.along);
-        }
-    }
-
-    /// A click whose block would reach over a regiment standing five ranks
-    /// deep at the walk's west end lays the second regiment beside it,
-    /// wherever on the walk the click is: on the first block, at its east
-    /// end and east of it.
-    #[test]
-    fn a_click_beside_a_full_block_places_the_next_regiment_beside_it() {
-        let lane = walk();
-        let z = crate::town_layout::WALL_Z;
-        let measure = lane_measure(&lane);
-        for click in [-120.0, -60.0, -30.0, 20.0, 100.0] {
-            let mut groups = Groups::default();
-            groups.list.push(archers(500, Vec2::new(60.0, z - 40.0)));
-            groups.list.push(archers(500, Vec2::new(60.0, z - 60.0)));
-            assert!(lane_order(&mut groups, &lane, 0, -150.0, -150.0));
-            let first = run_of(&groups.list[0]);
-            assert!(lane_order(&mut groups, &lane, 1, click, click), "a click at {click} beside the block {first:?} on the walk {:?} gives an order", measure.along);
-            let second = run_of(&groups.list[1]);
-            assert!(second.1 <= first.0 + 1e-3 || second.0 >= first.1 - 1e-3, "at {click}: {second:?} beside {first:?}");
-            assert!(second.0 >= measure.along.0 - 1e-3 && second.1 <= measure.along.1 + 1e-3, "at {click}: {second:?} on the walk");
-        }
-    }
-
-    /// A drag wider than the room left takes the least width the lane's
-    /// ranks allow instead of no place at all.
-    #[test]
-    fn a_drag_too_wide_for_the_room_takes_the_least_width() {
-        let lane = walk();
-        let behind = Vec2::new(0.0, crate::town_layout::WALL_Z - 50.0);
-        // The walk's length less the drums the places skip: the first
-        // regiment is 750 men, five ranks of 150 (the walk holds five, the
-        // floor behind them empty), and the points are 60 m and 100 m of
-        // walk off its west end in the lane's measure (`lane_measure`,
-        // `lane_x`).
-        let ul = lane_measure(&lane);
-        let at = crate::town_layout::lane_x;
-        let mut groups = Groups { list: vec![archers(750, behind), archers(200, behind)] };
-        // The first holds every row from 60 m off the west end, five ranks
-        // of 150.
-        assert!(lane_order(&mut groups, &lane, 0, at(ul.along.0 + 60.0), lane.along.1));
-        assert_eq!(crate::formation::grid(&groups.list[0]).1, 5);
-        // The second is dragged 100 m into the 57 m left: 40 files by 5.
-        assert!(lane_order(&mut groups, &lane, 1, at(ul.along.0), at(ul.along.0 + 100.0)));
-        let gd = &groups.list[1];
-        assert_eq!(gd.files, 40);
-        let (a, b) = (run_of(&groups.list[0]), run_of(gd));
-        assert!(b.0 >= ul.along.0 - 0.01 && b.1 + LINE_REG_GAP <= a.0 + 0.01, "the runs {b:?} and {a:?}");
     }
 
     /// A regiment in block order standing at `at`.
@@ -3522,45 +2242,6 @@ mod tests {
         }
     }
 
-    /// A drag that starts on a thin regiment's run on the walk places the
-    /// next one behind it, in the rows it leaves free; one that starts
-    /// beside it goes beside it.
-    #[test]
-    fn a_drag_on_a_thin_regiment_places_the_next_behind_it() {
-        let lane = walk();
-        let behind = Vec2::new(0.0, crate::town_layout::WALL_Z - 50.0);
-        let mut groups = Groups { list: (0..3).map(|_| archers(100, behind)).collect() };
-        // Two ranks of 50 at the merlons, x 0 to about 55.
-        assert!(lane_order(&mut groups, &lane, 0, 0.0, 55.0));
-        let first = &groups.list[0];
-        assert_eq!(crate::formation::grid(first).1, 2);
-        let (run, Some(Order::Move(at))) = (run_of(first), first.order) else { panic!("no order") };
-        let pitch = crate::formation::pitch_of(first).y;
-        // Started on it: behind it, over the same stretch, its front rank
-        // one rank behind the first one's rear rank.
-        assert!(lane_order(&mut groups, &lane, 1, 10.0, 10.0));
-        let second = &groups.list[1];
-        let Some(Order::Move(at2)) = second.order else { panic!("no order") };
-        let ranks2 = crate::formation::grid(second).1;
-        assert!(ranks2 <= 4, "{ranks2} ranks behind two");
-        let first_back = at.y - 0.5 * pitch;
-        let second_front = at2.y + (ranks2 - 1) as f32 * 0.5 * pitch;
-        assert!((first_back - pitch - second_front).abs() < 1e-3, "front {second_front} against the first's back {first_back}");
-        let r2 = run_of(second);
-        assert!(r2.0 >= run.0 - 0.01 && r2.0 < run.1, "the run {r2:?} starts over {run:?}");
-        // Started beside it: at the front, clear of it. Its places skip the
-        // gate's east drum and the tower at x = 80, so its run reaches past
-        // that tower. The third's click 15 m past the first's run's end is
-        // over nobody, so its block stands against the walk's nearer end,
-        // clear of the first.
-        let beside = crate::town_layout::lane_x(run.1 + 15.0);
-        assert!(lane_order(&mut groups, &lane, 2, beside, beside));
-        let third = &groups.list[2];
-        let Some(Order::Move(at3)) = third.order else { panic!("no order") };
-        assert!(at3.y > at2.y, "the third stands at the front");
-        assert!(run_of(third).0 >= run.1, "and beside the first");
-    }
-
     /// The lane order at the points `a` and `b`, as the drag or the click
     /// gives it in battle, or as the deployment places it: the layout
     /// clamped to the deployment zone, the regiment standing at its
@@ -3577,92 +2258,9 @@ mod tests {
         for p in layout {
             let gd = &mut groups.list[p.g];
             (gd.anchor, gd.centroid, gd.facing, gd.files, gd.order, gd.lane) = (p.anchor, p.anchor, p.facing, p.files, None, p.lane);
+            gd.walk = p.walk;
         }
         placed
-    }
-
-    /// A regiment's point on the lane, its order's or else its anchor.
-    fn at_of(gd: &GroupData) -> Vec2 {
-        match gd.order {
-            Some(Order::Move(at)) => at,
-            _ => gd.anchor,
-        }
-    }
-
-    /// A regiment's run on the lane and its front and rear ranks' centres
-    /// across it, at its order's point or else its anchor.
-    fn stand_of(gd: &GroupData) -> ((f32, f32), f32, f32) {
-        let at = at_of(gd);
-        let pitch = crate::formation::lane_pitch(gd.chosen_spacing(), gd.kind);
-        let shift = if gd.count > gd.files as usize { crate::formation::lane_stagger(gd.chosen_spacing(), gd.kind) } else { 0.0 };
-        let half = (gd.files - 1) as f32 * 0.5 * pitch.x + 0.5 * shift + 0.5 * crate::sim::soldier::body_distance();
-        let half_d = (gd.count as u32).div_ceil(gd.files).saturating_sub(1) as f32 * 0.5 * pitch.y;
-        let u = crate::town_layout::lane_u(at.x);
-        ((u - half, u + half), at.y + half_d, at.y - half_d)
-    }
-
-    /// A placement on the walk over a thin line at the merlons takes the
-    /// rows the line leaves free: behind it, its front rank one rank behind
-    /// the line's rear rank, wherever its stretch meets the line's. A click
-    /// on the rows behind the line, a drag that starts there, and a drag
-    /// that starts beside the line and runs across its stretch all give
-    /// that, in battle and while deploying.
-    #[test]
-    fn a_placement_over_a_thin_line_goes_behind_it() {
-        let terrain = crate::terrain::build_terrain(crate::terrain::MapKind::WallDebug);
-        let z = crate::town_layout::WALL_Z;
-        let behind = Vec2::new(0.0, z - 50.0);
-        let rear = z - 2.0;
-        let cases = [
-            ("a click on the rows behind", Vec2::new(20.0, rear), Vec2::new(20.0, rear)),
-            ("a drag from the rows behind", Vec2::new(20.0, rear), Vec2::new(45.0, rear)),
-            ("a drag from beside across it", Vec2::new(-20.0, z), Vec2::new(30.0, z)),
-        ];
-        for deploy in [false, true] {
-            for (case, a, b) in cases {
-                let mut groups = Groups { list: (0..2).map(|_| archers(100, behind)).collect() };
-                // Two ranks of 50 at the merlons, x 0 to about 55.
-                assert!(lane_order_at(&mut groups, &terrain, 0, Vec2::new(0.0, z), Vec2::new(55.0, z), deploy));
-                assert_eq!(crate::formation::grid(&groups.list[0]).1, 2);
-                let (run, front, back) = stand_of(&groups.list[0]);
-                assert!(front > z + 2.0, "the line stands at the merlons, its front rank at {front}");
-                assert!(lane_order_at(&mut groups, &terrain, 1, a, b, deploy), "{case}: placed");
-                let (run2, front2, _) = stand_of(&groups.list[1]);
-                let pitch = crate::formation::lane_pitch(groups.list[1].chosen_spacing(), groups.list[1].kind).y;
-                println!("deploy {deploy}, {case}: run {run2:?} front {front2:.2}, the line's run {run:?} back {back:.2}");
-                assert!(run2.0 < run.1 && run2.1 > run.0, "deploy {deploy}, {case}: the run {run2:?} meets the line's {run:?}");
-                assert!((back - pitch - front2).abs() < 1e-3, "deploy {deploy}, {case}: front {front2} against the line's back {back}");
-            }
-        }
-    }
-
-    /// Where a line stands in the middle rows, rows are free in front of it
-    /// and behind it, and the point of the order across the walk chooses
-    /// between them: a click on the front rows over its stretch stands in
-    /// front of it, one on the rear rows behind it.
-    #[test]
-    fn the_point_across_the_walk_chooses_front_or_behind_when_both_are_free() {
-        let terrain = crate::terrain::build_terrain(crate::terrain::MapKind::WallDebug);
-        let lane = walk();
-        let z = crate::town_layout::WALL_Z;
-        for (across, in_front) in [(z + 2.0, true), (z - 2.0, false)] {
-            let mut groups = Groups { list: vec![archers(60, Vec2::new(30.0, z)), archers(20, Vec2::new(0.0, z - 50.0))] };
-            let pitch = crate::formation::lane_pitch(groups.list[0].chosen_spacing(), groups.list[0].kind).y;
-            // Two ranks of 30 about the walk's middle line.
-            let gd = &mut groups.list[0];
-            (gd.files, gd.lane, gd.order) = (30, true, Some(Order::Move(Vec2::new(30.0, z))));
-            let (run, front, back) = stand_of(&groups.list[0]);
-            assert!(front + pitch <= lane.across.1 && back - pitch >= lane.across.0, "free rows on both sides");
-            let p = Vec2::new(30.0, across);
-            assert!(lane_order_at(&mut groups, &terrain, 1, p, p, false));
-            let (run2, front2, back2) = stand_of(&groups.list[1]);
-            assert!(run2.0 < run.1 && run2.1 > run.0, "the run {run2:?} meets the line's {run:?}");
-            if in_front {
-                assert!((front2 - lane.across.1).abs() < 1e-3 && back2 >= front + pitch - 1e-3, "in front: {back2}..{front2}");
-            } else {
-                assert!((front2 - (back - pitch)).abs() < 1e-3, "behind: front {front2} against the line's back {back}");
-            }
-        }
     }
 
     /// Ctrl changes nothing on the wall's walk.
@@ -3679,361 +2277,281 @@ mod tests {
         assert_eq!(loose, tight);
     }
 
-    /// Bowmen told to shoot from the walk keep their run: nobody else is
-    /// placed on it while they still stand there.
+    /// Regiment `gd`'s spots on the walk, as world points.
+    fn spots_of(gd: &GroupData) -> Vec<Vec2> {
+        gd.walk.as_ref().expect("spots on the walk").points().collect()
+    }
+
+    /// Whether no two of `spots` stand nearer than two men's bodies.
+    fn apart(spots: &[Vec2]) -> bool {
+        let need = crate::sim::soldier::ready_body() - 1e-3;
+        let mut s = spots.to_vec();
+        s.sort_by(|a, b| a.x.total_cmp(&b.x));
+        (0..s.len()).all(|i| s[i + 1..].iter().take_while(|q| q.x - s[i].x < need).all(|q| q.distance(s[i]) >= need))
+    }
+
+    /// `p` is on the walk's rows and in no drum's stretch.
+    fn on_walk(lane: &Lane, p: Vec2) -> bool {
+        lane.contains(p) && crate::town_layout::drum_stretches().iter().all(|&(a, b)| p.x <= a + 1e-3 || p.x >= b - 1e-3)
+    }
+
+    /// The lane's measure of `x`, and the world's x of a measure.
+    fn u(x: f32) -> f32 {
+        crate::town_layout::lane_u(x)
+    }
+    fn x(u: f32) -> f32 {
+        crate::town_layout::lane_x(u)
+    }
+
+    /// `men` archers for each of `sizes`, standing behind the wall.
+    fn units(sizes: &[usize]) -> Groups {
+        let behind = Vec2::new(0.0, crate::town_layout::WALL_Z - 50.0);
+        Groups { list: sizes.iter().map(|&n| archers(n, behind)).collect() }
+    }
+
+    /// Gota's first unit: 500 archers dragged 184 files wide from the
+    /// walk's west end, three ranks of 184, 184 and 132; and its stretch.
+    fn thin_first(groups: &mut Groups, lane: &Lane) -> (f32, f32) {
+        let pitch = crate::formation::lane_pitch(crate::formation::FormSpacing::Normal, crate::unit_types::KIND_ARCHER).x;
+        let a = u(lane.along.0);
+        assert!(lane_order(groups, lane, 0, x(a), x(a + 84.0 * pitch + 0.01)));
+        let gd = &groups.list[0];
+        assert_eq!((gd.files, crate::formation::grid(gd).1), (184, 3));
+        gd.walk.as_ref().expect("spots").stretch()
+    }
+
+    /// The drags (from, to) and clicks (from == to) a test gives a second
+    /// unit along the walk, in the lane's measure: over the first's
+    /// stretch `on`, at its ends and past them.
+    fn second_orders(lane: &Lane, on: (f32, f32)) -> Vec<(f32, f32)> {
+        let ul = lane_measure(lane);
+        let mut out = Vec::new();
+        for p in [on.0 + 1.0, on.0 + 0.3 * (on.1 - on.0), 0.5 * (on.0 + on.1), on.0 + 0.8 * (on.1 - on.0), on.1 - 1.0, on.1 + 4.0, ul.along.1 - 2.0] {
+            for len in [0.0, 10.0, -10.0, 50.0, -50.0, 150.0, -150.0] {
+                out.push((p, (p + len).clamp(ul.along.0, ul.along.1)));
+            }
+        }
+        out
+    }
+
+    /// Gota's case: a thin 500, three ranks 184 files wide, leaves the
+    /// walk 530 free spots; a second 500 dragged or clicked anywhere over
+    /// it or past it takes 500 of them. Not one spot of the first changes,
+    /// and no two spots of the two stand nearer than two bodies. The same
+    /// with the second set down in deployment.
     #[test]
-    fn a_regiment_shooting_from_the_lane_keeps_its_run() {
+    fn a_second_unit_stands_behind_a_thin_one_and_moves_nobody() {
+        let lane = walk();
+        let terrain = crate::terrain::build_terrain(crate::terrain::MapKind::WallDebug);
+        let on = {
+            let mut groups = units(&[500, 500]);
+            thin_first(&mut groups, &lane)
+        };
+        for (a, b) in second_orders(&lane, on) {
+            let mut groups = units(&[500, 500]);
+            thin_first(&mut groups, &lane);
+            let (first, order) = (spots_of(&groups.list[0]), groups.list[0].order);
+            assert!(lane_order(&mut groups, &lane, 1, x(a), x(b)), "the second from {a} to {b} is given");
+            assert!(spots_of(&groups.list[0]) == first && groups.list[0].order == order, "from {a} to {b}: the first unchanged");
+            let second = spots_of(&groups.list[1]);
+            assert_eq!(second.len(), 500);
+            let all: Vec<Vec2> = first.iter().chain(&second).copied().collect();
+            assert!(apart(&all), "from {a} to {b}: no two spots too near");
+            assert!(second.iter().all(|&p| on_walk(&lane, p)), "from {a} to {b}: on the walk");
+        }
+        let z = crate::town_layout::WALL_Z;
+        for p in [on.0 + 20.0, 0.5 * (on.0 + on.1)] {
+            let mut groups = units(&[500, 500]);
+            thin_first(&mut groups, &lane);
+            let first = spots_of(&groups.list[0]);
+            assert!(lane_order_at(&mut groups, &terrain, 1, Vec2::new(x(p), z), Vec2::new(x(p), z), true));
+            assert!(spots_of(&groups.list[0]) == first && spots_of(&groups.list[1]).len() == 500, "deployed at {p}");
+        }
+    }
+
+    /// 200 men clicked or dragged onto the middle of a thin 500 stand in
+    /// the rows behind it and the holes its short last rank leaves, within
+    /// its stretch, and the 500 keeps every spot.
+    #[test]
+    fn a_small_unit_stands_behind_a_thin_one() {
+        let lane = walk();
+        let on = {
+            let mut groups = units(&[500, 200]);
+            thin_first(&mut groups, &lane)
+        };
+        let pitch = crate::formation::lane_pitch(crate::formation::FormSpacing::Normal, crate::unit_types::KIND_ARCHER);
+        // Orders whose stretch, widened to the 200's, stays over the 500.
+        let orders: Vec<(f32, f32)> = second_orders(&lane, on).into_iter().filter(|o| o.0.min(o.1) > on.0 + 60.0 && o.0.max(o.1) < on.1 - 60.0).collect();
+        assert!(orders.len() >= 5);
+        for (a, b) in orders {
+            let mut groups = units(&[500, 200]);
+            thin_first(&mut groups, &lane);
+            let first = spots_of(&groups.list[0]);
+            assert!(lane_order(&mut groups, &lane, 1, x(a), x(b)));
+            assert_eq!(spots_of(&groups.list[0]), first);
+            let second = spots_of(&groups.list[1]);
+            let back = first.iter().map(|p| p.y).fold(f32::INFINITY, f32::min);
+            let off: Vec<(Vec2, f32)> = second.iter().filter(|p| !(p.y < back + 0.5 * pitch.y && u(p.x) >= on.0 - 0.01 && u(p.x) <= on.1 + 0.01)).map(|p| (*p, u(p.x))).collect();
+            assert!(off.is_empty(), "from {a} to {b}: behind it, not {off:?} (back {back}, {on:?})");
+            assert!(apart(&first.iter().chain(&second).copied().collect::<Vec<_>>()));
+        }
+    }
+
+    /// With the thin 500 and a second 500 on the walk, a third 500 gets no
+    /// order, and the reason names its men and the free spots left.
+    #[test]
+    fn a_third_unit_is_refused_with_the_numbers() {
+        let lane = walk();
+        let mut groups = units(&[500, 500, 500]);
+        let on = thin_first(&mut groups, &lane);
+        assert!(lane_order(&mut groups, &lane, 1, x(on.1 + 4.0), x(on.1 + 4.0)));
+        let z = crate::town_layout::WALL_Z;
+        let mut notes = Vec::new();
+        let p = Vec2::new(x(0.5 * (on.0 + on.1)), z);
+        assert!(lane_layout_noted(&groups, &lane, &[2], p, p, LaneFrom::Click, &mut notes).is_empty());
+        assert_eq!(notes.len(), 1);
+        let free: usize = notes[0].split(" men and the walk ").nth(1).and_then(|r| r.split(' ').next()).and_then(|v| v.parse().ok()).expect(&notes[0]);
+        assert!(notes[0].starts_with("g2 has 500 men") && free < 500, "{}", notes[0]);
+        assert!(!lane_order(&mut groups, &lane, 2, p.x, p.x + 30.0));
+        assert!(groups.list[2].order.is_none() && groups.list[2].walk.is_none());
+    }
+
+    /// The drags of 500 archers onto an empty walk this test gives, and
+    /// the files and a hash of the spots each gave before the free spots
+    /// (commit 6bb5c32): the same block to the spot.
+    #[test]
+    fn drags_onto_an_empty_walk_lay_the_block_they_laid_before() {
+        const BEFORE: [(u32, u64); 20] = [
+            (100, 5746882207619289984), (100, 5746882207619289984), (117, 12669851615693083544), (111, 13960522743489796230),
+            (135, 3574480909348144366), (129, 11530793120923049101), (139, 8583544057815485085), (146, 1081397107685651485),
+            (155, 16198884173842687088), (164, 10191843679056217098), (173, 4606214740189500455), (181, 4595655581387271150),
+            (178, 3915267143878657196), (199, 12497896460929478449), (184, 16809897811705545431), (100, 5746882207619289984),
+            (202, 16069589258490931301), (100, 5746882207619289984), (100, 6777647781685154807), (100, 5746882207619289984),
+        ];
+        let lane = walk();
+        for (k, &(files, hash)) in BEFORE.iter().enumerate() {
+            let len = k as f32 * 9.7 + if k % 3 == 0 { 0.0 } else { 0.37 };
+            let a = -150.0 + k as f32 * 3.0;
+            let b = a + if k % 2 == 0 { len } else { -len };
+            let mut groups = units(&[500]);
+            let z = crate::town_layout::WALL_Z;
+            let layout = lane_layout(&groups, &lane, &[0], Vec2::new(a, z), Vec2::new(b, z));
+            apply_line_order(&mut groups, layout, Vec2::new(a, z), Vec2::new(b, z));
+            let mut spots = spots_of(&groups.list[0]);
+            spots.sort_by(|p, q| q.y.total_cmp(&p.y).then(p.x.total_cmp(&q.x)));
+            let mut h: u64 = 0xcbf29ce484222325;
+            let bytes = std::iter::once(groups.list[0].files).chain(spots.iter().flat_map(|p| [p.x.to_bits(), p.y.to_bits()])).flat_map(u32::to_le_bytes);
+            for byte in bytes {
+                h = (h ^ byte as u64).wrapping_mul(0x100000001b3);
+            }
+            assert_eq!((groups.list[0].files, h), (files, hash), "drag {k} from {a} to {b}");
+        }
+    }
+
+    /// A unit clicked again on itself keeps its spots: a full block laid
+    /// by a click, and the second of Gota's case standing behind the thin
+    /// first.
+    #[test]
+    fn a_unit_clicked_at_its_own_middle_keeps_its_spots() {
+        let lane = walk();
+        let mut groups = units(&[500, 500]);
+        let on = thin_first(&mut groups, &lane);
+        assert!(lane_order(&mut groups, &lane, 1, x(0.5 * (on.0 + on.1)), x(0.5 * (on.0 + on.1))));
+        for g in [0, 1] {
+            let (spots, at) = (spots_of(&groups.list[g]), groups.list[g].walk.as_ref().expect("spots").at);
+            let (lo, hi) = groups.list[g].walk.as_ref().expect("spots").stretch();
+            for c in [at.x, x(lo + 1.0), x(hi - 1.0)] {
+                assert!(lane_order(&mut groups, &lane, g, c, c));
+                assert_eq!(spots_of(&groups.list[g]), spots, "unit {g} clicked at {c}");
+            }
+        }
+    }
+
+    /// Two to four units of 150 to 500 ordered onto the walk in a seeded
+    /// random order of drags and clicks, 200 sequences: every order is
+    /// given while the walk's free spots hold the unit, and is refused only
+    /// with fewer free spots than men; no other unit's spot ever changes,
+    /// and no two spots on the walk stand nearer than two bodies.
+    #[test]
+    fn random_orders_onto_the_walk_take_free_spots_only() {
+        let lane = walk();
+        let ul = lane_measure(&lane);
+        let mut seed: u64 = 0x2545_f491_4f6c_dd1d;
+        let mut next = move |m: u32| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((seed >> 33) as u32) % m
+        };
+        let z = crate::town_layout::WALL_Z;
+        let (mut given, mut refused) = (0, 0);
+        for _ in 0..200 {
+            let sizes: Vec<usize> = (0..2 + next(3)).map(|_| [150, 200, 300, 400, 500][next(5) as usize]).collect();
+            let mut groups = units(&sizes);
+            for _ in 0..sizes.len() + 2 {
+                let g = next(sizes.len() as u32) as usize;
+                let a = ul.along.0 + (ul.along.1 - ul.along.0) * next(1000) as f32 / 1000.0;
+                let b = if next(2) == 0 { a } else { (a + next(160) as f32 - 80.0).clamp(ul.along.0, ul.along.1) };
+                let others: Vec<(usize, Vec<Vec2>)> = (0..sizes.len()).filter(|&h| h != g && groups.list[h].walk.is_some()).map(|h| (h, spots_of(&groups.list[h]))).collect();
+                let held: usize = others.iter().map(|o| o.1.len()).sum();
+                let mut notes = Vec::new();
+                let from = if a == b { LaneFrom::Click } else { LaneFrom::Drag };
+                let layout = lane_layout_noted(&groups, &lane, &[g], Vec2::new(x(a), z), Vec2::new(x(b), z), from, &mut notes);
+                if layout.is_empty() {
+                    refused += 1;
+                    let free: usize = notes[0].split(" men and the walk ").nth(1).and_then(|r| r.split(' ').next()).and_then(|v| v.parse().ok()).expect(&notes[0]);
+                    assert!(free < sizes[g], "{}", notes[0]);
+                    assert!(held + sizes[g] > 800, "refused with {held} spots held and {} men: {}", sizes[g], notes[0]);
+                    continue;
+                }
+                given += 1;
+                apply_line_order(&mut groups, layout, Vec2::new(x(a), z), Vec2::new(x(b), z));
+                for (h, spots) in &others {
+                    assert_eq!(&spots_of(&groups.list[*h]), spots, "unit {h} unchanged by unit {g}'s order");
+                }
+                let mine = spots_of(&groups.list[g]);
+                assert_eq!(mine.len(), sizes[g]);
+                let all: Vec<Vec2> = others.iter().flat_map(|o| o.1.iter().copied()).chain(mine.iter().copied()).collect();
+                assert!(apart(&all), "unit {g} from {a} to {b}");
+                assert!(mine.iter().all(|&p| on_walk(&lane, p)));
+            }
+        }
+        assert!(given > 300 && refused > 0, "{given} given, {refused} refused");
+    }
+
+    /// Bowmen told to shoot from the walk keep their spots: nobody else is
+    /// placed on them while they still stand there.
+    #[test]
+    fn a_regiment_shooting_from_the_lane_keeps_its_spots() {
         let lane = walk();
         let behind = Vec2::new(0.0, crate::town_layout::WALL_Z - 50.0);
-        let mut groups = Groups { list: (0..2).map(|_| archers(200, behind)).collect() };
+        let mut groups = units(&[200, 200]);
         assert!(lane_order(&mut groups, &lane, 0, 0.0, 8.0));
-        let held = run_of(&groups.list[0]);
+        let held = spots_of(&groups.list[0]);
         let gd = &mut groups.list[0];
         let Some(Order::Move(at)) = gd.order else { panic!("no order") };
         (gd.anchor, gd.centroid) = (at, at);
         gd.order = Some(Order::Attack(1));
-        let runs: Vec<(f32, f32)> = lane_runs(&groups, &lane, 0, &[1]).iter().map(|h| h.run).collect();
-        assert_eq!(runs, vec![held]);
-        // Once its men have left the walk the run is free.
+        assert_eq!(walk_taken(&groups, &lane, 0, &[1]), held);
+        // Once its men have left the walk its spots are free.
         groups.list[0].centroid = behind;
-        assert!(lane_runs(&groups, &lane, 0, &[1]).is_empty());
+        assert!(walk_taken(&groups, &lane, 0, &[1]).is_empty());
     }
 
-    /// A regiment holding on the walk turned to face along it: its run is
-    /// its two ranks' depth along the walk, its places nearest the walk's
-    /// back edge are its outer file on that side, and the next regiment
-    /// dragged from beside that run is placed clear of it.
+    /// A regiment holding on the walk turned to face along it, with no
+    /// spots of its own, holds its block's places as its slots lay them,
+    /// and the next regiment clicked beside it takes none near them.
     #[test]
-    fn a_block_facing_along_the_walk_holds_its_depth() {
+    fn a_block_facing_along_the_walk_holds_its_places() {
         let lane = walk();
         let at = Vec2::new(0.0, crate::town_layout::WALL_Z);
-        let behind = Vec2::new(0.0, crate::town_layout::WALL_Z - 50.0);
         let mut held = archers(100, at);
         held.files = 50;
         held.anchor = at;
         held.facing = crate::formation::facing_of(Vec2::X);
-        let mut groups = Groups { list: vec![held, archers(100, behind)] };
-        let gd = &groups.list[0];
-        let pitch = crate::formation::lane_pitch(gd.chosen_spacing(), gd.kind);
-        let stagger = crate::formation::lane_stagger(gd.chosen_spacing(), gd.kind);
-        let half = 0.5 * pitch.y + 0.5 * crate::sim::soldier::body_distance();
-        let back = at.y - (49.0 * 0.5 * pitch.x + 0.5 * stagger);
-        let runs = lane_runs(&groups, &lane, 0, &[1]);
-        assert_eq!(runs.len(), 1);
-        // The run is in the lane's measure, the drums left out (`lane_u`).
-        let ((lo, hi), rear) = (runs[0].run, runs[0].back);
-        let u = crate::town_layout::lane_u(at.x);
-        assert!((lo - (u - half)).abs() < 1e-4 && (hi - (u + half)).abs() < 1e-4, "the run ({lo}, {hi}) is the block's depth");
-        assert!((rear - back).abs() < 1e-4, "the rear {rear} is the outer file at {back}");
-        assert!(lane_order(&mut groups, &lane, 1, crate::town_layout::lane_x(lo - 1.0), crate::town_layout::lane_x(lo - 1.0)));
-        let next = run_of(&groups.list[1]);
-        assert!(
-            next.0 >= hi + LINE_REG_GAP - 0.01 || next.1 <= lo - LINE_REG_GAP + 0.01,
-            "the run {next:?} is clear of ({lo}, {hi})"
-        );
-    }
-
-    /// Regiment `g` dragged onto the walk from `from` (the lane's measure)
-    /// along `dir`, `files` wide: a drag of the fewest files at five ranks
-    /// and a file's pitch for each file more.
-    fn laid_wide(groups: &mut Groups, lane: &Lane, g: usize, from: f32, dir: f32, files: u32) {
-        let x = crate::town_layout::lane_x;
-        let pitch = crate::formation::lane_pitch(crate::formation::FormSpacing::Normal, crate::unit_types::KIND_ARCHER).x;
-        let len = (files - groups.list[g].count.div_ceil(5) as u32) as f32 * pitch + 0.5 * pitch;
-        assert!(lane_order(groups, lane, g, x(from), x(from + len * dir)));
-        assert_eq!(groups.list[g].files, files, "g{g} laid {files} files wide");
-    }
-
-    /// Whether two runs along the walk stand within `LINE_REG_GAP` of each
-    /// other: one regiment behind or before the other.
-    fn overlap(a: (f32, f32), b: (f32, f32)) -> bool {
-        a.0 < b.1 + LINE_REG_GAP - 1e-3 && b.0 < a.1 + LINE_REG_GAP - 1e-3
-    }
-
-    /// The checks after an order that unstacked `stack`, which stood over
-    /// `was` along the walk: every regiment on the walk and clear of every
-    /// other (`walk_holds`), the ordered one `g` at its fewest files, the
-    /// stack's regiments side by side, no narrower than their fewest files,
-    /// its end away from `g` where it was or, slid away from `g`, at the
-    /// walk's end, and only as narrow as needed: one more file for any of
-    /// them would not fit the walk. Returns the runs.
-    fn unstacked(groups: &Groups, ul: &Lane, g: usize, stack: &[usize], was: (f32, f32)) -> Vec<(f32, f32)> {
-        let runs = walk_holds(groups, ul, &[g]);
-        let lo = stack.iter().map(|&m| runs[m].0).fold(f32::INFINITY, f32::min);
-        let hi = stack.iter().map(|&m| runs[m].1).fold(f32::NEG_INFINITY, f32::max);
-        let kept = if runs[g].0 > hi { [was.0, ul.along.0].iter().any(|e| (lo - e).abs() < 1e-3) } else { [was.1, ul.along.1].iter().any(|e| (hi - e).abs() < 1e-3) };
-        assert!(kept, "the stack keeps its end away from the ordered one: {runs:?}, the stack was {was:?}");
-        for &m in stack {
-            let gd = &groups.list[m];
-            assert!(gd.files as usize >= gd.count.div_ceil(5) && crate::formation::grid(gd).1 <= 5, "g{m} at {} files", gd.files);
-            assert!(gd.lane && gd.reform && matches!(gd.order, Some(Order::Move(_))), "g{m} re-dresses as an order of its own gives");
-        }
-        let total = |extra: usize| -> f32 {
-            let on: Vec<usize> = (0..groups.list.len()).filter(|&h| groups.list[h].order.is_some()).collect();
-            on.iter().map(|&h| walk_width(groups.list[h].count as u32, groups.list[h].files + u32::from(h == extra))).sum::<f32>() + (on.len() - 1) as f32 * LINE_REG_GAP
-        };
-        assert!(total(usize::MAX) <= ul.along.1 - ul.along.0 + 1e-3);
-        for &m in stack {
-            let gd = &groups.list[m];
-            if (gd.files as usize) < gd.count {
-                assert!(total(m) > ul.along.1 - ul.along.0 + 1e-3, "g{m} at {} files could stand wider", gd.files);
-            }
-        }
-        runs
-    }
-
-    /// The new sweep's set-up 11: two 300s dragged from one end of the
-    /// walk 157 files wide, two ranks each, the second behind the first in
-    /// its free rows, a stack 173.35 m long, and 51.15 m free; a third 300
-    /// needs 66.65 m. Every click and drag of the third on the free walk or
-    /// on the stack is given: the two are laid side by side from the walk's
-    /// end, the one nearer the third narrowed first, and the third stands at
-    /// its fewest files. With one of the two attacking, the stack may not
-    /// move and the third is refused, the refusal naming it. Mirrored.
-    #[test]
-    fn two_stacked_regiments_stand_side_by_side_for_a_third() {
-        let lane = walk();
-        let z = crate::town_layout::WALL_Z;
-        let ul = lane_measure(&lane);
-        let x = crate::town_layout::lane_x;
-        for east in [false, true] {
-            let s = if east { -1.0 } else { 1.0 };
-            let from = if east { ul.along.1 } else { ul.along.0 };
-            let laid = || {
-                let mut groups = Groups { list: (0..3).map(|k| archers(300, Vec2::new(-60.0 + 40.0 * k as f32, z - 40.0))).collect() };
-                laid_wide(&mut groups, &lane, 0, from, s, 157);
-                laid_wide(&mut groups, &lane, 1, from, s, 157);
-                groups
-            };
-            let groups = laid();
-            let (a, b) = (run_of(&groups.list[0]), run_of(&groups.list[1]));
-            assert_eq!((crate::formation::grid(&groups.list[0]).1, crate::formation::grid(&groups.list[1]).1), (2, 2));
-            assert!(overlap(a, b), "the second behind the first: {a:?} {b:?}");
-            assert!((a.1 - a.0 - 173.35).abs() < 0.01 && (a.0 - b.0).abs() < 1e-3);
-            let free = if east { (ul.along.0, a.0 - LINE_REG_GAP) } else { (a.1 + LINE_REG_GAP, ul.along.1) };
-            println!("east {east}: stack {a:?}, free {free:?}, {:.2} m", free.1 - free.0);
-            assert!(free.1 - free.0 < walk_width(300, 60));
-            for (p, q) in orders_on(free, a) {
-                let mut groups = laid();
-                assert!(lane_order(&mut groups, &lane, 2, x(p), x(q)), "east {east}: the third at {p:.1} to {q:.1} gets its order");
-                let runs = unstacked(&groups, &ul, 2, &[0, 1], a);
-                let files: Vec<u32> = groups.list.iter().map(|g| g.files).collect();
-                println!("east {east}, {p:.1} to {q:.1}: {runs:?} files {files:?}");
-                // The nearer the third narrowed first: at its fewest files.
-                let near = if (runs[0].0 - runs[1].0) * s > 0.0 { 0 } else { 1 };
-                assert_eq!(files[near], 60, "the nearer one at its fewest files");
-            }
-            let mut groups = laid();
-            let gd = &mut groups.list[1];
-            let Some(Order::Move(at)) = gd.order else { panic!("no order") };
-            (gd.anchor, gd.centroid, gd.order) = (at, at, Some(Order::Attack(9)));
-            let kept = groups.list.iter().map(|gd| (gd.order, gd.files)).collect::<Vec<_>>();
-            let p = 0.5 * (free.0 + free.1);
-            let mut notes = Vec::new();
-            let layout = lane_layout_noted(&groups, &lane, &[2], Vec2::new(x(p), z), Vec2::new(x(p), z), LaneFrom::Click, &mut notes);
-            println!("east {east}, one attacking: {}", notes.join("; "));
-            assert!(layout.is_empty() && notes.iter().any(|n| n.contains("(may not move)")));
-            assert!(!lane_order(&mut groups, &lane, 2, x(p), x(p)));
-            assert!(groups.list.iter().map(|gd| (gd.order, gd.files)).collect::<Vec<_>>() == kept, "nobody changed");
-        }
-    }
-
-    /// Regiment `g` standing on the walk `files` wide from `from` (the
-    /// lane's measure) along `dir`, its front rank at `front` across the
-    /// walk, placed as an order gives it (`apply_line_order`): a state the
-    /// set-ups' orders reached as the regiments came and went, which no one
-    /// order onto the walk lays.
-    fn stand(groups: &mut Groups, lane: &Lane, g: usize, from: f32, dir: f32, files: u32, front: f32) {
-        let gd = &groups.list[g];
-        let w = walk_width(gd.count as u32, files);
-        let ranks = (gd.count as u32).div_ceil(files);
-        let pitch = crate::formation::lane_pitch(crate::formation::FormSpacing::Normal, crate::unit_types::KIND_ARCHER).y;
-        let anchor = Vec2::new(crate::town_layout::lane_x(from + 0.5 * w * dir), front - (ranks - 1) as f32 * 0.5 * pitch);
-        apply_line_order(groups, vec![LinePlacement { g, anchor, facing: lane.facing(), files, lane: true }], anchor, anchor);
-        assert!((run_of(&groups.list[g]).0 - if dir > 0.0 { from } else { from - w }).abs() < 1e-3);
-    }
-
-    /// The first sweep's set-up 23 at 24.4 s, its rows as the men's places
-    /// stood: three 150s from one end of the walk, one two ranks deep and
-    /// 100 files wide with its front rank a rank and a half behind the
-    /// battlement, one 80 files wide beside it at the battlement, and one
-    /// in a single rank of 150 files behind and over both: a stack 202.30 m
-    /// long, 22.2 m free, and no row a regiment's men fill. A fourth 150
-    /// needs 33.65 m, a 300 66.65 m. The 80 alone reaches the stack's end,
-    /// but narrowed in its rows it would not stand within the single rank's
-    /// stretch, so every click and drag of either on the free walk or on the
-    /// stack is given by laying the three side by side from the walk's end
-    /// in the order of their middles, the 100, the single rank, the 80, the
-    /// nearest narrowed first and each only as far as needed, and the
-    /// ordered one stands at its fewest files. Mirrored.
-    #[test]
-    fn three_stacked_regiments_make_room_for_a_fourth() {
-        let lane = walk();
-        let z = crate::town_layout::WALL_Z;
-        let ul = lane_measure(&lane);
-        let x = crate::town_layout::lane_x;
-        let pitch = crate::formation::lane_pitch(crate::formation::FormSpacing::Normal, crate::unit_types::KIND_ARCHER).y;
-        for men in [150, 300] {
-            for east in [false, true] {
-                let s = if east { -1.0 } else { 1.0 };
-                let from = if east { ul.along.1 } else { ul.along.0 };
-                let laid = || {
-                    let mut groups = Groups { list: (0..3).map(|k| archers(150, Vec2::new(-60.0 + 40.0 * k as f32, z - 40.0))).collect() };
-                    groups.list.push(archers(men, Vec2::new(60.0, z - 40.0)));
-                    stand(&mut groups, &lane, 0, from, s, 100, lane.across.1 - 1.5 * pitch);
-                    stand(&mut groups, &lane, 1, from + s * (walk_width(150, 100) + LINE_REG_GAP), s, 80, lane.across.1);
-                    stand(&mut groups, &lane, 2, from, s, 150, lane.across.1 - 3.5 * pitch);
-                    groups
-                };
-                let groups = laid();
-                let runs: Vec<(f32, f32)> = (0..3).map(|g| run_of(&groups.list[g])).collect();
-                assert!(!overlap(runs[0], runs[1]) && overlap(runs[2], runs[0]) && overlap(runs[2], runs[1]), "the single rank over both");
-                let stack = (runs.iter().map(|r| r.0).fold(f32::INFINITY, f32::min), runs.iter().map(|r| r.1).fold(f32::NEG_INFINITY, f32::max));
-                assert!((stack.1 - stack.0 - 202.30).abs() < 0.02, "the stack {stack:?}");
-                let free = if east { (ul.along.0, stack.0 - LINE_REG_GAP) } else { (stack.1 + LINE_REG_GAP, ul.along.1) };
-                println!("{men}, east {east}: {runs:?}, free {:.2} m", free.1 - free.0);
-                assert!(free.1 - free.0 < walk_width(150, 30));
-                for (p, q) in orders_on(free, stack) {
-                    let mut groups = laid();
-                    assert!(lane_order(&mut groups, &lane, 3, x(p), x(q)), "{men}, east {east}: the fourth at {p:.1} to {q:.1} gets its order");
-                    let files: Vec<u32> = groups.list.iter().map(|g| g.files).collect();
-                    {
-                        let runs = unstacked(&groups, &ul, 3, &[0, 1, 2], stack);
-                        println!("{men}, east {east}, {p:.1} to {q:.1}: {runs:?} files {files:?}");
-                        assert!((runs[2].0 - runs[0].0) * s > 0.0 && (runs[1].0 - runs[2].0) * s > 0.0, "in the order of their middles");
-                        let near = (0..3).min_by(|&i, &j| (runs[i].0 - runs[3].0).abs().total_cmp(&(runs[j].0 - runs[3].0).abs())).unwrap_or(0);
-                        assert_eq!(files[near], 30, "the nearest at its fewest files");
-                    }
-                }
-            }
-        }
-    }
-
-    /// A stack whose end nearer the order is one regiment's alone, which
-    /// can be narrowed in its rows to stand within the other's stretch: a
-    /// 150 laid in one rank of 150 files from the walk's end, a 150 laid
-    /// behind it, then the first laid again 100 files wide from that end,
-    /// two ranks in the rows behind the second. The single rank reaches
-    /// 54.45 m past the other; 59.4 m are free and a 300 needs 66.65 m.
-    /// Every click and drag of the 300 on the free walk or on the stack is
-    /// given: the single rank is narrowed in its rows to the most files that
-    /// stand within the other's stretch, keeping its end at the walk's end,
-    /// and the other is untouched. Mirrored.
-    #[test]
-    fn a_stack_narrows_one_regiment_in_its_rows_where_that_is_enough() {
-        let lane = walk();
-        let z = crate::town_layout::WALL_Z;
-        let ul = lane_measure(&lane);
-        let x = crate::town_layout::lane_x;
-        for east in [false, true] {
-            let s = if east { -1.0 } else { 1.0 };
-            let from = if east { ul.along.1 } else { ul.along.0 };
-            let laid = || {
-                let mut groups = Groups { list: vec![archers(150, Vec2::new(-60.0, z - 40.0)), archers(150, Vec2::new(-20.0, z - 40.0)), archers(300, Vec2::new(60.0, z - 40.0))] };
-                laid_wide(&mut groups, &lane, 0, from, s, 150);
-                laid_wide(&mut groups, &lane, 1, from, s, 150);
-                // Behind the single rank three rows are free: 50 files at the
-                // least, and a file's pitch of drag for each file more.
-                let pitch = crate::formation::lane_pitch(crate::formation::FormSpacing::Normal, crate::unit_types::KIND_ARCHER).x;
-                assert!(lane_order(&mut groups, &lane, 0, x(from), x(from + s * (50.5 * pitch))));
-                assert_eq!(groups.list[0].files, 100);
-                groups
-            };
-            let groups = laid();
-            let (a, b) = (run_of(&groups.list[0]), run_of(&groups.list[1]));
-            println!("east {east}: {a:?} {b:?}, ranks {} {}", crate::formation::grid(&groups.list[0]).1, crate::formation::grid(&groups.list[1]).1);
-            assert!(overlap(a, b) && b.1 - b.0 > a.1 - a.0 + 50.0);
-            let free = if east { (ul.along.0, b.0 - LINE_REG_GAP) } else { (b.1 + LINE_REG_GAP, ul.along.1) };
-            assert!(free.1 - free.0 < walk_width(300, 60));
-            let before = (groups.list[0].order, groups.list[0].files);
-            for (p, q) in orders_on(free, b) {
-                let mut groups = laid();
-                assert!(lane_order(&mut groups, &lane, 2, x(p), x(q)), "east {east}: the 300 at {p:.1} to {q:.1} gets its order");
-                let runs = walk_holds_stacked(&groups, &ul);
-                println!("east {east}, {p:.1} to {q:.1}: {runs:?} files {:?}", groups.list.iter().map(|g| g.files).collect::<Vec<_>>());
-                assert!(at_fewest(&groups.list[2]), "the 300 at its fewest files");
-                assert!((groups.list[0].order, groups.list[0].files) == before, "the other untouched");
-                let gd = &groups.list[1];
-                assert!(gd.files < 150 && overlap(runs[0], runs[1]), "the single rank narrowed, still behind the other");
-                assert!(runs[1].0 >= runs[0].0 - 1e-3 && runs[1].1 <= runs[0].1 + 1e-3, "within the other's stretch");
-                assert!(walk_width(150, gd.files + 1) > runs[0].1 - runs[0].0 + 0.01, "the most files within it: {}", gd.files);
-                assert!((if east { ul.along.1 - runs[1].1 } else { runs[1].0 - ul.along.0 }).abs() < 1e-3, "keeping its end at the walk's end");
-                assert!(gd.lane && gd.reform && matches!(gd.order, Some(Order::Move(_))));
-            }
-        }
-    }
-
-    /// `walk_holds` for a walk whose regiments may stand behind each other:
-    /// every regiment on the walk, every two clear of each other or in rows
-    /// apart.
-    fn walk_holds_stacked(groups: &Groups, ul: &Lane) -> Vec<(f32, f32)> {
-        let runs: Vec<(f32, f32)> = groups.list.iter().map(run_of).collect();
-        let rows = |gd: &GroupData| {
-            let Some(Order::Move(at)) = gd.order else { panic!("no order") };
-            let (_, ranks, pitch) = crate::formation::grid(gd);
-            (at.y - (ranks - 1) as f32 * 0.5 * pitch.y, at.y + (ranks - 1) as f32 * 0.5 * pitch.y)
-        };
-        for (i, r) in runs.iter().enumerate() {
-            assert!(r.0 >= ul.along.0 - 1e-3 && r.1 <= ul.along.1 + 1e-3, "g{i} {r:?} on the walk");
-            for (j, q) in runs.iter().enumerate().take(i) {
-                if overlap(*r, *q) {
-                    let (a, b) = (rows(&groups.list[i]), rows(&groups.list[j]));
-                    assert!(a.1 < b.0 - 0.5 || b.1 < a.0 - 0.5, "g{i} rows {a:?} apart from g{j} rows {b:?}");
-                }
-            }
-        }
-        runs
-    }
-
-    /// Whether regiment `g` stands at its fewest files, five ranks deep.
-    fn at_fewest(gd: &GroupData) -> bool {
-        (gd.files as usize, crate::formation::grid(gd).1) == (gd.count.div_ceil(5), 5)
-    }
-
-    /// A stack of two 150s at the walk's end, 120 files and two ranks
-    /// each, and a 150 three ranks deep at the other end: a fourth clicked
-    /// or dragged on the free walk between them, on the stack or on the lone
-    /// one is given and the stack keeps its blocks: the fourth stands in
-    /// the walk's back row over the three where its single rank fits, and
-    /// elsewhere the lone one is narrowed for it. Mirrored.
-    #[test]
-    fn a_stack_stays_where_free_walk_elsewhere_is_enough() {
-        let lane = walk();
-        let z = crate::town_layout::WALL_Z;
-        let ul = lane_measure(&lane);
-        let x = crate::town_layout::lane_x;
-        for east in [false, true] {
-            let s = if east { -1.0 } else { 1.0 };
-            let (from, to) = if east { (ul.along.1, ul.along.0) } else { (ul.along.0, ul.along.1) };
-            let laid = || {
-                let mut groups = Groups { list: (0..4).map(|k| archers(150, Vec2::new(-60.0 + 40.0 * k as f32, z - 40.0))).collect() };
-                laid_wide(&mut groups, &lane, 0, from, s, 120);
-                laid_wide(&mut groups, &lane, 1, from, s, 120);
-                laid_wide(&mut groups, &lane, 2, to, -s, 50);
-                groups
-            };
-            let groups = laid();
-            let runs: Vec<(f32, f32)> = (0..3).map(|g| run_of(&groups.list[g])).collect();
-            assert!(overlap(runs[0], runs[1]) && !overlap(runs[0], runs[2]));
-            let free = if east { (runs[2].1 + LINE_REG_GAP, runs[0].0 - LINE_REG_GAP) } else { (runs[0].1 + LINE_REG_GAP, runs[2].0 - LINE_REG_GAP) };
-            println!("east {east}: {runs:?}, free {:.2} m", free.1 - free.0);
-            assert!(free.1 - free.0 < walk_width(150, 30));
-            let before: Vec<(Option<Order>, u32)> = groups.list.iter().map(|gd| (gd.order, gd.files)).collect();
-            let mut made = 0;
-            for (p, q) in orders_on(free, runs[0]).into_iter().chain(orders_on(free, runs[2])) {
-                let mut groups = laid();
-                assert!(lane_order(&mut groups, &lane, 3, x(p), x(q)), "east {east}: the fourth at {p:.1} to {q:.1} gets its order");
-                walk_holds_stacked(&groups, &ul);
-                for g in [0, 1] {
-                    assert!((groups.list[g].order, groups.list[g].files) == before[g], "east {east}, {p:.1} to {q:.1}: the stack's g{g} untouched");
-                }
-                if at_fewest(&groups.list[3]) {
-                    made += 1;
-                    assert!(groups.list[2].files < 50, "the lone one narrowed");
-                }
-            }
-            println!("east {east}: {made} orders made room");
-            assert!(made > 0);
-        }
+        let mut groups = Groups { list: vec![held, archers(100, at - Vec2::new(0.0, 50.0))] };
+        let taken = walk_taken(&groups, &lane, 0, &[1]);
+        assert_eq!(taken.len(), 100);
+        assert!(lane_order(&mut groups, &lane, 1, 1.0, 1.0));
+        let next = spots_of(&groups.list[1]);
+        assert!(apart(&taken.iter().chain(&next).copied().collect::<Vec<_>>()));
     }
 }

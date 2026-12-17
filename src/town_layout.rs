@@ -346,7 +346,8 @@ pub fn lane_x(u: f32) -> f32 {
 /// How far along the walk from the point at `x`, outside every drum
 /// stretch, a place `off` along the lane's measure stands in the world:
 /// `off` and the length of each drum stretch it crosses, so a place that
-/// crosses none stands exactly `off` from it.
+/// crosses none stands exactly `off` from it. A point on a stretch's east
+/// end (`lane_x` of a measure there) is past it to within a millimetre.
 pub fn lane_skip(x: f32, off: f32) -> f32 {
     let (ua, up) = (lane_u(x), lane_u(x) + off);
     let mut out = off;
@@ -354,7 +355,7 @@ pub fn lane_skip(x: f32, off: f32) -> f32 {
         let us = lane_u(a);
         if off > 0.0 && us > ua && us <= up {
             out += b - a;
-        } else if off < 0.0 && us <= ua && us > up && x >= b {
+        } else if off < 0.0 && us <= ua && us > up && x >= b - 1e-3 {
             out -= b - a;
         }
     }
