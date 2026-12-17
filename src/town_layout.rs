@@ -1672,17 +1672,18 @@ impl FineGround {
     }
 
     /// The blocked cells that reach into the square of half-side `r` round
-    /// `c`, each given to `f` as its two corners: what a body of radius `r`
-    /// at `c` can touch (`Terrain::body_touch`). A cell on the grid is
-    /// blocked by its own flag; with `feet` given, a drum's floor cell is
-    /// blocked where the man whose feet are there may not stand on it
-    /// (`blocked_on`). Where the square reaches past the grid's edge the
-    /// cells are continued there, and `off_grid` tells whether the one with
-    /// the given centre is blocked. With the square on the grid, the
-    /// clearance of `c`'s cell over `r` and a cell's diagonal, and no
-    /// drum's floor cell to read at `feet` near, nothing is read.
+    /// `c`, each given to `f` as its two corners and whether it is a drum's
+    /// floor cell read at `feet`: what a body of radius `r` at `c` can touch
+    /// (`Terrain::body_touch`). A cell on the grid is blocked by its own
+    /// flag; with `feet` given, a drum's floor cell is blocked where the man
+    /// whose feet are there may not stand on it (`blocked_on`). Where the
+    /// square reaches past the grid's edge the cells are continued there,
+    /// and `off_grid` tells whether the one with the given centre is
+    /// blocked. With the square on the grid, the clearance of `c`'s cell
+    /// over `r` and a cell's diagonal, and no drum's floor cell to read at
+    /// `feet` near, nothing is read.
     #[inline]
-    pub fn blocked_cells(&self, c: Vec2, r: f32, feet: Option<f32>, off_grid: impl Fn(Vec2) -> bool, mut f: impl FnMut(Vec2, Vec2)) {
+    pub fn blocked_cells(&self, c: Vec2, r: f32, feet: Option<f32>, off_grid: impl Fn(Vec2) -> bool, mut f: impl FnMut(Vec2, Vec2, bool)) {
         let (lo, hi) = (c - Vec2::splat(r), c + Vec2::splat(r));
         if self.index(lo.x, lo.y).is_some()
             && self.index(hi.x, hi.y).is_some()
@@ -1696,23 +1697,69 @@ impl FineGround {
             for i in a.x as i64..=b.x as i64 {
                 let corner = self.origin + Vec2::new(i as f32, k as f32) * FINE;
                 let on = i >= 0 && k >= 0 && (i as usize) < self.nx && (k as usize) < self.nz;
-                let blocked = if on {
+                let (blocked, floor) = if on {
                     let at = k as usize * self.nx + i as usize;
                     match feet {
                         Some(feet) if self.flags[at] & F_FLOORS != 0 => {
                             let floors = self.cell_floors(i as usize, k as usize).expect("a floor cell has floors");
-                            crate::town_fill::pick(floors, feet).is_none_or(|fl| !fl.open())
+                            (crate::town_fill::pick(floors, feet).is_none_or(|fl| !fl.open()), true)
                         }
-                        _ => self.flags[at] & F_BLOCKED != 0,
+                        _ => (self.flags[at] & F_BLOCKED != 0, false),
                     }
                 } else {
-                    off_grid(corner + Vec2::splat(0.5 * FINE))
+                    (off_grid(corner + Vec2::splat(0.5 * FINE)), false)
                 };
                 if blocked {
-                    f(corner, corner + Vec2::splat(FINE));
+                    f(corner, corner + Vec2::splat(FINE), floor);
                 }
             }
         }
+    }
+
+    /// Whether a drum's floor cell (`floors`) lies in the box from `lo` to
+    /// `hi`.
+    #[inline]
+    pub fn floors_in(&self, lo: Vec2, hi: Vec2) -> bool {
+        if !self.meets(lo, hi) || !self.drum_near(lo, hi) {
+            return false;
+        }
+        let (a, b) = (((lo - self.origin) / FINE).floor(), ((hi - self.origin) / FINE).floor());
+        let (i0, k0) = (a.x.max(0.0) as usize, a.y.max(0.0) as usize);
+        let (i1, k1) = ((b.x as usize).min(self.nx - 1), (b.y as usize).min(self.nz - 1));
+        (k0..=k1).any(|k| (i0..=i1).any(|i| self.flags[k * self.nx + i] & F_FLOORS != 0))
+    }
+
+    /// The floor a man whose feet are at `feet` stands on in the drum cell
+    /// `(i, k)`: the cell's floor at his feet (town_fill.rs `pick`) where it
+    /// is within a step of them and no closed ledge. None elsewhere.
+    #[inline]
+    pub fn floor_of(&self, i: usize, k: usize, feet: f32) -> Option<&crate::town_fill::Floor> {
+        let fl = crate::town_fill::pick(self.cell_floors(i, k)?, feet)?;
+        (crate::town_fill::steps(fl.h, feet) && fl.flags & crate::town_fill::FL_LEDGE == 0).then_some(fl)
+    }
+
+    /// How far from `p` the stone and drops of the floors a man whose feet
+    /// are at `feet` stands on lie, as those floors' cells read them: the
+    /// least, over the drum cells round `p` with a floor of his
+    /// (`floor_of`), of the way to the cell's centre and on from it to its
+    /// stone (`Floor::sdf`). `cap` where that is `cap` or more. Off the
+    /// drums' cells this carries their floors' distance out onto the
+    /// ground beside them (the walk outside a door).
+    pub fn floor_cone(&self, p: Vec2, feet: f32, cap: f32) -> f32 {
+        let (a, b) = (((p - Vec2::splat(cap) - self.origin) / FINE).floor(), ((p + Vec2::splat(cap) - self.origin) / FINE).floor());
+        let (i0, k0) = (a.x.max(0.0) as usize, a.y.max(0.0) as usize);
+        let (i1, k1) = ((b.x.max(0.0) as usize).min(self.nx - 1), (b.y.max(0.0) as usize).min(self.nz - 1));
+        let mut best = cap;
+        for k in k0..=k1 {
+            for i in i0..=i1 {
+                if self.flags[k * self.nx + i] & F_FLOORS == 0 {
+                    continue;
+                }
+                let Some(fl) = self.floor_of(i, k, feet) else { continue };
+                best = best.min(p.distance(self.cell_centre(i, k)) + fl.sdf);
+            }
+        }
+        best
     }
 }
 
@@ -3358,11 +3405,11 @@ mod tests {
 
     /// Off the drums' floor cells, and on every map without the wall, the
     /// reads with a man's feet are the reads without them, bit for bit:
-    /// height, blocked, slope, and for a body all of whose reach is off the
-    /// drums' floor cells, its freedom to move each way, how deep it is
-    /// over blocked ground and its shift off it. Read at three points of
-    /// every fine cell near the pieces, at feet from the ground to the
-    /// roofs.
+    /// height, blocked, slope, and for a body all of whose reach and a cell
+    /// more is off the drums' floor cells, its freedom to move each way,
+    /// how deep it is over blocked ground and its shift off it. Read at
+    /// three points of every fine cell near the pieces, at feet from the
+    /// ground to the roofs.
     #[test]
     fn off_the_drums_floors_the_reads_with_feet_are_the_old_reads() {
         let maps = [MapKind::WallDebug, MapKind::WalledTown, MapKind::Grassland, MapKind::Obstacles];
@@ -3378,9 +3425,11 @@ mod tests {
                     assert_eq!(t.floor_at(q.x, q.y, fe).to_bits(), t.height_at(q.x, q.y).to_bits(), "{map:?} at {q}: height");
                     assert_eq!(t.blocked_on(q.x, q.y, fe), t.blocked_at(q.x, q.y), "{map:?} at {q}: blocked");
                     assert_eq!(t.slope_on(q.x, q.y, fe).to_bits(), t.slope_at(q.x, q.y).to_bits(), "{map:?} at {q}: slope");
-                    // Every cell the body's square reaches, a cell apart,
-                    // and as far again as the short step `body_free` reads.
-                    let e = r + 0.02;
+                    // Every cell the body's square and a cell more reach
+                    // (the floors' read reaches a cell past the body so it
+                    // is one read across a door's line), a cell apart, and
+                    // as far again as the short step `body_free` reads.
+                    let e = r + FINE + 0.02;
                     let n = (e / FINE).ceil() as i32 + 1;
                     let reach: Vec<(f32, f32)> =
                         (-n..=n).flat_map(|k| (-n..=n).map(move |i| ((i as f32 * FINE).clamp(-e, e), (k as f32 * FINE).clamp(-e, e)))).collect();

@@ -527,39 +527,22 @@ impl Terrain {
     }
 
     /// The room a man whose feet are at `feet` has at `(x, z)` on a drum's
-    /// floor: his floor's distance to stone, a drop or a closed ledge
-    /// between the cells' centres around him, as his body reads it
-    /// (`body_free_on`). None off the drums' floor cells.
+    /// floor: how far his body (`body_radius`) is from the stone and drops
+    /// he meets there (`body_touch_on`), the body's radius where it meets
+    /// none. None off the drums' floor cells.
     #[inline]
     pub fn room_on(&self, x: f32, z: f32, feet: f32) -> Option<f32> {
-        self.floor_read(x, z, feet).map(|r| r.1)
+        self.floor_cell(x, z)?;
+        let r = self.body_radius();
+        Some(self.touch(Vec2::new(x, z), r, Some(feet)).map_or(r, |(deep, _)| r - deep))
     }
 
-    /// The way his distance to stone grows fastest at `(x, z)` on his
-    /// floor, scaled by how fast: a step either side along each axis.
-    /// A side where he may not stand (stone, a closed ledge, his floor's
-    /// edge over a drop) reads as stone. A side off the drum's cells where
-    /// he may stand is the ground beside it, the walk out of a door: no
-    /// reading, and the slope on that axis is taken from his own spot and
-    /// the other side. Read as stone, the walk beside a doorway turned a
-    /// man sliding round the jamb's corner back into the drum; read by the
-    /// floor of a ledge there, the side of a closed ledge drew a man on
-    /// the roof toward it.
-    pub fn sdf_slope(&self, x: f32, z: f32, feet: f32) -> Vec2 {
-        const E: f32 = crate::town_layout::FINE * 0.5;
-        let s = |dx: f32, dz: f32| match self.floor_cell(x + dx, z + dz) {
-            _ if self.blocked_on(x + dx, z + dz, feet) => Some(0.0),
-            Some(_) => Some(self.floor_read(x + dx, z + dz, feet).map_or(0.0, |r| r.1)),
-            None => None,
-        };
-        let c = self.floor_read(x, z, feet).map_or(0.0, |r| r.1);
-        let axis = |hi: Option<f32>, lo: Option<f32>| match (hi, lo) {
-            (Some(a), Some(b)) => (a - b) / (2.0 * E),
-            (Some(a), None) => (a - c) / E,
-            (None, Some(b)) => (c - b) / E,
-            (None, None) => 0.0,
-        };
-        Vec2::new(axis(s(E, 0.0), s(-E, 0.0)), axis(s(0.0, E), s(0.0, -E)))
+    /// The way a man whose feet are at `feet` at `(x, z)` gets more room on
+    /// his floor (`room_on`): the way his body is moved off the stone and
+    /// drops he meets (`body_touch_on`). Zero where it meets none.
+    #[inline]
+    pub fn room_way(&self, x: f32, z: f32, feet: f32) -> Vec2 {
+        self.touch(Vec2::new(x, z), self.body_radius(), Some(feet)).map_or(Vec2::ZERO, |(_, out)| out)
     }
 
     /// `slope_at` for a man whose feet are at `feet`: on a drum's floor
@@ -644,12 +627,13 @@ impl Terrain {
     }
 
     /// The blocked cells that reach into the square of half-side `r` round
-    /// `c`, each given to `f` as its two corners: a fine cell over the
-    /// wall's pieces (town_layout.rs `FineGround::blocked_cells`, a drum's
-    /// floor cell read at `feet` where given), else a blocked vertex's 2 m
-    /// square, at most four of them for a body narrower than a cell.
+    /// `c`, each given to `f` as its two corners and whether it is a drum's
+    /// floor cell read at `feet`: a fine cell over the wall's pieces
+    /// (town_layout.rs `FineGround::blocked_cells`, a drum's floor cell read
+    /// at `feet` where given), else a blocked vertex's 2 m square, at most
+    /// four of them for a body narrower than a cell.
     #[inline]
-    fn blocked_cells(&self, c: Vec2, r: f32, feet: Option<f32>, mut f: impl FnMut(Vec2, Vec2)) {
+    fn blocked_cells(&self, c: Vec2, r: f32, feet: Option<f32>, mut f: impl FnMut(Vec2, Vec2, bool)) {
         let (lo, hi) = (c - Vec2::splat(r), c + Vec2::splat(r));
         if let Some(fine) = self.fine.as_deref()
             && fine.meets(lo, hi)
@@ -664,7 +648,7 @@ impl Terrain {
             for gx in x0..=x1 {
                 if self.blocked[gz * self.verts_x + gx] {
                     let v = self.origin + Vec2::new(gx as f32, gz as f32) * CELL;
-                    f(v - Vec2::splat(0.5 * CELL), v + Vec2::splat(0.5 * CELL));
+                    f(v - Vec2::splat(0.5 * CELL), v + Vec2::splat(0.5 * CELL), false);
                 }
             }
         }
@@ -688,14 +672,11 @@ impl Terrain {
     }
 
     /// `body_touch` for a man whose feet are at `feet`, on the floor he
-    /// stands on. On a drum's floor cell his body reads his floor's room
-    /// (`room_on`, the distance from his centre to stone or a drop on that
-    /// floor) and is as deep as the room lacks of `r`, measured along the
-    /// way the room grows fastest (`sdf_slope`): how far he moves that way
-    /// to have his room back, the room's rise per metre that way taken as
-    /// a metre where it is less. With his centre where he may not stand
-    /// (`blocked_on`) he is at least `r` deep. Elsewhere `body_touch`, with
-    /// the drum's floor cells his body reaches read at his feet.
+    /// stands on. Near a drum's floor cells (any within his radius and a
+    /// cell), his room is one read, the same on the drum's cells and off
+    /// them (`touch_floors`), so it does not jump at a door's line; with
+    /// his centre where he may not stand (`blocked_on`) he is at least `r`
+    /// deep. Elsewhere `body_touch` to the bit.
     #[cfg(test)]
     pub fn body_touch_on(&self, c: Vec2, r: f32, feet: f32) -> Option<(f32, Vec2)> {
         self.touch(c, r, Some(feet))
@@ -705,14 +686,15 @@ impl Terrain {
     #[inline]
     fn touch(&self, c: Vec2, r: f32, feet: Option<f32>) -> Option<(f32, Vec2)> {
         if let Some(feet) = feet
-            && let Some((_, room, _)) = self.floor_read(c.x, c.y, feet)
+            && let Some(fine) = self.fine.as_deref()
+            && fine.floors_in(c - Vec2::splat(r + crate::town_layout::FINE), c + Vec2::splat(r + crate::town_layout::FINE))
         {
-            return self.touch_floor(c, r, feet, room);
+            return self.touch_floors(fine, c, r, feet);
         }
         let deck = !self.classic;
         let mut near2 = r * r;
         let mut at = None;
-        self.blocked_cells(c, r, feet, |lo, hi| {
+        self.blocked_cells(c, r, feet, |lo, hi, _| {
             let q = c.clamp(lo, hi);
             let d2 = c.distance_squared(q);
             if d2 < near2 && !(deck && bridge_deck_contains(q.x, q.y)) {
@@ -729,31 +711,72 @@ impl Terrain {
         Some((r + far, out))
     }
 
-    /// `body_touch_on` on a drum's floor cell, with `room` his floor's
-    /// room at `c`.
-    #[inline]
-    fn touch_floor(&self, c: Vec2, r: f32, feet: f32, room: f32) -> Option<(f32, Vec2)> {
-        let blocked = self.blocked_on(c.x, c.y, feet);
-        if room >= r && !blocked {
+    /// `body_touch_on` near a drum's floor cells: his room is the distance
+    /// to stone and drops at the cells' centres round him, between them
+    /// (as his height is, `floor_at`), and he is as deep as it lacks of
+    /// `r`, along the way it grows. Each centre is read the same wherever
+    /// he stands:
+    /// - a drum cell with a floor of his (`FineGround::floor_of`) closed
+    ///   by nothing but its nearness to stone, or open: that floor's
+    ///   distance to stone or a drop (`Floor::sdf`), which reads the
+    ///   model's stone finer than a cell and the next treads of a spiral as
+    ///   footing;
+    /// - any other drum cell (no floor of his there: a drop, a riser too
+    ///   high, stone; or his floor closed by a drop beside it or a low
+    ///   ceiling) and a blocked cell off the drums: minus half a cell, the
+    ///   stone or drop at its centre, so a face along the cells' lines
+    ///   reads as it does off the drums;
+    /// - an open cell off the drums (the walk beside a door): the floors'
+    ///   distance carried out to it from their cells
+    ///   (`FineGround::floor_cone`), or its distance to a blocked cell off
+    ///   the drums, whichever is less.
+    ///
+    /// Both are capped a body and a cell's diagonal out, past which they do
+    /// not change his room.
+    fn touch_floors(&self, fine: &crate::town_layout::FineGround, c: Vec2, r: f32, feet: f32) -> Option<(f32, Vec2)> {
+        use crate::town_layout::FINE;
+        if self.blocked_on(c.x, c.y, feet) {
+            let o = fine.origin();
+            let lo = o + ((c - o) / FINE).floor() * FINE;
+            let (far, out) = self.way_off(c, lo, lo + Vec2::splat(FINE), Some(feet));
+            return Some((r + far, out));
+        }
+        let cap = r + FINE * std::f32::consts::SQRT_2;
+        let (nx, nz) = fine.dims();
+        let at = |i: f32, k: f32| -> f32 {
+            if i < 0.0 || k < 0.0 || i as usize >= nx || k as usize >= nz {
+                return cap;
+            }
+            let (i, k) = (i as usize, k as usize);
+            let p = fine.cell_centre(i, k);
+            if fine.floors(p.x, p.y).is_some() {
+                return match fine.floor_of(i, k, feet) {
+                    Some(fl) if fl.open() || fl.sdf < 0.5 * FINE => fl.sdf.min(cap),
+                    _ => -0.5 * FINE,
+                };
+            }
+            if fine.blocked(p.x, p.y) == Some(true) {
+                return -0.5 * FINE;
+            }
+            let mut d = fine.floor_cone(p, feet, cap);
+            fine.blocked_cells(p, d, Some(feet), |q| self.vertex_blocked_at(q.x, q.y), |lo, hi, floor| {
+                if !floor {
+                    d = d.min(p.distance(p.clamp(lo, hi)));
+                }
+            });
+            d
+        };
+        let g = (c - fine.origin()) / FINE - 0.5;
+        let (i0, k0) = (g.x.floor(), g.y.floor());
+        let (fx, fz) = (g.x - i0, g.y - k0);
+        let (a, b, cc, d) = (at(i0, k0), at(i0 + 1.0, k0), at(i0, k0 + 1.0), at(i0 + 1.0, k0 + 1.0));
+        let room = (1.0 - fz) * (a + (b - a) * fx) + fz * (cc + (d - cc) * fx);
+        if room >= r {
             return None;
         }
-        let slope = self.sdf_slope(c.x, c.y, feet);
-        let rise = slope.length();
-        let out = if rise > 0.0 { slope / rise } else { Vec2::ZERO };
-        let deep = (r - room) / rise.max(1.0);
-        if !blocked {
-            return Some((deep, out));
-        }
-        if out != Vec2::ZERO {
-            return Some((deep.max(r), out));
-        }
-        // No way read off his spot: to the nearest open ground round his
-        // fine cell.
-        let fine = crate::town_layout::FINE;
-        let o = self.fine.as_deref().map_or(Vec2::ZERO, |f| f.origin());
-        let lo = o + ((c - o) / fine).floor() * fine;
-        let (far, out) = self.way_off(c, lo, lo + Vec2::splat(fine), Some(feet));
-        Some((r + far, out))
+        let grow = Vec2::new((1.0 - fz) * (b - a) + fz * (d - cc), (1.0 - fx) * (cc - a) + fx * (d - b)) / FINE;
+        let rise = grow.length();
+        Some(((r - room) / rise.max(1.0), grow.normalize_or_zero()))
     }
 
     /// From a centre `c` on the blocked cell from `lo` to `hi`: how far the
@@ -884,9 +907,9 @@ impl Terrain {
         for k in 1..=parts {
             let mut end = if k == parts && !turned { to } else { c + part };
             if let Some(feet) = feet
-                && (self.floor_cell(c.x, c.y).is_some() || self.floor_cell(end.x, end.y).is_some())
+                && (self.near_floors(c, r) || self.near_floors(end, r))
             {
-                let on = self.floor_part(c, end, r, ease, feet);
+                let on = self.floor_slide(c, end, r, ease, feet);
                 turned |= on != end;
                 c = on;
                 continue;
@@ -915,55 +938,85 @@ impl Terrain {
         c
     }
 
-    /// One part of `body_step_on` from `c` to `end` that starts or ends on
-    /// a drum's floor cell, for a body of radius `r` whose feet are at
-    /// `feet`, `ease` its share of the step off blocked ground. A floor's
-    /// room is the distance to stone and drops on that one floor, and the
-    /// floor he reads changes where a spiral's treads or the cells off the
-    /// drum begin, so a push off along the way the room grows can move him
-    /// further than his step went in. The part ends at the first of these
-    /// where his centre stands on his open floor and his body is no deeper
-    /// than the part allows (as `body_step`: clear from clear ground, else
-    /// no deeper than it began less `ease`):
-    /// - its end;
-    /// - its end moved off the stone as `body_step` moves it, where that
-    ///   is no further from `c` than the part is long, a twentieth more
-    ///   for an arc round a curve or a corner, and `ease`;
-    /// - the part less its share into the stone (along the stone);
-    /// - `c`, stepped off the stone by `ease` where he began over it.
+    /// Whether a body of radius `r` at `c` reads its room from the drums'
+    /// floors (`touch_floors`): a drum's floor cell lies within its radius
+    /// and a cell.
+    #[inline]
+    fn near_floors(&self, c: Vec2, r: f32) -> bool {
+        let reach = Vec2::splat(r + crate::town_layout::FINE);
+        self.fine.as_deref().is_some_and(|f| f.floors_in(c - reach, c + reach))
+    }
+
+    /// One part of `body_step_on` from `c` to `end` near a drum's floors,
+    /// for a body of radius `r` whose feet are at `feet`, `ease` its share
+    /// of the step off stone. The floors' room is read between the cells'
+    /// centres, so the way it grows at the part's end need not be the way
+    /// it fell along the part, and a push off along it can go sideways.
+    /// So the stone stops the part where it first takes the body in, and
+    /// the rest of the part goes along the stone there:
+    /// - over stone at `c`, he first steps off it by `ease` along the way
+    ///   his room grows, and from there no part takes him deeper;
+    /// - the part's end, where the body there is no deeper than allowed;
+    /// - else the farthest point along the part that allows the body, then
+    ///   the rest of the part less its share into the stone there, set off
+    ///   the stone by what an arc round a curve leaves it short, or as far
+    ///   along as the stone allows.
     ///
-    /// So the stone takes from his step what went into it, turns it along
-    /// a casing's curve and a jamb's corner, and never moves him further
-    /// than he stepped.
-    fn floor_part(&self, c: Vec2, end: Vec2, r: f32, ease: f32, feet: f32) -> Vec2 {
+    /// Every point it ends on allows the body, and none is further from
+    /// where he stepped from than the part is long (and a twentieth for an
+    /// arc).
+    fn floor_slide(&self, c: Vec2, end: Vec2, r: f32, ease: f32, feet: f32) -> Vec2 {
+        let deep = |q: Vec2| self.touch(q, r, Some(feet)).map_or(0.0, |(d, _)| d);
         let here = self.touch(c, r, Some(feet));
-        let before = here.map_or(0.0, |(deep, _)| deep);
-        let allowed = if before > BODY_SKIN { (before - ease).max(0.0) } else { 0.0 };
-        let fits = |q: Vec2| {
-            !self.blocked_on(q.x, q.y, feet) && self.touch(q, r, Some(feet)).is_none_or(|(deep, _)| deep <= allowed + BODY_SKIN)
+        let before = here.map_or(0.0, |(d, _)| d);
+        // Over stone he first steps off it by `ease` along the way his room
+        // grows; from there the part may take him no deeper.
+        let (from, allowed) = match here {
+            Some((d, n)) if d > BODY_SKIN => {
+                let off = c + n * ease.min(d);
+                let left = deep(off);
+                if left >= before {
+                    return c;
+                }
+                (off, left)
+            }
+            _ => (c, 0.0),
         };
+        let fits = |q: Vec2| deep(q) <= allowed + BODY_SKIN;
+        let end = end + (from - c);
         if fits(end) {
             return end;
         }
-        let there = self.touch(end, r, Some(feet));
-        if let Some((deep, _)) = there.filter(|&(deep, _)| deep < r) {
-            let reach = 1.05 * end.distance(c) + if before > BODY_SKIN { ease } else { 0.0 };
-            let off = end + self.overlap(end, r, Some(feet)) * ((deep - allowed) / deep);
-            if off.distance(c) <= reach && fits(off) {
-                return off;
+        // The farthest of `a + way * t` for t in [0, 1] that allows the
+        // body, `a` allowing it, and the nearest past it that does not.
+        let farthest = |a: Vec2, way: Vec2| {
+            let (mut lo, mut hi) = (0.0f32, 1.0f32);
+            for _ in 0..10 {
+                let mid = 0.5 * (lo + hi);
+                if fits(a + way * mid) {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
             }
+            (a + way * lo, a + way * hi)
+        };
+        let part = end - from;
+        let (q, past) = farthest(from, part);
+        let Some((_, n)) = self.touch(past, r, Some(feet)) else { return q };
+        let rest = end - q;
+        let along = rest - n * rest.dot(n).min(0.0);
+        let slid = q + along;
+        if fits(slid) {
+            return slid;
         }
-        let part = end - c;
-        if let Some((_, n)) = here.or(there) {
-            let along = c + part - n * part.dot(n).min(0.0);
-            if fits(along) {
-                return along;
-            }
+        // Round a curve the rest along the stone leaves the body a little
+        // over it: set off by that, where that keeps to the part's length.
+        let set = slid + self.overlap(slid, r, Some(feet));
+        if set.distance(from) <= 1.05 * part.length() + 2e-3 && fits(set) {
+            return set;
         }
-        match here {
-            Some((_, n)) if before > BODY_SKIN => c + n * (before - allowed),
-            _ => c,
-        }
+        farthest(q, along).0
     }
 
     /// The nearest open vertex to `p` within `max_r` metres, `p` itself

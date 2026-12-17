@@ -946,4 +946,187 @@ mod tests {
         let v = stopped_velocity(Vec2::new(1.2, 10.0), Vec2::ZERO);
         assert_eq!(v, Vec2::new(1.2, 10.0));
     }
+
+    /// A lone man on the drum's floors, from `from` with his feet at
+    /// `feet`, walking the way `way` at `speed` (m/s), starting at `v0`:
+    /// each tick he aims a body ahead along the way from the nearest point
+    /// of the leg he is on, or where he does not walk straight to that the
+    /// first step of the way there (nav.rs `follow_way`), slowing as his
+    /// legs can to stop at the way's end; his legs turn his velocity toward
+    /// his wish as `steer` does, `slide` steps his body on the floor at his
+    /// feet (`Terrain::body_step_on`) and stops the velocity it turned, and
+    /// `integrate` sets his feet on the floor where he ended. He is there
+    /// once within half a metre of the way's end, or where `done` holds.
+    /// Where he is after `ticks` ticks if he never gets there.
+    #[allow(clippy::too_many_arguments)]
+    fn lone_walk(
+        t: &crate::terrain::Terrain,
+        from: Vec2,
+        feet: f32,
+        way: &[Vec3],
+        speed: f32,
+        v0: Vec2,
+        ticks: usize,
+        done: impl Fn(Vec2) -> bool,
+    ) -> Result<usize, (Vec2, f32, usize)> {
+        let dt = 1.0 / 30.0;
+        let r = t.body_radius();
+        let ahead = crate::sim::soldier::ready_body();
+        let mut path = vec![Vec3::new(from.x, feet, from.y)];
+        path.extend_from_slice(way);
+        let (mut p, mut feet, mut v, mut leg) = (from, feet, v0, 0);
+        let end = path[path.len() - 1].xz();
+        for tick in 0..ticks {
+            if p.distance(end) < 0.5 || done(p) {
+                return Ok(tick);
+            }
+            // The leg nearest him, never one behind.
+            let near = |k: usize| {
+                let (a, b) = (path[k].xz(), path[k + 1].xz());
+                let s = ((p - a).dot(b - a) / (b - a).length_squared().max(1e-6)).clamp(0.0, 1.0);
+                (p.distance(a + (b - a) * s), s)
+            };
+            while leg + 2 < path.len() && near(leg + 1).0 <= near(leg).0 {
+                leg += 1;
+            }
+            let (_, s) = near(leg);
+            let (mut at, mut left) = (path[leg].lerp(path[leg + 1], s), ahead);
+            let mut aim = path[path.len() - 1];
+            for &q in &path[leg + 1..] {
+                let d = at.xz().distance(q.xz());
+                if d > left {
+                    aim = at + (q - at) * (left / d);
+                    break;
+                }
+                left -= d;
+                at = q;
+            }
+            // Where he does not walk straight to it, the first step of the
+            // way on the drum's floors there.
+            let here = Vec3::new(p.x, feet, p.y);
+            if let Some(fine) = t.fine()
+                && !fine.body_line(here, aim, 0.5 * r)
+                && let Some(q) = fine.way(here, aim, 0.5 * r).and_then(|w| w.get(1).copied())
+            {
+                aim = q;
+            }
+            let aim = aim.xz();
+            // He slows to stop at the way's end, as his legs can.
+            let wish = (aim - p).normalize_or_zero() * speed.min((2.0 * LEG_ACCEL * p.distance(end)).sqrt());
+            let mut legs = (wish - v) * STEER_GAIN;
+            if legs.length() > LEG_ACCEL {
+                legs *= LEG_ACCEL / legs.length();
+            }
+            let new_v = v + legs * dt;
+            let to = p + new_v * dt;
+            let on = t.body_step_on(p, to, r, STEP_PACE * dt, feet);
+            v = if on != to { stopped_velocity(new_v, on - to) } else { new_v };
+            feet = t.floor_at(on.x, on.y, feet);
+            p = on;
+        }
+        Err((p, feet, leg))
+    }
+
+    /// A lone man at a drum's door, on every drum of the wall map, from a
+    /// grid of starts a fifth of a metre apart up to 2 m outside and inside
+    /// the door and 2.6 m either side of its line: walking and running into
+    /// the hall and out of it through the door, from rest and at speed, he
+    /// gets there. From a spot 1.2 mm outside drum 80's door at x 72 on
+    /// the line of its jamb at z -128.4, also straight at a way's point
+    /// 11.6 m into the drum. The starts that never get through are listed.
+    #[test]
+    fn a_lone_man_walks_through_every_drums_door() {
+        let t = crate::terrain::build_terrain(crate::terrain::MapKind::WallDebug);
+        let fine = t.fine().expect("a wall map has the fine ground");
+        let r = t.body_radius();
+        let clear = |p: Vec2, feet: f32| !t.blocked_on(p.x, p.y, feet) && t.body_touch_on(p, r, feet).is_none_or(|(deep, _)| deep <= 1e-3);
+        let (mut runs, mut stuck) = (0, Vec::new());
+        for d in fine.towers() {
+            for door in &d.doors {
+                let inward = (d.centre - door.xz()).normalize();
+                let side = Vec2::new(-inward.y, inward.x);
+                let at = |a: f32| {
+                    let q = door.xz() + inward * a;
+                    Vec3::new(q.x, t.floor_at(q.x, q.y, d.walk), q.y)
+                };
+                let mut starts = vec![];
+                for a in -10..=10 {
+                    for b in -13..=13 {
+                        starts.push((door.xz() + inward * (a as f32 * 0.2) + side * (b as f32 * 0.2), None));
+                    }
+                }
+                if door.xz().distance(Vec2::new(72.0, -130.0)) < 1.0 {
+                    starts.push((Vec2::new(71.9988, -128.3767), Some(Vec3::new(83.62, d.walk, -129.12))));
+                }
+                for (way, inside) in [(vec![at(-0.6), at(0.6), at(2.5)], true), (vec![at(0.6), at(-0.6), at(-2.5)], false)] {
+                    let goal = way[way.len() - 1];
+                    if !clear(goal.xz(), goal.y) {
+                        stuck.push(format!("the end of the way {way:?} at door {door} is not clear"));
+                        continue;
+                    }
+                    for &(p, straight) in &starts {
+                        let feet = t.floor_at(p.x, p.y, d.walk);
+                        if !crate::town_fill::steps(feet, d.walk) || !clear(p, feet) {
+                            continue;
+                        }
+                        let way = match straight {
+                            Some(q) if inside => vec![q],
+                            Some(_) => continue,
+                            None => way.clone(),
+                        };
+                        // Toward a far point he is through 1.5 m past the door's line.
+                        let through = |q: Vec2| straight.is_some() && (q - door.xz()).dot(inward) > 1.5;
+                        for speed in [1.5f32, 5.5] {
+                            for v0 in [Vec2::ZERO, (way[0].xz() - p).normalize_or_zero() * speed] {
+                                runs += 1;
+                                let ticks = ((p.distance(goal.xz()) + 2.0) / speed / (1.0 / 30.0) * 3.0) as usize + 150;
+                                if let Err((q, f, _)) = lone_walk(&t, p, feet, &way, speed, v0, ticks, through) {
+                                    stuck.push(format!("door {door}: from {p} to {} at {speed} m/s from {v0}: held at {q} (feet {f})", way[way.len() - 1]));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(runs > 10_000, "{runs} runs");
+        assert!(stuck.is_empty(), "{} of {runs} runs never got through:\n{}", stuck.len(), stuck.join("\n"));
+    }
+
+    /// A lone man on every drum's spiral stair, door to roof and roof to
+    /// door, and on its roof from the stair's head to every place and back,
+    /// walking and running from each point of the way: he gets there.
+    #[test]
+    fn a_lone_man_climbs_every_drums_stair_and_walks_its_roof() {
+        let t = crate::terrain::build_terrain(crate::terrain::MapKind::WallDebug);
+        let fine = t.fine().expect("a wall map has the fine ground");
+        let (mut runs, mut stuck) = (0, Vec::new());
+        for d in fine.towers() {
+            let mut ways: Vec<Vec<Vec3>> = Vec::new();
+            for stair in &d.stairs {
+                ways.push(stair.clone());
+                ways.push(stair.iter().rev().copied().collect());
+            }
+            for w in &d.roof_ways {
+                ways.push(w.clone());
+                ways.push(w.iter().rev().copied().collect());
+            }
+            for way in &ways {
+                for k in 0..way.len().saturating_sub(1) {
+                    let from = way[k];
+                    let feet = t.floor_at(from.x, from.z, from.y);
+                    let len: f32 = way[k..].windows(2).map(|w| w[0].xz().distance(w[1].xz())).sum();
+                    for speed in [1.5f32, 5.5] {
+                        runs += 1;
+                        let ticks = ((len / speed) / (1.0 / 30.0) * 3.0) as usize + 150;
+                        if let Err((at, f, _)) = lone_walk(&t, from.xz(), feet, &way[k + 1..], speed, Vec2::ZERO, ticks, |_| false) {
+                            stuck.push(format!("drum {}: way from {} to {}, from point {k} at {speed} m/s: held at {at} (feet {f})", d.centre, way[0], way[way.len() - 1]));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(runs > 1_000, "{runs} runs");
+        assert!(stuck.is_empty(), "{} of {runs} runs never got through:\n{}", stuck.len(), stuck.join("\n"));
+    }
 }

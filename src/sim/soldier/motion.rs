@@ -226,15 +226,15 @@ pub(super) fn drive(f: &Field, s: &mut Soldier, st: &mut Step, asks: &mut Vec<cr
 
 /// For a man at `p` whose feet are at `feet` on a drum's floor with less
 /// room there than his body needs (`Terrain::room_on`): the way his room
-/// grows fastest on his own floor (`Terrain::sdf_slope`). None where his
-/// body fits, off the drums' floors, or with no way to more room.
+/// grows on his own floor (`Terrain::room_way`). None where his body fits,
+/// off the drums' floors, or with no way to more room.
 #[inline]
 fn room_out(terrain: &crate::terrain::Terrain, p: Vec2, feet: f32) -> Option<Vec2> {
     let room = terrain.room_on(p.x, p.y, feet)?;
     if room >= terrain.body_radius() - crate::terrain::ROOM_EPS {
         return None;
     }
-    let up = terrain.sdf_slope(p.x, p.y, feet).normalize_or_zero();
+    let up = terrain.room_way(p.x, p.y, feet);
     (up != Vec2::ZERO).then_some(up)
 }
 
