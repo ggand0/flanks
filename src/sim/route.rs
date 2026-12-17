@@ -958,8 +958,10 @@ pub(crate) fn man_target(
 ) -> ManTarget {
     let go = |at: Vec2, through: bool| ManTarget { at, through, ask: false };
     let on_way = kept.is_some_and(|q| route.ways.as_deref().is_some_and(|ways| ways.iter().any(|w| w.contains(&q))));
-    // He reads the line at his own feet: in a drum, on his own floor.
-    let sees = |q: Vec2| nav.walk_line_on(p, feet, q, None) && (!on_way || p.distance_squared(q) <= crate::nav::SIGHT * crate::nav::SIGHT);
+    // He reads the line at his own feet: in a drum, on his own floor. A
+    // point he walks to straight is one the whole line to is open to, the
+    // same answer from every spot along it.
+    let sees = |q: Vec2| nav.walk_line_whole_on(p, feet, q) && (!on_way || p.distance_squared(q) <= crate::nav::SIGHT * crate::nav::SIGHT);
     if sees(slot) {
         return go(slot, !route.last_leg);
     }
@@ -1281,5 +1283,113 @@ mod tests {
         let aim = man_target(&nav, &route, frame, p, terrain.height_at(p.x, p.y), frame, None, 0);
         assert!(!aim.ask, "the man at {p} asks for a way");
         assert!(nav.walk_line(p, aim.at));
+    }
+
+    /// A lone man on Wall Debug's town side, his regiment ordered onto the
+    /// walk, stepped a quarter metre at a time toward the point `man_target`
+    /// gives him on a route planned from his regiment's centre (with a way
+    /// of his own planned where he asks for one, as the game plans it),
+    /// never comes back to a spot he left and reaches his place on the
+    /// walk, up a stair; also with the route planned along the walk from a
+    /// regiment standing on it. His feet are carried from step to step as the
+    /// game carries them (`Terrain::floor_at`: in a drum, his own floor).
+    /// Every start a man stands clear on, from a grid
+    /// about five regiment centres, to nine places along the walk.
+    #[test]
+    #[ignore = "28 of 6498 runs fail: cycles at the gate's inner foot (3, -136.4) and four other spots, held at drum 10's door (16, -130)"]
+    fn a_lone_man_on_the_town_side_never_walks_a_cycle_and_reaches_the_walk() {
+        use crate::town_layout::WALL_Z;
+        const STEP: f32 = 0.25;
+        const STEPS: usize = 4000;
+        // A spot counts as one he left once this many steps lie between.
+        const LEFT: usize = 20;
+        let terrain = crate::terrain::build_terrain(crate::terrain::MapKind::WallDebug);
+        let nav = NavGrid::build(&terrain).expect("Wall Debug has a grid");
+        let places: Vec<Vec2> = [-135.0, -100.0, -60.0, -25.0, 25.0, 60.0, 70.0, 100.0, 135.0].iter().map(|&x| Vec2::new(x, WALL_Z)).collect();
+        // Regiments in the town, and regiments on the walk ordered on along it
+        // a second time while some of their men are still below.
+        let centres = [
+            Vec2::new(-120.0, -160.0),
+            Vec2::new(-40.0, -160.0),
+            Vec2::new(40.0, -160.0),
+            Vec2::new(120.0, -160.0),
+            Vec2::new(66.0, -150.0),
+            Vec2::new(70.0, WALL_Z),
+            Vec2::new(-100.0, WALL_Z),
+            Vec2::new(17.0, WALL_Z),
+        ];
+        let zs = [-137.0, -139.0, -142.0, -146.0, -148.5, -153.0, -160.0, -170.0];
+        let mut failed: Vec<String> = Vec::new();
+        let mut runs = 0;
+        for &c in &centres {
+            for &place in &places {
+                let req = PlanRequest { g: 0, serial: 0, start: c, goal: place, half_w: 4.0, man: false };
+                let plan = nav.plan(&req);
+                if !plan.reached || plan.points.len() < 2 {
+                    failed.push(format!("no route from {c} to {place}"));
+                    continue;
+                }
+                let k = plan.points.len() - 1;
+                let mut starts: Vec<Vec2> = Vec::new();
+                for &z in &zs {
+                    let mut x = c.x - 40.0;
+                    while x <= c.x + 40.0 {
+                        starts.push(Vec2::new(x, z));
+                        x += 7.0;
+                    }
+                }
+                starts.push(Vec2::new(63.0, -148.5));
+                for p in starts {
+                    if nav.clearance_at(p) < 1.0 {
+                        continue;
+                    }
+                    runs += 1;
+                    let mut route = RouteView { points: plan.points.as_slice().into(), k: k as u32, last_leg: true, ways: None };
+                    let mut q = p;
+                    let mut feet = terrain.height_at(p.x, p.y);
+                    let mut kept = None;
+                    let mut seen: std::collections::HashMap<(i32, i32), Vec<(usize, Vec2)>> = std::collections::HashMap::new();
+                    let mut end = None;
+                    for n in 0..STEPS {
+                        if q.distance(place) < 0.5 {
+                            end = Some(Ok(()));
+                            break;
+                        }
+                        let key = ((q.x * 10.0).floor() as i32, (q.y * 10.0).floor() as i32);
+                        let back = (-1..=1).flat_map(|a| (-1..=1).map(move |b| (key.0 + a, key.1 + b))).find_map(|cell| {
+                            seen.get(&cell)?.iter().find(|(m, o)| n - m >= LEFT && o.distance(q) < 0.1).map(|&(m, _)| m)
+                        });
+                        if let Some(m) = back {
+                            end = Some(Err(format!("back at {q} after {} steps", n - m)));
+                            break;
+                        }
+                        seen.entry(key).or_default().push((n, q));
+                        let mut aim = man_target(&nav, &route, place, q, feet, place, kept, 0);
+                        if aim.ask {
+                            let way = nav.plan(&PlanRequest { g: 0, serial: 0, start: q, goal: place, half_w: crate::terrain::CELL, man: true });
+                            if way.reached && way.points.len() >= 2 {
+                                let mut ways: Vec<Arc<[Vec2]>> = route.ways.as_deref().map(|w| w.to_vec()).unwrap_or_default();
+                                ways.push(way.points.as_slice().into());
+                                route.ways = Some(ways.into());
+                                aim = man_target(&nav, &route, place, q, feet, place, kept, 0);
+                            }
+                        }
+                        kept = Some(aim.at);
+                        let next = q + (aim.at - q).clamp_length_max(STEP);
+                        if next == q || !nav.walk_line(q, next) {
+                            end = Some(Err(format!("held at {q}, aiming at {}", aim.at)));
+                            break;
+                        }
+                        q = next;
+                        feet = terrain.floor_at(q.x, q.y, feet);
+                    }
+                    if let Err(e) = end.unwrap_or_else(|| Err(format!("still walking at {q}"))) {
+                        failed.push(format!("from {p} (route from {c}) to {place}: {e}"));
+                    }
+                }
+            }
+        }
+        assert!(runs > 500, "only {runs} starts");
+        assert!(failed.is_empty(), "{} of {runs} runs fail:\n{}", failed.len(), failed.join("\n"));
     }
 }

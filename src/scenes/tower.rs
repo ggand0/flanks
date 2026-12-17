@@ -296,8 +296,13 @@ fn dump_men(groups: &Groups, units: &Units, terrain: &Terrain, tick: u32) {
             Some(crate::orders::Order::Move(p)) => p,
             _ => gd.anchor,
         };
-        for i in (0..units.len()).filter(|&i| units.group[i] == g as u32 && units.death_t[i] == 0 && lane.contains(units.pos[i].xz())) {
+        for i in (0..units.len()).filter(|&i| units.group[i] == g as u32 && units.death_t[i] == 0) {
             let (p, h) = (units.pos[i], base + units.home[i]);
+            if !lane.contains(p.xz()) {
+                let feet = p.y - crate::unit_types::half_height(units.kind[i] as usize);
+                info!("[dump] tick {tick} man {i} g{g} below at ({:.2}, {:.2}) feet {feet:.2} home ({:.2}, {:.2}) off {:.2} vel ({:.2}, {:.2})", p.x, p.z, h.x, h.y, h.distance(p.xz()), units.vel[i].x, units.vel[i].z);
+                continue;
+            }
             info!("[dump] tick {tick} man {i} g{g} lane at ({:.2}, {:.2}) home ({:.2}, {:.2}) off {:.2} vel ({:.2}, {:.2})", p.x, p.z, h.x, h.y, h.distance(p.xz()), units.vel[i].x, units.vel[i].z);
         }
     }

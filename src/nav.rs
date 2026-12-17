@@ -985,7 +985,7 @@ impl NavGrid {
     /// and its clearance instead (town_layout.rs `FineGround::line_step`),
     /// the ground his body stands on.
     pub fn walk_line(&self, a: Vec2, b: Vec2) -> bool {
-        self.walk_line_floors(a, b, None)
+        self.walk_line_floors(a, b, None, SIGHT)
     }
 
     /// `walk_line` for a man whose feet are at `feet`: over a drum's floor
@@ -994,14 +994,23 @@ impl NavGrid {
     /// `floor_b` given it must end within a step of that floor. Elsewhere
     /// as `walk_line`.
     pub fn walk_line_on(&self, a: Vec2, feet: f32, b: Vec2, floor_b: Option<f32>) -> bool {
-        self.walk_line_floors(a, b, Some((feet, floor_b)))
+        self.walk_line_floors(a, b, Some((feet, floor_b)), SIGHT)
     }
 
-    fn walk_line_floors(&self, a: Vec2, b: Vec2, mut floors: Option<(f32, Option<f32>)>) -> bool {
+    /// `walk_line_on` over the whole line to `b`, however far: whether his
+    /// body walks straight all the way there on his floor, never only as
+    /// far as he looks. A straight way chosen by the first `SIGHT` of the
+    /// line is chosen at one spot and lost a step on, where the end of his
+    /// look reaches what shuts the line.
+    pub fn walk_line_whole_on(&self, a: Vec2, feet: f32, b: Vec2) -> bool {
+        self.walk_line_floors(a, b, Some((feet, None)), f32::INFINITY)
+    }
+
+    fn walk_line_floors(&self, a: Vec2, b: Vec2, mut floors: Option<(f32, Option<f32>)>, reach: f32) -> bool {
         let d = b - a;
         let len = d.length();
         let dir = if len > 1e-4 { d / len } else { Vec2::ZERO };
-        let len = len.min(SIGHT);
+        let len = len.min(reach);
         // A point is within half a cell's diagonal of its vertex, and an
         // unwalkable cell reaches as far from its own: the free radius
         // around a point is its vertex's clearance less a full diagonal.
