@@ -342,6 +342,9 @@ fn gather_candidates(
 /// his sets him back by the overlap correction, by their masses or under
 /// the friction contact by how braced each man is, and the bodies he
 /// overlaps give the velocity and his share by weight of the shared speed.
+/// Under the friction contact the shared speed is taken body by body: what
+/// he gives up of the closing speed he shares with each overlapping body
+/// (`touch`).
 struct Contact<'a> {
     pairs: &'a [PairWidth; WIDTH_LEVELS],
     masses: &'a [(f32, f32); crate::unit_types::NUM_KINDS],
@@ -359,6 +362,16 @@ struct Contact<'a> {
     overlap_vel: Vec2,
     overlap_share: f32,
     overlap: f32,
+    share_on: bool,
+    share_hit: f32,
+    my_vel: Vec2,
+    trade: Vec2,
+    closing: u32,
+    /// FL_TRACE (trace.rs): a traced soldier's record, held here through
+    /// the scan, which takes the setting apart split by the bodies ahead of
+    /// his facing and behind it, their count and the deepest overlap on
+    /// each side. None for any other soldier.
+    tr: Option<Box<super::trace::Rec>>,
 }
 
 impl<'a> Contact<'a> {
@@ -368,7 +381,7 @@ impl<'a> Contact<'a> {
     fn new(
         f: &Field<'a>,
         s: &Soldier,
-        st: &Step,
+        st: &mut Step,
         my_level: usize,
         pose_lv: usize,
         friction: bool,
@@ -414,6 +427,14 @@ impl<'a> Contact<'a> {
             overlap_vel: Vec2::ZERO,
             overlap_share: 0.0,
             overlap: 0.0,
+            share_on: friction && friction_share(),
+            share_hit: share_hit(),
+            // His speed at the tick's start, the one the grid carries for
+            // him, so both soldiers of a pair read the same two speeds.
+            my_vel: s.vel.xz(),
+            trade: Vec2::ZERO,
+            closing: 0,
+            tr: st.tr.take(),
         }
     }
 
@@ -490,9 +511,35 @@ impl<'a> Contact<'a> {
                 None => back,
             };
             self.corr += d * (set * inv_len);
+            if let Some(tr) = self.tr.as_deref_mut() {
+                // `d` points from the body to him: a body ahead of his facing
+                // lies along it, one behind against it.
+                if (-d).dot(tr.face) > 0.0 {
+                    tr.corr_ahead += d * (set * inv_len);
+                    tr.n_ahead += 1;
+                    tr.deep_ahead = tr.deep_ahead.max(hard - len);
+                } else {
+                    tr.corr_behind += d * (set * inv_len);
+                    tr.n_behind += 1;
+                    tr.deep_behind = tr.deep_behind.max(hard - len);
+                }
+            }
             self.overlap_vel += n.o_vel * back;
             self.overlap_share += share * back;
             self.overlap += back;
+            // The shared speed under the friction contact: the two close on
+            // each other along the line between them. When they close faster
+            // than `share_hit` they share all of it by weight, each giving
+            // up his part away from the other, and nothing when slower. With
+            // `share_hit` at 0 every touch that closes shares.
+            if self.share_on {
+                let line = d * inv_len;
+                let closing = (n.o_vel - self.my_vel).dot(line);
+                if closing > self.share_hit {
+                    self.trade += line * (closing * share);
+                    self.closing += 1;
+                }
+            }
         }
         self.push += d * (w * mw * inv_len);
     }
@@ -500,12 +547,22 @@ impl<'a> Contact<'a> {
     /// The push and the correction, and the overlap's velocity and share as
     /// means over the overlap.
     #[inline]
-    fn hand_on(&self, st: &mut Step) {
+    fn hand_on(&mut self, st: &mut Step) {
         st.scan.push = self.push;
         st.scan.corr = self.corr;
+        if let Some(mut tr) = self.tr.take() {
+            tr.corr_raw = self.corr;
+            tr.brace = self.my_brace_same;
+            st.tr = Some(tr);
+        }
         if self.overlap > 0.0 {
             st.scan.overlap_vel = self.overlap_vel / self.overlap;
             st.scan.overlap_share = self.overlap_share / self.overlap;
+        }
+        // The mean over the bodies whose closing speed he shares this
+        // tick (`touch`), so the count of bodies does not multiply it.
+        if self.closing > 0 {
+            st.scan.trade = self.trade / self.closing as f32;
         }
     }
 }
@@ -899,16 +956,23 @@ impl<'a> Obstacles<'a> {
         st.open.sep0 = sep0;
         st.open.saw = self.row_at.is_finite();
         if self.open_on && st.open.saw {
-            let (pref, coin) = side_pref(s.i, *s.stuck);
-            let (p, wd) = (st.p, self.wish_dir);
-            let perp = Vec2::new(-wd.y, wd.x);
-            let free = |lat: f32, along: f32| way_free(self.terrain, p, wd * along + perp * lat);
-            let (aim_lat, aim_along, fit, span) =
-                openings(&self.row, self.row_at, OPEN_SEE, self.body0, SQUEEZE_DEPTH, false, pref, coin, free);
-            st.open.near = (aim_lat, aim_along, fit);
-            st.open.near_span = span;
+            self.near_opening(s, st);
         }
         st.open.between = self.side_left && self.side_right;
+    }
+
+    /// The opening he found among the obstacles he saw (`hand_on`).
+    #[cold]
+    #[inline(never)]
+    fn near_opening(&self, s: &Soldier, st: &mut Step) {
+        let (pref, coin) = side_pref(s.i, *s.stuck);
+        let (p, wd) = (st.p, self.wish_dir);
+        let perp = Vec2::new(-wd.y, wd.x);
+        let free = |lat: f32, along: f32| way_free(self.terrain, p, wd * along + perp * lat);
+        let (aim_lat, aim_along, fit, span) =
+            openings(&self.row, self.row_at, OPEN_SEE, self.body0, SQUEEZE_DEPTH, false, pref, coin, free);
+        st.open.near = (aim_lat, aim_along, fit);
+        st.open.near_span = span;
     }
 }
 

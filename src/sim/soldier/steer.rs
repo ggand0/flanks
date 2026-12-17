@@ -218,10 +218,12 @@ const WALL_SPEED_FRAC: f32 = 0.72;
 /// his stance against a squeeze, the acceleration and speed caps, and the
 /// shared speed with a body he runs into. Under the friction contact:
 /// the crowd walk and whether he stands, the feet's take and his legs
-/// alone, the damping and the speed cap.
+/// alone, the damping and the speed cap, and the shared speed
+/// (`Contact::touch`, `friction_share`), of which his feet take the part
+/// he has no wish for (`share_feet`).
 #[inline]
 pub(super) fn steer(f: &Field, s: &mut Soldier, st: &mut Step) {
-    let Field { speed, orders, wall, charging, fat_speed, fat_nocharge, dt, .. } = *f;
+    let Field { speed, orders, wall, fat_speed, dt, .. } = *f;
     let i = s.i;
     let gi = st.gi;
     let dying = st.dying;
@@ -233,7 +235,12 @@ pub(super) fn steer(f: &Field, s: &mut Soldier, st: &mut Step) {
     let jam = st.walk.jam;
     let mut desired = st.desired;
     let friction = friction_contact();
-    crowd_walk(f, st, friction, &mut desired);
+    crowd_walk(st, friction, &mut desired);
+    if let Some(mut tr) = st.tr.take() {
+        tr.desired_in = st.desired;
+        tr.way = on_his_way(s, st);
+        st.tr = Some(tr);
+    }
     if friction {
         keep_stood(s, st, desired);
     }
@@ -242,7 +249,7 @@ pub(super) fn steer(f: &Field, s: &mut Soldier, st: &mut Step) {
     // from both states by construction.
     if wall[gi] != 0 {
         desired *= WALL_SPEED_FRAC;
-    } else if charging[gi] && !dying && !routed && !fat_nocharge[gi] {
+    } else if st.runs_in && !dying && !routed {
         desired *= CHARGE_SPEED_BOOST;
     }
     desired *= fat_speed[gi];
@@ -263,8 +270,18 @@ pub(super) fn steer(f: &Field, s: &mut Soldier, st: &mut Step) {
         // Thrown clear of the bodies he catches his footing
         // (`catch_footing`). A staggered soldier reels and does not.
         if st.scan.corr.length_squared() < 1e-12 && *s.swing & crate::units::SWING_STAGGERED == 0 {
-            v -= catch_footing(v, desired, cut.length(), dt);
+            let foot = catch_footing(v, desired, cut.length(), dt);
+            v -= foot;
+            if let Some(tr) = st.tr.as_deref_mut() {
+                tr.foot = foot;
+            }
         }
+        if let Some(tr) = st.tr.as_deref_mut() {
+            tr.cut = cut;
+        }
+    }
+    if let Some(tr) = st.tr.as_deref_mut() {
+        tr.v_feet = v;
     }
     // Jammed units stop shoving entirely: at full jam the crowd is
     // quasi-static and overlap resolution is purely positional — force-based
@@ -301,6 +318,10 @@ pub(super) fn steer(f: &Field, s: &mut Soldier, st: &mut Step) {
     // Viscous damping in the press: bleeds the spring energy that otherwise
     // ping-pongs between neighbors every tick.
     new_v *= 1.0 - 0.4 * st.walk.body_jam;
+    if let Some(tr) = st.tr.as_deref_mut() {
+        tr.legs = accel * dt;
+        tr.damp = 1.0 - 0.4 * st.walk.body_jam;
+    }
     // Slight overspeed under crowd pressure; a man squeezing through a
     // crack goes at a walk at most.
     let vmax = if squeezing(*s.stuck) { SQUEEZE_CAP } else { speed[i] * 1.15 };
@@ -312,7 +333,7 @@ pub(super) fn steer(f: &Field, s: &mut Soldier, st: &mut Step) {
     // closing speed on the bodies he overlaps, measured against their own
     // movement, and each of the two does the same, so a runner and the man
     // he hits move on together and a shove travels through a press. The
-    // friction contact does not have it.
+    // friction contact shares its own way, below.
     let dir = if friction { Vec2::ZERO } else { st.scan.overlap_dir };
     if dir != Vec2::ZERO {
         let into = (new_v - st.scan.overlap_vel).dot(-dir);
@@ -326,15 +347,53 @@ pub(super) fn steer(f: &Field, s: &mut Soldier, st: &mut Step) {
             new_v += dir * lost;
         }
     }
+    // The shared speed under the friction contact: his part of the closing
+    // speed he shares with the bodies he overlaps (`Contact::touch`).
+    if st.scan.trade != Vec2::ZERO {
+        if share_feet() {
+            let t = st.scan.trade;
+            let tl = t.length();
+            let u = t / tl; // away from the bodies he closes on
+            // His own speed toward them at the tick's start, the speed the
+            // trade was worked out from (`Contact::touch`, `my_vel`).
+            let approach = (-s.vel.xz().dot(u)).max(0.0);
+            // What only stops his own approach is his to give up. What is
+            // beyond that is speed a body that ran into him hands him.
+            let handed = u * (tl - approach).max(0.0);
+            // The part of it that carries him the way he wishes to go, no
+            // faster than he wishes to go, is his to keep. `desired` is his
+            // wish as his legs steer to it this tick (after the brake's
+            // fade, the paces, the stagger's zero).
+            let wl = desired.length();
+            let wished = if wl > 1e-3 {
+                let wd = desired / wl;
+                wd * handed.dot(wd).clamp(0.0, wl)
+            } else {
+                Vec2::ZERO
+            };
+            let unwished = handed - wished;
+            let ul = unwished.length();
+            // His feet hold the first FEET x dt of the speed he has no wish for.
+            let held = if ul > 1e-9 { unwished * (ul.min(FEET * dt) / ul) } else { Vec2::ZERO };
+            new_v += t - held;
+            if let Some(tr) = st.tr.as_deref_mut() {
+                tr.share = t - held;
+            }
+            // What is left of it is speed the contacts put into him, which
+            // his feet keep taking back like any push (`integrate`,
+            // `held_total`).
+            st.walk.trade = unwished - held;
+        } else {
+            new_v += st.scan.trade;
+        }
+    }
     st.walk.new_v = new_v;
 }
 
 /// The crowd walk (`steer`, CROWD_WALK): his wish cut to a walk when
 /// bodies press on all four sides of him.
 #[inline]
-fn crowd_walk(f: &Field, st: &mut Step, friction: bool, desired: &mut Vec2) {
-    let Field { charging, fat_nocharge, .. } = *f;
-    let gi = st.gi;
+fn crowd_walk(st: &mut Step, friction: bool, desired: &mut Vec2) {
     let dying = st.dying;
     let routed = st.routed;
     // The crowd walk under the friction contact: with bodies overlapping
@@ -345,8 +404,8 @@ fn crowd_walk(f: &Field, st: &mut Step, friction: bool, desired: &mut Vec2) {
     // cut to the walk, and both parts by the same share, as if it had been
     // cut before the brake: the brake and the standing test (`keep_stood`)
     // see the walk. A routed soldier flees, a dying one is not steering, and a
-    // regiment in its charge runs by order.
-    let charge_run = charging[gi] && !fat_nocharge[gi];
+    // soldier running in from his regiment's charge runs (`keep_running_in`).
+    let charge_run = st.runs_in;
     if friction && !dying && !routed && !charge_run {
         let whole = *desired + st.walk.fade;
         let p4 = st.scan.press4;
@@ -394,8 +453,15 @@ fn keep_stood(s: &mut Soldier, st: &Step, desired: Vec2) {
         // under the speed of a step: the brake or his arm's length
         // (`keep_arm_length`) has taken it. Not keeping his elbow room
         // (`elbow_room`), he stands too once the still men ahead have
-        // stopped him behind a comrade in his way.
-        under || (!elbow_room() && st.sight.way_blocked && stands(true, Vec2::ZERO, desired - side))
+        // stopped him behind a comrade in his way. A soldier who stands
+        // with a body pressed into his front, on the side ahead of his
+        // wish (`press4`), stays standing whatever his wish
+        // (`stand_pressed`): the man in front leaves him no room to walk,
+        // and his wish rising while that man shifts does not make him a
+        // walker and drop his brace against his friends.
+        under
+            || (stand_pressed() && *s.stood && st.scan.press4[0] > 0.0)
+            || (!elbow_room() && st.sight.way_blocked && stands(true, Vec2::ZERO, desired - side))
     } else {
         under
     };
@@ -586,22 +652,34 @@ fn edge_stop() -> bool {
     *ON.get_or_init(|| !std::env::var("FL_EDGE_STOP").is_ok_and(|v| v == "0"))
 }
 
-/// A man's velocity after a step that an edge stopped on the axes given:
-/// on such an axis it loses the part that points the way the step went.
-/// A velocity that points away from the edge stays.
+/// A man's velocity after a step that blocked ground moved by `off`: it
+/// loses the part that points into the ground, against the way the ground
+/// moved him. A velocity along the ground's edge or away from it stays.
 #[inline]
-fn stopped_velocity(v: Vec2, step: Vec2, stop_x: bool, stop_z: bool) -> Vec2 {
-    Vec2::new(
-        if stop_x && v.x * step.x > 0.0 { 0.0 } else { v.x },
-        if stop_z && v.y * step.y > 0.0 { 0.0 } else { v.y },
-    )
+fn stopped_velocity(v: Vec2, off: Vec2) -> Vec2 {
+    let out = off.normalize_or_zero();
+    let into = v.dot(out);
+    if into < 0.0 { v - out * into } else { v }
 }
 
-/// The step: velocity into a new place, clamped to the field, sliding
-/// along impassable ground. Where an edge stops the step on an axis, his
-/// velocity loses that axis too: he keeps no speed into a rail or a wall
-/// he cannot pass. Before `face`, so he is turned to the way he moves,
-/// not to the way he was pushed at the edge.
+/// The step: velocity into a new place, clamped to the field, and as far
+/// as impassable ground lets his body go (terrace risers, gorge walls,
+/// crater lips, a wall's faces, kerbs and rails, a drum's stone and drops
+/// on the floor he stands on): `Terrain::body_step_on`. His body is
+/// round, half the body the contact uses (`Terrain::body_radius`) out
+/// from his centre, and stops with its edge at the ground's: he goes along
+/// a face and round a corner or a rail's end, so crowds flow along the
+/// obstacle. The ground takes from his step what went into it and adds
+/// nothing: his move is no longer than his step (round a corner's point it
+/// is an arc, a twentieth longer at most), so his kept speed (`integrate`)
+/// holds no speed the ground made for the men round him to share. A
+/// man who stands over blocked ground (he was placed there, or the ground
+/// closed under him) steps off it at a step's pace.
+///
+/// Where the ground turned his step his velocity loses the part into it
+/// too: he keeps no speed into a rail or a wall he cannot pass. Before
+/// `face`, so he is turned to the way he moves, not to the way he was
+/// pushed at the edge.
 #[inline]
 pub(super) fn slide(f: &Field, i: usize, st: &mut Step) {
     let Field { terrain, pos_prev, kind, dt, bounds_min, bounds_max, .. } = *f;
@@ -611,91 +689,30 @@ pub(super) fn slide(f: &Field, i: usize, st: &mut Step) {
         .clamp(bounds_min.x, bounds_max.x);
     let mut nz = (pos_prev[i].z + new_v.y * dt + corr.y)
         .clamp(bounds_min.y, bounds_max.y);
-    // Impassable ground (terrace risers, gorge walls, crater lips, a
-    // wall's edges): wall-slide, keeping the axis that stays on walkable
-    // ground and dropping the one that doesn't, so crowds flow along the
-    // obstacle. His body stops at the edge, half the body the contact
-    // uses (`Terrain::body_radius`) out from his centre. In a drum he reads
-    // the floor at his own feet and the model's stone around it.
-    let (px, pz) = (pos_prev[i].x, pos_prev[i].z);
-    let feet = pos_prev[i].y - crate::unit_types::half_height(kind[i] as usize);
     let r = terrain.body_radius();
-    let step = Vec2::new(nx - px, nz - pz);
-    if !terrain.body_free_on(nx, nz, feet, r, step.x, step.y) {
-        let (stop_x, stop_z) = if terrain.body_free_on(nx, pz, feet, r, step.x, 0.0) {
-            nz = pz;
-            (false, true)
-        } else if terrain.body_free_on(px, nz, feet, r, 0.0, step.y) {
-            nx = px;
-            (true, false)
-        } else if let Some(q) = slide_round(terrain, px, pz, feet, r, step) {
-            // In a drum, against stone that is neither along x nor along
-            // z (a casing's curve, a jamb's corner): along it.
-            nx = q.x;
-            nz = q.y;
-            (false, false)
-        } else if let w = new_v * dt
-            && corr != Vec2::ZERO
-            && terrain.fine().is_some_and(|f| f.floors(px, pz).is_some())
-            && let Some(q) = slide_round(terrain, px, pz, feet, r, w)
-        {
-            // In a drum, the bodies round him push him into the model's
-            // stone, which takes the push: his own step is still his to
-            // take.
-            nx = q.x.clamp(bounds_min.x, bounds_max.x);
-            nz = q.y.clamp(bounds_min.y, bounds_max.y);
-            (false, false)
-        } else {
-            nx = px;
-            nz = pz;
-            (true, true)
-        };
-        if edge_stop() {
-            st.walk.new_v = stopped_velocity(new_v, step, stop_x, stop_z);
-        }
-    }
-    // An edge across his motion over blocked ground (a crowd pushed him
-    // against a wall's face, then he walked along it): the step takes him
-    // off it, so he climbs a stair up its middle instead of with his
-    // shoulder on the wall.
     if r > 0.0 {
-        let off = terrain.body_overlap_on(nx, nz, feet, r);
-        if off != Vec2::ZERO && !terrain.blocked_on(nx + off.x, nz + off.y, feet) {
-            nx = (nx + off.x).clamp(bounds_min.x, bounds_max.x);
-            nz = (nz + off.y).clamp(bounds_min.y, bounds_max.y);
+        // On the floor at his own feet: in a drum's hall, on its stair and
+        // its roof, the model's stone round him on that floor.
+        let feet = pos_prev[i].y - crate::unit_types::half_height(kind[i] as usize);
+        let (from, to) = (Vec2::new(pos_prev[i].x, pos_prev[i].z), Vec2::new(nx, nz));
+        let on = terrain.body_step_on(from, to, r, STEP_PACE * dt, feet).clamp(bounds_min, bounds_max);
+        let off = on - to;
+        if off != Vec2::ZERO {
+            if edge_stop() {
+                let stopped = stopped_velocity(new_v, off);
+                if stopped != new_v {
+                    // The shared speed his feet were to take back loses
+                    // its part across the ground's edge.
+                    let out = off.normalize_or_zero();
+                    st.walk.trade -= out * st.walk.trade.dot(out);
+                    st.walk.new_v = stopped;
+                }
+            }
+            nx = on.x;
+            nz = on.y;
         }
     }
     st.walk.next = Vec2::new(nx, nz);
-}
-
-/// In a drum, a step `step` from `(px, pz)` that meets stone, taken where
-/// the stone lets him: straight where his body is free there, else turned
-/// along the stone (`Terrain::along_stone`) and set off it by what his body
-/// would lack of its clearance there, so he goes round a curve (a post, a
-/// casing) without his clearance shrinking. None where neither is free.
-#[inline]
-fn slide_round(terrain: &crate::terrain::Terrain, px: f32, pz: f32, feet: f32, r: f32, step: Vec2) -> Option<Vec2> {
-    let p = Vec2::new(px, pz);
-    let free = |q: Vec2| terrain.body_free_on(q.x, q.y, feet, r, q.x - px, q.y - pz);
-    if free(p + step) {
-        return Some(p + step);
-    }
-    let t = terrain.along_stone(px, pz, feet, step)?;
-    // Set off the stone until his body has its clearance back: round a
-    // jamb's corner the distance read between the cells' centres grows by
-    // as little as half the set-off, and a set-off aimed at the clearance
-    // itself only nears it, leaving him a fraction of a millimetre short of
-    // it and of where he stood, which held him there for good. Aimed a
-    // tenth of a millimetre past it, he reaches it.
-    let mut q = p + t;
-    for _ in 0..16 {
-        let off = terrain.body_overlap_on(q.x, q.y, feet, r + 1e-4);
-        if off == Vec2::ZERO {
-            break;
-        }
-        q += off;
-    }
-    free(q).then_some(q)
 }
 
 /// The step taken: his velocity kept for the next tick, and his body set
@@ -712,12 +729,15 @@ pub(super) fn integrate(f: &Field, s: &mut Soldier, st: &mut Step) {
     // the setting apart, the field's edge and the step off blocked ground
     // did to it beyond his legs' speed is added to the total his feet take
     // back. His legs' speed is the one `slide` left, after an edge he could
-    // not pass stopped it, so a rail's stop is not a push his feet take back.
+    // not pass stopped it, so a rail's stop is not a push his feet take back,
+    // less the shared speed `steer` left for his feet to take back
+    // (`Walk::trade`).
     if friction_contact() && dt > 0.0 {
         let p = pos_prev[s.i];
         let kept = (next - Vec2::new(p.x, p.z)) / dt;
         *s.vel = Vec3::new(kept.x, 0.0, kept.y);
-        *s.imposed = held_total(*s.imposed, kept, new_v);
+        let legs_v = new_v - st.walk.trade;
+        *s.imposed = held_total(*s.imposed, kept, legs_v);
     }
 }
 
@@ -889,27 +909,41 @@ mod tests {
     }
 
     /// A man pushed at a rail on z while he climbs along x: the rail
-    /// stops the z of his step, and his velocity keeps only the climb.
+    /// moves his step back off it, and his velocity keeps only the climb.
+    /// Into a corner, the ground moves him back the way he came and he
+    /// keeps none.
     #[test]
-    fn a_stopped_axis_loses_the_speed_into_the_edge() {
-        let v = stopped_velocity(Vec2::new(1.2, 10.0), Vec2::new(0.04, 0.33), false, true);
+    fn a_step_into_the_ground_loses_the_speed_into_it() {
+        let v = stopped_velocity(Vec2::new(1.2, 10.0), Vec2::new(0.0, -0.33));
         assert_eq!(v, Vec2::new(1.2, 0.0));
-        let v = stopped_velocity(Vec2::new(-3.0, -2.0), Vec2::new(-0.1, -0.07), true, true);
-        assert_eq!(v, Vec2::ZERO);
+        let v = stopped_velocity(Vec2::new(-3.0, -2.0), Vec2::new(0.3, 0.2));
+        assert!(v.length() < 1e-5, "{v}");
+    }
+
+    /// Round a rail's end the ground moves him off it on a slant: he keeps
+    /// the speed along the slant, and none into the end.
+    #[test]
+    fn a_step_round_a_corner_keeps_the_speed_along_it() {
+        let out = Vec2::new(-0.6, 0.8);
+        let v = stopped_velocity(Vec2::new(5.0, 0.0), out * 0.02);
+        assert!(v.dot(out).abs() < 1e-5, "{v}");
+        assert!((v - Vec2::new(3.2, 2.4)).length() < 1e-5, "{v}");
     }
 
     /// The setting apart pushed his step into the edge while his own
-    /// velocity points away from it: that velocity stays.
+    /// velocity points away from it, or along it: that velocity stays.
     #[test]
     fn a_velocity_away_from_the_edge_stays() {
-        let v = stopped_velocity(Vec2::new(1.2, -0.5), Vec2::new(0.04, 0.02), false, true);
+        let v = stopped_velocity(Vec2::new(1.2, -0.5), Vec2::new(0.0, -0.02));
         assert_eq!(v, Vec2::new(1.2, -0.5));
+        let v = stopped_velocity(Vec2::new(1.2, 0.0), Vec2::new(0.0, -0.02));
+        assert_eq!(v, Vec2::new(1.2, 0.0));
     }
 
-    /// An axis no edge stopped keeps its speed whatever the step.
+    /// A step the ground did not move keeps its speed.
     #[test]
-    fn a_free_axis_keeps_its_speed() {
-        let v = stopped_velocity(Vec2::new(1.2, 10.0), Vec2::new(0.04, 0.33), false, false);
+    fn a_step_the_ground_left_keeps_its_speed() {
+        let v = stopped_velocity(Vec2::new(1.2, 10.0), Vec2::ZERO);
         assert_eq!(v, Vec2::new(1.2, 10.0));
     }
 }

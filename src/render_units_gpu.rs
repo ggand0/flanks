@@ -115,7 +115,7 @@ const DEPTH_BIN_SPAN: f32 = 24.0;
 /// depth bins, the far levels' pose slots per kind, then per bucket the
 /// soldiers the occlusion test hid, then per held level the soldiers drawn
 /// a level coarser, then the soldiers the rule sent coarser or back.
-const COUNTERS: usize = 2 * NUM_BUCKETS
+pub(crate) const COUNTERS: usize = 2 * NUM_BUCKETS
     + CASTER_LISTS
     + 1
     + NUM_KINDS
@@ -152,7 +152,7 @@ pub(crate) const SKEL_LODS: usize = 2;
 const BUCKET_SET_BYTES: u64 = 256;
 
 /// Bytes of one soldier's smoothing state (`Smooth` in unit_build.wgsl).
-const SMOOTH_BYTES: usize = 60;
+pub(crate) const SMOOTH_BYTES: usize = 60;
 
 /// Per-tick snapshot of one soldier, 56 bytes, every field exact. All
 /// scalars, so the WGSL struct (`Soldier` in unit_build.wgsl) has the same
@@ -162,16 +162,16 @@ const SMOOTH_BYTES: usize = 60;
 #[derive(Clone, Copy, Pod, Zeroable)]
 #[repr(C)]
 pub struct GpuSoldier {
-    pos: [f32; 3],
+    pub(crate) pos: [f32; 3],
     prev: [f32; 3],
     yaw: f32,
     yaw_prev: f32,
     /// kind | knife << 7 | swing << 8 | swing_t << 16 | flash << 24: an
     /// archer's knife out (sim/soldier/mod.rs SIGHT_KNIFE) in the kind byte's
     /// top bit.
-    a: u32,
+    pub(crate) a: u32,
     /// group | death_t << 24
-    b: u32,
+    pub(crate) b: u32,
     /// rgb = base color, a = the stable anim seed.
     color: [f32; 4],
 }
@@ -224,10 +224,14 @@ pub struct BuildParams {
     cut_windup: Vec4,
     cut_return: Vec4,
     /// Per kind, the step clips left, right, forward and backward: the
-    /// ground one play covers in metres (0 without the clip), and its
-    /// length in seconds.
+    /// ground one play covers in metres (0 without the clip, and for left
+    /// and right with `FL_STEP_SIDE=0`), and its length in seconds.
     step_travel: [Vec4; NUM_KINDS],
     step_len: [Vec4; NUM_KINDS],
+    /// Per kind, the half steps to the left and to the right: x and y the
+    /// ground one play covers (0 without the clip, with `FL_STEP_HALF=0` or
+    /// with `FL_STEP_SIDE=0`), z and w its length in seconds.
+    step_half: [Vec4; NUM_KINDS],
     /// soldier/steer.rs STEP_FACE_SPEED, render_units.rs STEP_SETTLE_S.
     steps: Vec4,
     /// draw_ticks, death_ticks, hit_stagger_ticks, celebrate_base
@@ -646,7 +650,11 @@ fn build_frame_params(
     ),
     groups: Res<crate::orders::Groups>,
     time: Res<Time>,
-    (fixed_time, shots): (Res<Time<Fixed>>, Option<Res<crate::shots::Shots>>),
+    (fixed_time, shots, video): (
+        Res<Time<Fixed>>,
+        Option<Res<crate::shots::Shots>>,
+        Option<Res<crate::video::Video>>,
+    ),
     lod_cfg: Res<LodConfig>,
     camera: Query<(Entity, &Camera, &Projection, &Transform), With<Camera3d>>,
     lights: Query<(
@@ -721,7 +729,7 @@ fn build_frame_params(
         *plane = half_space.normal_d();
     }
     p.cam_pos = cam_tf.translation;
-    p.alpha = crate::shots::Shots::render_alpha(shots.as_deref(), &fixed_time);
+    p.alpha = crate::shots::render_alpha(shots.as_deref(), video.as_deref(), &fixed_time);
     p.k_walk = (dt / 0.25).min(1.0);
     p.k_band = (dt / 0.35).min(1.0);
     p.k_wall = (dt / 0.5).min(1.0);
@@ -763,9 +771,15 @@ fn build_frame_params(
             }
         }
         for (k, slot) in (crate::unit_glb::SKEL_CLIP_STEPS..).take(4).enumerate() {
-            if skel.clips[slot][1] > 1 {
+            if skel.clips[slot][1] > 1 && (k >= 2 || side_steps()) {
                 p.step_travel[kind][k] = skel.rates[slot][3];
                 p.step_len[kind][k] = skel.rates[slot][1];
+            }
+        }
+        for (k, slot) in (crate::unit_glb::SKEL_CLIP_HALF_STEPS..).take(2).enumerate() {
+            if skel.clips[slot][1] > 1 && side_steps() && half_steps() {
+                p.step_half[kind][k] = skel.rates[slot][3];
+                p.step_half[kind][k + 2] = skel.rates[slot][1];
             }
         }
     }
@@ -1287,6 +1301,22 @@ const MAX_GROUP: u32 = 64;
 fn depth_order() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| crate::util::env_or("FL_UNIT_ORDER", 1_u32) != 0)
+}
+
+/// Soldiers play the left and right step clips. Read once: `FL_STEP_SIDE=0`
+/// gives every kind no side step, full or half, so a soldier moving slowly
+/// to the side keeps his stance.
+fn side_steps() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::util::env_or("FL_STEP_SIDE", 1_u32) != 0)
+}
+
+/// A soldier slower to the side than the half step's own pace plays the
+/// half step (unit_build.wgsl `step_choice`). Read once: `FL_STEP_HALF=0`
+/// plays the full side step at every speed.
+fn half_steps() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::util::env_or("FL_STEP_HALF", 1_u32) != 0)
 }
 
 /// The welded, grouped draw is on. Read once: `FL_UNIT_WELD=0` turns it off.
@@ -1849,9 +1879,9 @@ pub struct GpuUnitInput {
     pub enabled: bool,
     /// The pose pass is on (`GpuSyncConfig::pose_pass`).
     pub pose_pass: bool,
-    records: Vec<GpuSoldier>,
+    pub(crate) records: Vec<GpuSoldier>,
     fresh: bool,
-    n: u32,
+    pub(crate) n: u32,
     kind_counts: [u32; NUM_KINDS],
     params: BuildParams,
     regiments: Vec<RegimentRecord>,
@@ -2033,11 +2063,11 @@ fn init_gpu_unit_pipelines(
 /// bigger army arrives (a soldier count only shrinks within a battle).
 pub struct UnitAlloc {
     soldiers: Buffer,
-    live_cap: usize,
+    pub(crate) live_cap: usize,
     /// `[0, live_cap)` is rewritten every frame, the region after it
     /// holds the fallen, one frozen record each, per kind.
     pub records: Buffer,
-    smooth: Buffer,
+    pub(crate) smooth: Buffer,
     /// Per bucket, `kind_cap[kind] + CORPSE_CAP` slots: a soldier of a
     /// kind can only land in one of that kind's levels. Then as many per
     /// cascade and kind for the casters. Every list has `MAX_GROUP` spare
@@ -2049,10 +2079,10 @@ pub struct UnitAlloc {
     /// The ring list: `live_cap` slots after the caster lists, a soldier
     /// of a selected or hovered regiment each (selection_rings.rs).
     pub ring_base: u32,
-    counts: Buffer,
+    pub(crate) counts: Buffer,
     /// Per build thread (the living, then the fallen), where its entry
     /// goes on the camera's lists (unit_build.wgsl `Draw`, 12 bytes).
-    draws: Buffer,
+    pub(crate) draws: Buffer,
     pub args: Buffer,
     /// The arguments of the indexed draws, five words each: per bucket for
     /// the camera, then per caster list (`DRAW_ARGS` order, rings excluded).
@@ -2063,16 +2093,16 @@ pub struct UnitAlloc {
     /// Per pose slot, the record it poses: a region per kind of
     /// `kind_cap + CORPSE_CAP` entries, since a soldier or a body takes at
     /// most one slot a frame (unit_build.wgsl `list_entry`).
-    pose_src: Buffer,
-    pose_src_base: [u32; NUM_KINDS],
+    pub(crate) pose_src: Buffer,
+    pub(crate) pose_src_base: [u32; NUM_KINDS],
     /// Per kind: the slots in its region of the pose sources and of its
     /// pose buffer, its live capacity and the bodies.
-    pose_cap: [u32; NUM_KINDS],
+    pub(crate) pose_cap: [u32; NUM_KINDS],
     /// Per kind, each drawn soldier's pose (shaders/unit_pose.wgsl):
     /// `pose_stride` slots of four floats per pose slot. One buffer per
     /// kind keeps each binding a kind's size.
     pub poses: [Buffer; NUM_KINDS],
-    pose_stride: [u32; NUM_KINDS],
+    pub(crate) pose_stride: [u32; NUM_KINDS],
 }
 
 fn storage_buffer(device: &RenderDevice, label: &str, bytes: usize, extra: BufferUsages) -> Buffer {
@@ -2124,7 +2154,7 @@ impl UnitAlloc {
             if bytes > limit {
                 error!("unit poses of kind {kind}: {bytes} bytes, past the device's {limit} per binding");
             }
-            storage_buffer(device, "unit poses", bytes, BufferUsages::empty())
+            storage_buffer(device, "unit poses", bytes, crate::pose_log::copy_usage())
         });
         Self {
             soldiers: storage_buffer(
@@ -2138,20 +2168,25 @@ impl UnitAlloc {
                 device,
                 "unit records",
                 (live_cap + NUM_KINDS * CORPSE_CAP) * size_of::<crate::render_units::InstanceData>(),
-                BufferUsages::COPY_DST,
+                BufferUsages::COPY_DST | crate::pose_log::copy_usage(),
             ),
-            smooth: storage_buffer(device, "unit smoothing", live_cap * SMOOTH_BYTES, BufferUsages::empty()),
+            smooth: storage_buffer(device, "unit smoothing", live_cap * SMOOTH_BYTES, crate::pose_log::copy_usage()),
             index_list: storage_buffer(device, "unit index list", total * 4, BufferUsages::empty()),
             kind_cap,
             bases,
             shadow_bases,
             ring_base,
-            counts: storage_buffer(device, "unit bucket counts", COUNTERS * 4, BufferUsages::COPY_DST),
+            counts: storage_buffer(
+                device,
+                "unit bucket counts",
+                COUNTERS * 4,
+                BufferUsages::COPY_DST | crate::pose_log::copy_usage(),
+            ),
             draws: storage_buffer(
                 device,
                 "unit draw places",
                 (live_cap + NUM_KINDS * CORPSE_CAP) * 12,
-                BufferUsages::empty(),
+                crate::pose_log::copy_usage(),
             ),
             args: storage_buffer(
                 device,
@@ -2178,7 +2213,7 @@ impl UnitAlloc {
                 (1 + MAX_CASCADES) * BUCKET_SET_BYTES as usize,
                 BufferUsages::COPY_DST,
             ),
-            pose_src: storage_buffer(device, "unit pose sources", sources * 4, BufferUsages::empty()),
+            pose_src: storage_buffer(device, "unit pose sources", sources * 4, crate::pose_log::copy_usage()),
             pose_src_base,
             pose_cap,
             poses,
@@ -2200,7 +2235,7 @@ pub struct GpuUnitBuffers {
     /// Bumped whenever a buffer bound by a draw bind group is recreated.
     pub generation: u32,
     /// Threads of this frame's build dispatch.
-    threads: u32,
+    pub(crate) threads: u32,
     /// The pose pass runs this frame: the build hands out pose slots.
     pose_pass: bool,
     pose_params: UniformBuffer<PoseParams>,
@@ -2538,7 +2573,7 @@ fn prepare_pose_groups(
 
 /// Group 3 of every pulled bucket, rebuilt when the shared buffers moved.
 #[allow(clippy::too_many_arguments, clippy::type_complexity)] // bevy system params
-fn prepare_pull_bind_groups(
+pub(crate) fn prepare_pull_bind_groups(
     mut commands: Commands,
     buffers: Res<GpuUnitBuffers>,
     custom_pipeline: Res<CustomPipeline>,
@@ -2631,6 +2666,65 @@ fn prepare_pull_bind_groups(
     }
 }
 
+/// What the compute passes run with: the build's three pipelines and its
+/// bind group, and with the pose pass on, the pose pipeline and its groups.
+struct BuildPass<'a> {
+    alloc: &'a UnitAlloc,
+    bind_group: &'a BindGroup,
+    build: &'a ComputePipeline,
+    finalize: &'a ComputePipeline,
+    scatter: &'a ComputePipeline,
+    pose: Option<(&'a ComputePipeline, &'a BindGroup, &'a BindGroup)>,
+}
+
+/// The compute passes' pipelines and bind groups, once every one of them
+/// is ready; none before.
+fn build_pass<'a>(
+    buffers: &'a GpuUnitBuffers,
+    pipelines: &GpuUnitPipelines,
+    pipeline_cache: &'a PipelineCache,
+) -> Option<BuildPass<'a>> {
+    let (Some(alloc), Some(bind_group)) = (&buffers.alloc, &buffers.bind_group) else {
+        return None;
+    };
+    let pose = match buffers.pose_pass {
+        true => match (
+            pipeline_cache.get_compute_pipeline(pipelines.pose),
+            &buffers.pose_group,
+            &buffers.empty_group,
+        ) {
+            (Some(pose), Some(group), Some(empty)) if buffers.kind_groups.len() == NUM_KINDS => {
+                Some((pose, group, empty))
+            }
+            _ => return None,
+        },
+        false => None,
+    };
+    Some(BuildPass {
+        alloc,
+        bind_group,
+        build: pipeline_cache.get_compute_pipeline(pipelines.build)?,
+        finalize: pipeline_cache.get_compute_pipeline(pipelines.finalize)?,
+        scatter: pipeline_cache.get_compute_pipeline(pipelines.scatter)?,
+        pose,
+    })
+}
+
+/// The soldiers can be drawn on the GPU path this frame: the compute
+/// passes run, and every bucket has its draw's bind group for the current
+/// buffers, bound to its own atlas (render_units.rs `UnitDrawReady`).
+pub(crate) fn gpu_units_ready(
+    buffers: &GpuUnitBuffers,
+    pipelines: &GpuUnitPipelines,
+    pipeline_cache: &PipelineCache,
+    buckets: &Query<(&PullMeshGpu, Option<&PulledBucketGpu>)>,
+) -> bool {
+    build_pass(buffers, pipelines, pipeline_cache).is_some()
+        && buckets
+            .iter()
+            .all(|(_, b)| b.is_some_and(|b| b.generation == buffers.generation && b.atlas_settled))
+}
+
 /// The compute passes, recorded into the frame's encoder before the sun's
 /// shadow pass and the main passes of the view: clear the counters, build
 /// every soldier, turn the counts into draw arguments, place each drawn
@@ -2643,30 +2737,13 @@ pub(crate) fn run_unit_build_pass(
     buffers: Res<GpuUnitBuffers>,
     pipelines: Res<GpuUnitPipelines>,
     pipeline_cache: Res<PipelineCache>,
+    mut pose_log: Option<ResMut<crate::pose_log::PoseLogGpu>>,
     mut ctx: RenderContext,
 ) {
-    let (Some(alloc), Some(bind_group)) = (&buffers.alloc, &buffers.bind_group) else {
+    let Some(BuildPass { alloc, bind_group, build, finalize, scatter, pose }) =
+        build_pass(&buffers, &pipelines, &pipeline_cache)
+    else {
         return;
-    };
-    let (Some(build), Some(finalize), Some(scatter)) = (
-        pipeline_cache.get_compute_pipeline(pipelines.build),
-        pipeline_cache.get_compute_pipeline(pipelines.finalize),
-        pipeline_cache.get_compute_pipeline(pipelines.scatter),
-    ) else {
-        return;
-    };
-    let pose = match buffers.pose_pass {
-        true => match (
-            pipeline_cache.get_compute_pipeline(pipelines.pose),
-            &buffers.pose_group,
-            &buffers.empty_group,
-        ) {
-            (Some(pose), Some(group), Some(empty)) if buffers.kind_groups.len() == NUM_KINDS => {
-                Some((pose, group, empty))
-            }
-            _ => return,
-        },
-        false => None,
     };
     let diagnostics = ctx.diagnostic_recorder();
     let diagnostics = diagnostics.as_deref();
@@ -2710,6 +2787,12 @@ pub(crate) fn run_unit_build_pass(
         pass.dispatch_workgroups_indirect(&alloc.args, ((POSE_ARG + kind) * 16) as u64);
     }
     span.end(&mut pass);
+    drop(pass);
+    // FL_LOG_POSE: this frame's smoothing state and poses, copied for the
+    // read after the submit (pose_log.rs).
+    if let Some(log) = pose_log.as_deref_mut() {
+        log.copy(encoder, alloc);
+    }
 }
 
 pub struct GpuUnitRenderPlugin;

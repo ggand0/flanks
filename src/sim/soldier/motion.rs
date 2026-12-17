@@ -100,8 +100,12 @@ pub(super) fn drive(f: &Field, s: &mut Soldier, st: &mut Step, asks: &mut Vec<cr
     if !dying && routed {
         desired = flee(f, i, p);
     } else if !dying {
-        let holding = orders[gi].is_none();
-        let goal = orders[gi].unwrap_or(anchors[gi]) + home[i];
+        // Still running in after his regiment's crash has ended
+        // (`keep_running_in`): his place is where the crash had it, in the
+        // frame that chases the attack target (`run_goals`).
+        let run_goal = if st.runs_on { f.run_goal[gi] } else { None };
+        let holding = orders[gi].is_none() && run_goal.is_none();
+        let goal = run_goal.or(orders[gi]).unwrap_or(anchors[gi]) + home[i];
         st.walk.place_dist = goal.distance(p);
         let place = goal;
         let feet = pos_prev[i].y - crate::unit_types::half_height(kind[i] as usize);
@@ -135,7 +139,7 @@ pub(super) fn drive(f: &Field, s: &mut Soldier, st: &mut Step, asks: &mut Vec<cr
         }
         let (goal, through) = follow_route(f, s, st, goal, asks);
         st.walk.rounding = goal != place;
-        let to_goal = goal - p;
+        let to_goal = run_on_ahead(goal - p, place - p, f.form_face[gi], run_goal.is_some());
         let dist = to_goal.length();
         // Hold deadzone: parked units don't jitter around their slot point
         // (HOLD_DEADZONE). A soldier already stepping finishes the step
@@ -163,9 +167,10 @@ pub(super) fn drive(f: &Field, s: &mut Soldier, st: &mut Step, asks: &mut Vec<cr
             } else {
                 (1.0, ARRIVE_RADIUS)
             };
-            // In his regiment's charge (as `steer` gives the charge pace;
-            // dying and routed men never come here).
-            let charge_run = charge_runs_home() && f.charging[gi] && !f.fat_nocharge[gi];
+            // Running in from his regiment's charge (`keep_running_in`, as
+            // `steer` gives the charge pace; dying and routed men never come
+            // here).
+            let charge_run = charge_runs_home() && st.runs_in;
             let mut desired_speed = speed[i]
                 * slope_mult
                 * terrain.wade_mult(p.x, p.y)
@@ -231,6 +236,59 @@ fn room_out(terrain: &crate::terrain::Terrain, p: Vec2, feet: f32) -> Option<Vec
     }
     let up = terrain.sdf_slope(p.x, p.y, feet).normalize_or_zero();
     (up != Vec2::ZERO).then_some(up)
+}
+
+/// A soldier still running in after his regiment's crash has ended
+/// (`running_on`) never turns back: with his place behind him along his
+/// regiment's facing `face` he runs on along that facing, as far as his
+/// way to his place is long. Else his way `to_goal` is kept.
+#[inline]
+fn run_on_ahead(to_goal: Vec2, to_place: Vec2, face: Vec2, running_on: bool) -> Vec2 {
+    if running_on && face != Vec2::ZERO && to_place.dot(face) < 0.0 {
+        face * to_goal.length()
+    } else {
+        to_goal
+    }
+}
+
+/// Whether he runs in this tick, from his regiment's charge flag (its
+/// charge or its crash, not too tired to run) and his own bit kept from
+/// last tick (`Soldier::run_in`): he runs in while either is on
+/// (`Step::runs_in`), and with the flag off and his bit on he is still
+/// running in after the crash has ended (`Step::runs_on`).
+#[inline]
+pub(super) fn running_in(f: &Field, gi: usize, kept: bool, dying: bool, routed: bool) -> (bool, bool) {
+    let flag = f.charging[gi] && !f.fat_nocharge[gi];
+    let kept = kept && run_in_on();
+    (flag || kept, !flag && kept && !dying && !routed)
+}
+
+/// His run in, kept from tick to tick (`run_in_on`): set while his
+/// regiment's charge flag is on, and kept after it drops until he is
+/// stopped, he is at his place (STEP_STOP), he is out of his rank, or he
+/// falls or breaks. He is stopped when an enemy is in his reach this tick,
+/// or when his own speed at the tick's start is under a step's pace
+/// (STEP_PACE) with a body pressed into him on the side ahead of his wish
+/// (`press4`, filled under the friction contact only). Out of his rank he
+/// walks to the fight (`decide_to_join`, which lets a running soldier go
+/// only once he is stopped), so he does not run in. Read after the scan,
+/// before the brake.
+#[inline]
+pub(super) fn keep_running_in(f: &Field, s: &mut Soldier, st: &mut Step) {
+    let flag = f.charging[st.gi] && !f.fat_nocharge[st.gi];
+    let stopped = st.foe.best_idx != u32::MAX
+        || (s.vel.xz().length_squared() < STEP_PACE * STEP_PACE && st.scan.press4[0] > 0.0);
+    let arrived = st.walk.place_dist <= STEP_STOP;
+    let kept = run_in_on()
+        && (flag || *s.run_in)
+        && !stopped
+        && !arrived
+        && !st.fight.committed
+        && !st.dying
+        && !st.routed;
+    *s.run_in = kept;
+    st.runs_in = flag || kept;
+    st.runs_on = !flag && kept;
 }
 
 /// A step into an opening that fits him (`drive`) is not taken by the
@@ -304,7 +362,7 @@ pub(super) fn keep_arm_length(st: &mut Step) {
 }
 
 /// A broken man's flight (`drive`): his wish toward his own map edge.
-#[inline]
+#[inline(never)]
 fn flee(f: &Field, i: usize, p: Vec2) -> Vec2 {
     let Field { terrain, speed, team, paths, pos_prev, kind, .. } = *f;
     // Broken: flee toward the own map edge with a per-unit lateral
@@ -339,68 +397,95 @@ fn flee(f: &Field, i: usize, p: Vec2) -> Vec2 {
 /// The goal of his walk to his place (`drive`), the route's point when
 /// his regiment has a route, and whether he walks through it. Cut off
 /// from the route with no way of his own in sight, he asks for one
-/// (`asks`, sim/route.rs `WayAsk`).
+/// (`asks`, sim/route.rs `WayAsk`). The drum towers come first: an
+/// assault on one (`assault_step`), a place in one or an upper floor
+/// (`tower_step`).
 #[inline]
 fn follow_route(f: &Field, s: &mut Soldier, st: &Step, goal: Vec2, asks: &mut Vec<crate::sim::route::WayAsk>) -> (Vec2, bool) {
-    let Field { orders, anchors, paths, .. } = *f;
-    let i = s.i;
-    let p = st.p;
-    let gi = st.gi;
+    let Field { paths, .. } = *f;
     if let Some(nav) = paths.nav
         && let Some(aim) = assault_step(f, s, st, nav, goal).or_else(|| tower_step(f, s, st, nav, goal))
     {
         return aim;
     }
-    let mut goal = goal;
     // On a route, a man whose straight way to his slot is blocked
     // follows the route instead (sim/route.rs); short of the last leg
-    // he keeps his pace. He reads the route every LOOK_TICKS, when he
-    // reaches the point he chose, or when he has none, and walks on
-    // what he chose between reads.
-    let mut through = false;
-    match (paths.routes.get(gi).and_then(Option::as_ref), paths.nav) {
-        (Some(route), Some(nav)) => {
-            let frame = orders[gi].unwrap_or(anchors[gi]);
-            let way = *s.way;
-            let kept = !way.x.is_nan();
-            let at_way = kept && way.x.is_finite() && p.distance_squared(way) < 4.0;
-            if !kept || at_way || (i as u32).wrapping_add(f.tick).is_multiple_of(LOOK_TICKS) {
-                let feet = f.pos_prev[i].y - crate::unit_types::half_height(f.kind[i] as usize);
-                let aim = crate::sim::route::man_target(nav, route, frame, p, feet, goal, way.is_finite().then_some(way), i);
-                if aim.ask {
-                    asks.push(crate::sim::route::WayAsk { g: gi as u32, p, goal: frame });
-                }
-                let (t, th) = (aim.at, aim.through);
-                *s.way = if t == goal && !th { Vec2::INFINITY } else if t == goal { Vec2::NEG_INFINITY } else { t };
-                (goal, through) = (t, th);
-            } else if way.x.is_infinite() {
-                through = way.x < 0.0;
-            } else {
-                (goal, through) = (way, true);
-            }
+    // he keeps his pace.
+    match (paths.routes.get(st.gi).and_then(Option::as_ref), paths.nav) {
+        (Some(route), Some(nav)) => on_route(f, s, st, goal, asks, route, nav),
+        (None, Some(nav)) if !nav.towers().is_empty() => by_drum(f, s, st, goal, nav),
+        _ => {
+            *s.way = Vec2::NAN;
+            (goal, false)
         }
-        (None, Some(nav)) if !nav.towers().is_empty() => {
-            // No route, and a drum tower between him and his slot: through
-            // the drum by its way, as a routed man goes, never straight
-            // into its hall's stone. Read every LOOK_TICKS or on reaching
-            // the point he chose.
-            let way = *s.way;
-            let kept = way.x.is_finite();
-            if kept && p.distance_squared(way) >= 1.0 && !(i as u32).wrapping_add(f.tick).is_multiple_of(LOOK_TICKS) {
-                return (way, true);
-            }
-            let feet = f.pos_prev[i].y - crate::unit_types::half_height(f.kind[i] as usize);
-            match nav.through_drum(p, feet, goal).filter(|_| !nav.walk_line_on(p, feet, goal, None)) {
-                Some(q) => {
-                    *s.way = q;
-                    (goal, through) = (q, true);
-                }
-                None => *s.way = Vec2::NAN,
-            }
+    }
+}
+
+/// `follow_route` for a man whose regiment has a route `route` on the
+/// planner's grid `nav`. He reads the route every LOOK_TICKS, when he
+/// reaches the point he chose, or when he has none, and walks on what he
+/// chose between reads.
+#[inline(never)]
+fn on_route(
+    f: &Field,
+    s: &mut Soldier,
+    st: &Step,
+    goal: Vec2,
+    asks: &mut Vec<crate::sim::route::WayAsk>,
+    route: &crate::sim::route::RouteView,
+    nav: &crate::nav::NavGrid,
+) -> (Vec2, bool) {
+    let Field { orders, anchors, .. } = *f;
+    let i = s.i;
+    let p = st.p;
+    let gi = st.gi;
+    let mut goal = goal;
+    let through;
+    let frame = orders[gi].unwrap_or(anchors[gi]);
+    let way = *s.way;
+    let kept = !way.x.is_nan();
+    let at_way = kept && way.x.is_finite() && p.distance_squared(way) < 4.0;
+    if !kept || at_way || (i as u32).wrapping_add(f.tick).is_multiple_of(LOOK_TICKS) {
+        let feet = f.pos_prev[i].y - crate::unit_types::half_height(f.kind[i] as usize);
+        let aim = crate::sim::route::man_target(nav, route, frame, p, feet, goal, way.is_finite().then_some(way), i);
+        if aim.ask {
+            asks.push(crate::sim::route::WayAsk { g: gi as u32, p, goal: frame });
         }
-        _ => *s.way = Vec2::NAN,
+        let (t, th) = (aim.at, aim.through);
+        *s.way = if t == goal && !th { Vec2::INFINITY } else if t == goal { Vec2::NEG_INFINITY } else { t };
+        (goal, through) = (t, th);
+    } else if way.x.is_infinite() {
+        through = way.x < 0.0;
+    } else {
+        (goal, through) = (way, true);
     }
     (goal, through)
+}
+
+/// `follow_route` for a man whose regiment has no route on a map with
+/// drum towers: with a drum between him and his slot he goes through it
+/// by its way, as a routed man goes, never straight into its hall's
+/// stone. Read every LOOK_TICKS or on reaching the point he chose.
+#[inline(never)]
+fn by_drum(f: &Field, s: &mut Soldier, st: &Step, goal: Vec2, nav: &crate::nav::NavGrid) -> (Vec2, bool) {
+    let i = s.i;
+    let p = st.p;
+    let way = *s.way;
+    let kept = way.x.is_finite();
+    if kept && p.distance_squared(way) >= 1.0 && !(i as u32).wrapping_add(f.tick).is_multiple_of(LOOK_TICKS) {
+        return (way, true);
+    }
+    let feet = f.pos_prev[i].y - crate::unit_types::half_height(f.kind[i] as usize);
+    match nav.through_drum(p, feet, goal).filter(|_| !nav.walk_line_on(p, feet, goal, None)) {
+        Some(q) => {
+            *s.way = q;
+            (q, true)
+        }
+        None => {
+            *s.way = Vec2::NAN;
+            (goal, false)
+        }
+    }
 }
 
 /// His walk in a drum tower (nav.rs `tower_target`): to the place he holds
@@ -771,7 +856,7 @@ fn behind_the_line(face: Vec2, line: f32, p: Vec2, body: f32) -> bool {
 /// clamped, and in a packed crowd the drive fades out so the mass cannot
 /// keep compressing itself.
 #[inline]
-pub(super) fn yield_to_crowd(f: &Field, st: &mut Step) {
+pub(super) fn yield_to_crowd(st: &mut Step) {
     let crowd = st.scan.crowd;
     let mut corr = st.scan.corr;
     let mut push = st.scan.push;
@@ -809,7 +894,7 @@ pub(super) fn yield_to_crowd(f: &Field, st: &mut Step) {
     // first touch. His body is still slowed by the still men ahead as
     // anyone's is (`body_jam`).
     let pressed = jam;
-    let runs_in = charge_runs_in() && f.charging[st.gi] && !f.fat_nocharge[st.gi] && !st.dying && !st.routed;
+    let runs_in = charge_runs_in() && st.runs_in && !st.dying && !st.routed;
     let jam = if runs_in { 0.0 } else { jam };
     st.walk.wish = desired;
     st.walk.fade = desired * jam;

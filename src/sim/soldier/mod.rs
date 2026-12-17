@@ -15,6 +15,7 @@ mod fight;
 mod motion;
 mod passing;
 mod steer;
+mod trace;
 
 use body::*;
 use contact::*;
@@ -24,7 +25,8 @@ use passing::*;
 use steer::*;
 
 pub(crate) use body::{
-    body_distance, crowd_brake, friction_contact, pose_level, ready_body, sep_ease, turn_level, width_level, widths,
+    body_distance, crowd_brake, friction_contact, physics_line, pose_level, ready_body, sep_ease, turn_level,
+    width_level, widths,
     POSE_READY, SEP_RADIUS, STANCE_EASE, STANCE_FIGHT, STANCE_READY,
 };
 pub(crate) use contact::{levels_apart, KNIFE_EDGE};
@@ -112,6 +114,9 @@ pub(crate) struct Field<'a> {
     pub form_face: &'a [Vec2],
     pub wall: &'a [u8],
     pub charging: &'a [bool],
+    /// Per regiment: where its charge and crash take it (sim/job.rs
+    /// `run_goals`).
+    pub run_goal: &'a [Option<Vec2>],
     pub fat_speed: &'a [f32],
     pub fat_nocharge: &'a [bool],
     pub shoot_at: &'a [Option<crate::sim::job::ShootAt>],
@@ -178,6 +183,10 @@ pub(crate) struct Soldier<'a> {
     /// The spot at a battlement's gap he stands at or steps to (units.rs
     /// `bay`).
     pub bay: &'a mut Vec2,
+    /// He is still running in from his regiment's charge
+    /// (`keep_running_in`); read at the tick's start (`begin`), then written
+    /// anew after the scan.
+    pub run_in: &'a mut bool,
 }
 
 /// The rows of one chunk of soldiers, in index order.
@@ -204,6 +213,7 @@ pub(crate) struct Rows<'a> {
     pub imposed: &'a mut [Vec2],
     pub stood: &'a mut [bool],
     pub bay: &'a mut [Vec2],
+    pub run_in: &'a mut [bool],
 }
 
 /// What a chunk emits beside its rows: landed swings, loosed arrows, and
@@ -242,6 +252,19 @@ struct Step {
     /// From his wish to his step (`drive`, `yield_to_crowd`, `try_a_side`,
     /// `steer`, `slide`).
     walk: Walk,
+    /// He runs in this tick (`keep_running_in`): his regiment charges or
+    /// crashes, or he is still running in from its charge. He does not
+    /// slow for his place (`drive`), the men ahead do not fade his wish
+    /// (`yield_to_crowd`), he keeps the charge pace (`steer`) and he is
+    /// not cut to the crowd walk (`crowd_walk`).
+    runs_in: bool,
+    /// He is still running in from his regiment's charge after its crash
+    /// has ended (`keep_running_in`): he heads where the crash took him
+    /// (`drive`), and he has no mark to keep (`look_around`).
+    runs_on: bool,
+    /// FL_TRACE's record of this tick (trace.rs), for a traced soldier
+    /// only; read by nothing else.
+    tr: Option<Box<trace::Rec>>,
 }
 
 /// What the scan measured around him.
@@ -257,6 +280,10 @@ struct Scanned {
     overlap_vel: Vec2,
     /// His share by weight of a closing speed on them (the shared speed).
     overlap_share: f32,
+    /// The shared speed under the friction contact (`Contact::touch`): what
+    /// he gives up of the closing speed he shares with the bodies he
+    /// overlaps, the mean over those bodies.
+    trade: Vec2,
     crowd: f32,
     /// The still men ahead of him (the friction contact's brake): the
     /// neighbours within the spring on the half-plane ahead of his wish,
@@ -299,6 +326,7 @@ impl Scanned {
         overlap_depth: 0.0,
         overlap_vel: Vec2::ZERO,
         overlap_share: 0.0,
+        trade: Vec2::ZERO,
         crowd: 0.0,
         crowd_still: 0.0,
         ahead: 0.0,
@@ -441,6 +469,10 @@ struct Walk {
     /// before a charge takes his own stopping away.
     body_jam: f32,
     new_v: Vec2,
+    /// The part of the shared speed in `new_v` that his feet take back on
+    /// the ticks after this one (`steer`, `integrate`), less its part
+    /// across an edge he could not pass (`slide`).
+    trade: Vec2,
     /// Where his step ends on the ground plane (`slide`).
     next: Vec2,
     /// He steps into an opening that fits him this tick (`drive`,
@@ -459,6 +491,7 @@ impl Walk {
         jam: 0.0,
         body_jam: 0.0,
         new_v: Vec2::ZERO,
+        trade: Vec2::ZERO,
         next: Vec2::ZERO,
         open_step: false,
     };
@@ -492,17 +525,21 @@ pub(crate) fn tick_chunk(f: &Field, rows: Rows, out: &mut ChunkOut) {
             imposed: &mut rows.imposed[j],
             stood: &mut rows.stood[j],
             bay: &mut rows.bay[j],
+            run_in: &mut rows.run_in[j],
         };
+        let tr = trace::open(f, &s);
         let mut st = begin(f, &mut s);
+        st.tr = tr;
         drive(f, &mut s, &mut st, out.asks);
         scan(f, &mut s, &mut st, out, &mut cands);
+        keep_running_in(f, &mut s, &mut st);
         look_around(f, &mut s, &mut st);
         choose_opening(f, &mut s, &mut st);
         hold_the_frame(f, &mut st);
         acquire(f, &mut s, &mut st);
         decide_to_join(f, &mut s, &mut st);
         swing(f, &mut s, &mut st, out);
-        yield_to_crowd(f, &mut st);
+        yield_to_crowd(&mut st);
         keep_arm_length(&mut st);
         step_into_opening(&mut st);
         try_a_side(f, &mut s, &mut st);
@@ -511,6 +548,7 @@ pub(crate) fn tick_chunk(f: &Field, rows: Rows, out: &mut ChunkOut) {
         slide(f, s.i, &mut st);
         face(f, &mut s, &mut st);
         integrate(f, &mut s, &mut st);
+        trace::close(f, &s, &mut st);
     }
 }
 
@@ -568,6 +606,7 @@ fn begin(f: &Field, s: &mut Soldier) -> Step {
     }
     let committed = *s.out_form;
     let join_fp = if in_melee { fight_point[gi] } else { None };
+    let (runs_in, runs_on) = running_in(f, gi, *s.run_in, dying, routed);
     Step {
         p,
         gi,
@@ -591,5 +630,8 @@ fn begin(f: &Field, s: &mut Soldier) -> Step {
             face_target: None,
         },
         walk: Walk::NONE,
+        runs_in,
+        runs_on,
+        tr: None,
     }
 }

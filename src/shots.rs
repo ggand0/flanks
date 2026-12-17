@@ -3,13 +3,15 @@
 //! headless renderer save the same moments. A picture named tick T shows
 //! tick T: once tick T is due, no later tick runs before the frame that
 //! draws it, and that frame draws the soldiers where tick T put them, not
-//! partway from the tick before. The run quits only once every picture
-//! is written.
+//! partway from the tick before. With `--video` that is the tick's last
+//! video frame (video.rs). The run quits only once every picture is
+//! written.
 
 use bevy::prelude::*;
 use bevy::render::view::screenshot::{Screenshot, ScreenshotCaptured, save_to_disk};
 
 use crate::game_state::{BattleClock, SimSet};
+use crate::video::Video;
 
 /// The pictures' folder and the tick whose picture this frame draws.
 #[derive(Resource)]
@@ -20,15 +22,17 @@ pub struct Shots {
     last: Option<u32>,
 }
 
-impl Shots {
-    /// How far between the tick before and this tick the frame draws the
-    /// soldiers: the fixed clock's overstep, or the whole way on a
-    /// picture's frame, where they stand as the tick left them.
-    pub fn render_alpha(shots: Option<&Self>, fixed: &Time<Fixed>) -> f32 {
-        match shots {
-            Some(s) if s.due.is_some() => 1.0,
-            _ => fixed.overstep_fraction(),
-        }
+/// How far between the tick before and this tick the frame draws the
+/// soldiers: on a video frame its share of the tick, on a picture's frame
+/// the whole way, where they stand as the tick left them, else the fixed
+/// clock's overstep.
+pub fn render_alpha(shots: Option<&Shots>, video: Option<&Video>, fixed: &Time<Fixed>) -> f32 {
+    if let Some(blend) = Video::blend(video) {
+        return blend;
+    }
+    match shots {
+        Some(s) if s.due.is_some() => 1.0,
+        _ => fixed.overstep_fraction(),
     }
 }
 
@@ -62,7 +66,7 @@ impl Plugin for ShotsPlugin {
                     .after(crate::cli::end_at_tick_limit)
                     .in_set(SimSet),
             )
-            .add_systems(PostUpdate, take_picture)
+            .add_systems(PostUpdate, take_picture.after(crate::video::ask_frame))
             .add_systems(Last, picture_taken);
     }
 }
@@ -82,19 +86,28 @@ fn mark_due(clock: Res<BattleClock>, run: Res<crate::cli::RunState>, mut shots: 
 
 /// The due tick's picture of this frame: the primary window's, or the
 /// offscreen image's when there is no window. The run waits for it to be
-/// written.
+/// written. A video's frames before the tick's last draw the soldiers
+/// short of the tick, so the picture waits for the last, and is saved
+/// from that frame's video screenshot: the renderer takes one screenshot
+/// of an image a frame and skips the rest.
 fn take_picture(
     mut commands: Commands,
     mut shots: ResMut<Shots>,
     mut run: ResMut<crate::cli::RunState>,
     window: Query<(), With<bevy::window::PrimaryWindow>>,
     offscreen: Option<Res<OffscreenTarget>>,
+    video: Option<Res<Video>>,
 ) {
     let Some(tick) = shots.due else { return };
-    let shot = if !window.is_empty() {
-        Screenshot::primary_window()
+    if Video::mid_tick(video.as_deref()) {
+        return;
+    }
+    let mut entity = if let Some(e) = Video::shot(video.as_deref()) {
+        commands.entity(e)
+    } else if !window.is_empty() {
+        commands.spawn(Screenshot::primary_window())
     } else if let Some(target) = offscreen {
-        Screenshot::image(target.0.clone())
+        commands.spawn(Screenshot::image(target.0.clone()))
     } else {
         warn!("--shots: no window and no offscreen image, tick {tick} not saved");
         return;
@@ -103,15 +116,17 @@ fn take_picture(
     let path = shots.dir.join(format!("tick-{tick:06}.png"));
     let mut save = save_to_disk(path);
     run.holds += 1;
-    commands.spawn(shot).observe(move |captured: On<ScreenshotCaptured>, mut run: ResMut<crate::cli::RunState>| {
+    entity.observe(move |captured: On<ScreenshotCaptured>, mut run: ResMut<crate::cli::RunState>| {
         save(captured);
         run.holds -= 1;
     });
 }
 
 /// The picture's frame is over: the ticks go on.
-fn picture_taken(mut shots: ResMut<Shots>) {
-    shots.due = None;
+fn picture_taken(mut shots: ResMut<Shots>, video: Option<Res<Video>>) {
+    if !Video::mid_tick(video.as_deref()) {
+        shots.due = None;
+    }
 }
 
 /// The offscreen image's size: FL_WINDOW's, else 1600x900.
