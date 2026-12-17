@@ -836,6 +836,10 @@ pub struct DrumTower {
     /// The gaps of its roof's battlement, a man's place at each
     /// (`find_gaps`); those places are the roof's front row.
     pub gaps: Vec<Gap>,
+    /// Per gap, the way over the roof from the stair's head to its place
+    /// and to its cover spot (empty where it has none), the search of the
+    /// roof's floor from the head as a roof place's way is (`lay_roof`).
+    pub gap_ways: Vec<[Vec<Vec3>; 2]>,
     /// Where a man waiting to climb may stand in the drum (`find_wait_spots`):
     /// on the walk-level floor, a body clear of the ways from the stair's
     /// mouth to the doors and from door to door, of the loops' places and of
@@ -1042,6 +1046,26 @@ impl DrumTower {
     /// The roof place at `p`, if one stands there.
     pub fn roof_place_at(&self, p: Vec2) -> Option<usize> {
         self.roof_places.iter().position(|q| q.at.xz().distance_squared(p) < 1e-4)
+    }
+
+    /// The way over the roof from the stair's head to the post at `p` a
+    /// man of the garrison holds on the roof: a roof place's (`roof_ways`),
+    /// a gap's place's or its cover spot's (`gap_ways`). None for any
+    /// other point.
+    pub fn roof_way(&self, p: Vec2) -> Option<&[Vec3]> {
+        if let Some(j) = self.roof_place_at(p) {
+            return Some(&self.roof_ways[j]);
+        }
+        let at = |q: Vec3| q.xz().distance_squared(p) < 1e-4;
+        self.gaps.iter().zip(&self.gap_ways).find_map(|(g, w)| {
+            if at(g.at) {
+                Some(&w[0][..])
+            } else if at(g.cover) {
+                Some(&w[1][..])
+            } else {
+                None
+            }
+        })
     }
 
     /// The gap whose cover spot (`Gap::cover`) is at `p`, if one is there.
@@ -2471,6 +2495,7 @@ fn drum_towers(fine: &FineGround, entrances: &[Entrance]) -> Vec<DrumTower> {
             loop_ways: Vec::new(),
             loop_slit: Vec::new(),
             gaps: Vec::new(),
+            gap_ways: Vec::new(),
             wait_spots: Vec::new(),
         });
         let t = out.last_mut().expect("just pushed");
@@ -2733,7 +2758,9 @@ fn find_gaps(fine: &mut FineGround, models: &crate::town_fill::Models, pieces: &
     use crate::town_fill::pick;
     let r = crate::sim::soldier::ready_body() * 0.5;
     let pitch = crate::formation::lane_pitch(crate::formation::FormSpacing::Normal, crate::unit_types::KIND_ARCHER);
-    let mut found: Vec<(usize, Vec<Gap>)> = Vec::new();
+    // Per drum: its index, its gaps and each gap's ways (`DrumTower::gap_ways`).
+    type Gaps = (usize, Vec<Gap>, Vec<[Vec<Vec3>; 2]>);
+    let mut found: Vec<Gaps> = Vec::new();
     for (k, t) in fine.towers.iter().enumerate() {
         let Some((piece, cx)) = pieces.iter().filter(|p| p.is_drum()).find_map(|p| {
             let (c, s) = p.rot();
@@ -2798,9 +2825,17 @@ fn find_gaps(fine: &mut FineGround, models: &crate::town_fill::Models, pieces: &
             }
         }
         find_covers(fine, t, &mut gaps, &field, &|w: Vec2, h: f32| covers(local(w), h - base));
-        found.push((k, gaps));
+        // Each post's way from the stair's head, as a roof place's.
+        let way = |at: Vec3| {
+            let Some(node) = fine.node_of(at).filter(|n| field.contains_key(n)) else { return Vec::new() };
+            let mut way = fine.field_way(&field, node, r, 12);
+            *way.last_mut().expect("a way has its end") = at;
+            way
+        };
+        let ways: Vec<[Vec<Vec3>; 2]> = gaps.iter().map(|g| [way(g.at), if g.cover.x.is_finite() { way(g.cover) } else { Vec::new() }]).collect();
+        found.push((k, gaps, ways));
     }
-    for (k, gaps) in found {
+    for (k, gaps, gap_ways) in found {
         // The front row, and a row's pitch in from each of its places the
         // row behind, in its file.
         let mut front: Vec<Vec2> = gaps.iter().map(|g| g.at.xz()).collect();
@@ -2828,7 +2863,7 @@ fn find_gaps(fine: &mut FineGround, models: &crate::town_fill::Models, pieces: &
             gaps.iter().filter(|g| g.cover.x.is_finite()).map(|g| g.at.xz().distance(t.centre) - g.cover.xz().distance(t.centre)).fold(f32::NEG_INFINITY, f32::max)
         );
         (t.roof_places, t.roof_ways) = (places, ways);
-        t.gaps = gaps;
+        (t.gaps, t.gap_ways) = (gaps, gap_ways);
     }
     fine.walk_gaps = walk_gaps()
         .iter()

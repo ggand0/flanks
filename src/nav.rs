@@ -871,16 +871,17 @@ impl NavGrid {
             && steps(place.y, towers[k].roof)
         {
             let t = &towers[k];
-            // On the roof he walks his place's way from the stair's head: no
-            // place stands on the way to another (town_layout.rs
-            // `lay_roof`), and a straight line across it to his place could
-            // take him past the men at theirs.
+            // On the roof he walks his post's way from the stair's head
+            // (`DrumTower::roof_way`): no roof place stands on the way to
+            // another (town_layout.rs `lay_roof`), a straight line across
+            // the roof to his post could take him past the men at theirs,
+            // and at a gate drum over the stair's opening.
             let on_roof = here == Some(k) && steps(feet, t.roof);
             if on_roof {
-                let Some(j) = t.roof_place_at(place.xz()) else {
+                let Some(way) = t.roof_way(place.xz()).filter(|w| !w.is_empty()) else {
                     return Some((place.xz(), place.xz().distance_squared(p) > 0.09));
                 };
-                return Some(self.follow_way(&t.roof_ways[j], p, feet));
+                return Some(self.follow_way(way, p, feet));
             }
             if here == Some(k) || p.distance(t.centre) < t.radius + 3.0 {
                 return self.along_or_way(Self::stair_near(t, p, feet), p, feet).map(|q| (q, true));
@@ -2201,7 +2202,58 @@ mod tests {
         assert_eq!(a.points, c.points);
         assert!(ticks > 5, "{ticks} ticks");
     }
+
+    /// On every drum of both wall maps, a lone man of the garrison walked
+    /// from every reserve place to every post on the roof (garrison.rs
+    /// `places`) by `tower_target`, a quarter metre a step toward the point
+    /// it gives him and his feet carried by `Terrain::floor_at`, reaches the
+    /// post and keeps his feet on the roof all the way: he never steps
+    /// over the stair's opening.
+    #[test]
+    fn a_reserve_man_walks_the_roof_to_every_post() {
+        const STEP: f32 = 0.25;
+        const STEPS: usize = 400;
+        let mut failed: Vec<String> = Vec::new();
+        let mut runs = 0;
+        for map in [MapKind::WallDebug, MapKind::WalledTown] {
+            let terrain = build_terrain(map);
+            let nav = NavGrid::build(&terrain).expect("a wall map has a grid");
+            for (d, t) in nav.towers().iter().enumerate() {
+                let (posts, reserve) = crate::garrison::places(t);
+                for &from in &reserve {
+                    for &post in posts.iter().filter(|q| crate::town_fill::steps(q.y, t.roof)) {
+                        runs += 1;
+                        let (mut q, mut feet) = (from.xz(), from.y);
+                        let mut end = Err(format!("still walking at {q}"));
+                        for _ in 0..STEPS {
+                            if q.distance(post.xz()) < 0.3 {
+                                end = Ok(());
+                                break;
+                            }
+                            let Some((at, _)) = nav.tower_target(q, feet, post, post.xz()) else {
+                                end = Err(format!("no target at {q}"));
+                                break;
+                            };
+                            let next = q + (at - q).clamp_length_max(STEP);
+                            if next == q {
+                                end = Err(format!("held at {q}, aiming at {at}"));
+                                break;
+                            }
+                            q = next;
+                            feet = terrain.floor_at(q.x, q.y, feet);
+                            if !crate::town_fill::steps(feet, t.roof) {
+                                end = Err(format!("off the roof at {q}, feet {feet}"));
+                                break;
+                            }
+                        }
+                        if let Err(e) = end {
+                            failed.push(format!("{map:?} drum {d} at {}: from {from} to {post}: {e}", t.centre));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(runs > 500, "only {runs} runs");
+        assert!(failed.is_empty(), "{} of {runs} runs fail:\n{}", failed.len(), failed.join("\n"));
+    }
 }
-
-
-
