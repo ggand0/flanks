@@ -375,7 +375,10 @@ pub(super) fn swing(f: &Field, s: &mut Soldier, st: &mut Step, out: &mut ChunkOu
             }
             crate::units::SWING_WINDUP => face_target = wind_up(f, s, st, out, &mut desired),
             crate::units::SWING_DEFEND => face_target = defend(f, s, st, out, &mut desired),
-            crate::units::SWING_RECOVER => recover(s),
+            crate::units::SWING_RECOVER => {
+                recover(s);
+                step_out_of_cover(f, s, st);
+            }
             _ => start_a_swing(f, s, st, out),
         }
         // A reloading archer contacted in melee drops the reload: he defends
@@ -866,6 +869,10 @@ fn start_a_swing(f: &Field, s: &mut Soldier, st: &Step, out: &mut ChunkOut) {
 /// Standing at it he draws at the man he picks through it; a look that
 /// finds none sends him back to his place (`keep_bay`). On his way back
 /// he steps to no gap.
+/// A man whose place is a gap's cover spot behind its merlon (a tower
+/// garrison's, `Gap::cover`) looks only from the gap: from his cover he
+/// draws at nobody, and steps to the gap when the look from it finds a man
+/// (`step_to_gap`).
 #[inline]
 fn archer_pick(f: &Field, s: &mut Soldier, st: &Step, shot: &crate::sim::job::ShootAt) -> Option<u32> {
     let (i, p, gi) = (s.i, st.p, st.gi);
@@ -883,11 +890,27 @@ fn archer_pick(f: &Field, s: &mut Soldier, st: &Step, shot: &crate::sim::job::Sh
         }
         return pick.map(|(q, _)| q);
     }
+    if cover_gap(f, i).is_some() {
+        if looks(f.tick, i) {
+            step_to_gap(f, s, st, shot);
+        }
+        return None;
+    }
     let pick = pick_quarry(f, s, p, gi, shot);
     let flat = matches!(pick, Some((_, false)));
-    if !flat
-        && (pick.is_some() || looks(f.tick, i))
-        && !f.moving[gi]
+    if !flat && (pick.is_some() || looks(f.tick, i)) && step_to_gap(f, s, st, shot) {
+        return None;
+    }
+    pick.map(|(q, _)| q)
+}
+
+/// He takes the spot at the gap beside his place (`bay_for`) when he stands
+/// at his place, his regiment stands, no fight and no enemy is near him,
+/// and the look from that spot finds a man to shoot. Whether he took it.
+#[inline]
+fn step_to_gap(f: &Field, s: &mut Soldier, st: &Step, shot: &crate::sim::job::ShootAt) -> bool {
+    let (i, gi) = (s.i, st.gi);
+    if !f.moving[gi]
         && !st.fight.in_melee
         && st.foe.best_idx == u32::MAX
         && *s.sight & super::SIGHT_FOE == 0
@@ -896,9 +919,54 @@ fn archer_pick(f: &Field, s: &mut Soldier, st: &Step, shot: &crate::sim::job::Sh
         && pick_quarry(f, s, b, gi, shot).is_some()
     {
         *s.bay = b;
+        return true;
+    }
+    false
+}
+
+/// The gap whose cover spot man `i`'s place in a drum is (`Gap::cover`),
+/// if it is one.
+#[inline]
+fn cover_gap(f: &Field, i: usize) -> Option<crate::town_layout::Gap> {
+    let place = f.place[i];
+    if !place.x.is_finite() {
         return None;
     }
-    pick.map(|(q, _)| q)
+    f.terrain.fine()?.towers().iter().find(|t| t.holds(place.xz()))?.cover_at(place.xz()).copied()
+}
+
+/// The ticks a man takes to step at the step pace (`STEP_PACE`) from his
+/// cover spot `from` to the gap's spot `to`.
+#[inline]
+fn step_ticks(from: Vec2, to: Vec2) -> u8 {
+    (from.distance(to) / STEP_PACE * crate::game_state::SIM_HZ as f32).ceil().min(255.0) as u8
+}
+
+/// A man reloading in cover behind his gap's merlon (`cover_gap`) steps
+/// out so that he reaches the gap as his reload ends: once the reload's
+/// ticks left are no more than his step's (`step_ticks`), with arrows, his
+/// regiment shooting and his knife away, on a look tick, he takes the
+/// gap's spot as a ready man does (`step_to_gap`).
+#[inline]
+fn step_out_of_cover(f: &Field, s: &mut Soldier, st: &Step) {
+    let i = s.i;
+    if st.my_kind != crate::unit_types::KIND_ARCHER as usize
+        || *s.swing & crate::units::SWING_STATE_MASK != crate::units::SWING_RECOVER
+        || !s.bay.x.is_nan()
+        || st.routed
+        || *s.ammo == 0
+        || *s.sight & SIGHT_KNIFE != 0
+        || !looks(f.tick, i)
+    {
+        return;
+    }
+    let Some(g) = cover_gap(f, i) else { return };
+    if *s.swing_t > step_ticks(f.place[i].xz(), g.at.xz()) {
+        return;
+    }
+    if let Some(shot) = &f.shoot_at[st.gi] {
+        step_to_gap(f, s, st, shot);
+    }
 }
 
 /// Whether man `i` at `p` stands at the gap whose spot `bay` is his
@@ -910,8 +978,8 @@ pub(super) fn at_bay(f: &Field, i: usize, p: Vec2, bay: Vec2) -> bool {
 }
 
 /// Where man `i`, whose place is `place` in the rank at a battlement (his
-/// body against it, as the gaps' places stand), stands to shoot through
-/// the gap whose place is nearest his place (`FineGround::gap_near`):
+/// body against it, as the gaps' places stand) or a gap's cover spot,
+/// stands to shoot through his gap (`FineGround::gap_of`):
 /// the point of the gap's place's own ground (`Gap::stands`) nearest its
 /// middle that is a body clear of every other living man there and of
 /// every spot another man stands at or steps to (units.rs `bay`), so he
@@ -922,10 +990,11 @@ pub(super) fn at_bay(f: &Field, i: usize, p: Vec2, bay: Vec2) -> bool {
 #[inline]
 fn bay_for(f: &Field, i: usize, place: Vec2) -> Option<Vec2> {
     let feet = feet_of(f, i).y;
-    let g = f.terrain.fine()?.gap_near(place, feet)?;
+    let g = f.terrain.fine()?.gap_of(place, feet)?;
     let body = super::ready_body();
     let at = g.at.xz();
-    if (place - at).dot(g.face).abs() > 0.5 * body || g.stands(place, feet) {
+    let in_rank = g.cover.xz().distance_squared(place) < 1e-4 || (place - at).dot(g.face).abs() <= 0.5 * body;
+    if !in_rank || g.stands(place, feet) {
         return None;
     }
     // Along the battlement through the gap's place, the stretch the gap's
@@ -969,7 +1038,9 @@ fn bay_for(f: &Field, i: usize, place: Vec2) -> Option<Vec2> {
 pub(super) const BACK: Vec2 = Vec2::new(f32::INFINITY, f32::INFINITY);
 
 /// His spot at a battlement's gap (units.rs `bay`) while it still serves:
-/// he keeps it while his arrow is ready or drawn and nothing calls him off,
+/// he keeps it while his arrow is ready or drawn, or, stepping out of
+/// cover, while the last of his reload is no longer than his step, and
+/// nothing calls him off,
 /// and steps back to his place (`BACK`) once he has loosed or lowered the
 /// bow, at a fight, with an enemy in his reach or his knife out, when his
 /// regiment has nobody to shoot or he has no arrows, when his place is no
@@ -993,12 +1064,14 @@ pub(super) fn keep_bay(f: &Field, s: &mut Soldier, st: &Step) {
     let drawing = state == crate::units::SWING_WINDUP && *s.swing & crate::units::SWING_RANGED != 0;
     let feet = feet_of(f, i).y;
     let place = f.orders[gi].unwrap_or(f.anchors[gi]) + f.home[i];
-    let keep = (state == crate::units::SWING_READY || drawing)
+    // A man stepping out of cover before his reload ends (`step_out_of_cover`).
+    let coming = state == crate::units::SWING_RECOVER && cover_gap(f, i).is_some_and(|g| *s.swing_t <= step_ticks(place, g.at.xz()));
+    let keep = (state == crate::units::SWING_READY || drawing || coming)
         && !st.fight.in_melee
         && *s.sight & (super::SIGHT_FOE | super::SIGHT_KNIFE) == 0
         && *s.ammo > 0
         && f.shoot_at[gi].is_some()
-        && f.terrain.fine().and_then(|fine| fine.gap_near(place, feet)).is_some_and(|g| g.stands(bay, feet))
+        && f.terrain.fine().and_then(|fine| fine.gap_of(place, feet)).is_some_and(|g| g.stands(bay, feet))
         && {
             let mine = p.distance_squared(bay);
             let body = super::ready_body();

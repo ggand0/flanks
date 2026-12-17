@@ -2,8 +2,8 @@
 //! manned from the battle's start by a small unit of archers of the wall's
 //! defender, set straight on its places. A garrison holds its tower for
 //! the whole battle: it takes no order, never routs, and shoots at will.
-//! Its posts are the roof's places at the battlement's gaps and the loops,
-//! one man each; its reserve stands on the roof and takes the post of a
+//! Its posts are the cover spots behind the merlons beside the roof's
+//! battlement's gaps and the loops, one man each; its reserve stands on the roof and takes the post of a
 //! man who dies there (`refill`).
 
 use bevy::prelude::*;
@@ -41,16 +41,22 @@ pub struct Garrison {
 }
 
 /// The places of a garrison of drum `t`, as (posts, reserve): its posts
-/// (the roof's place at each gap of its battlement, `DrumTower::gaps`,
-/// then each loop's) and its reserve (the `RESERVE` roof places at no gap
-/// and off the parapet's ring, `Place::ring`, nearest the stair's head on
-/// foot: the roof's places run that way). A gap with no roof place at it
-/// has no post.
+/// (for each gap of its battlement with a roof place at it,
+/// `DrumTower::gaps`, the gap's cover spot behind its merlon,
+/// `Gap::cover`, where its man reloads and from where he steps to the gap
+/// to shoot, or the roof place at the gap where it has none; then each
+/// loop's) and its reserve (the `RESERVE` roof places at no gap, off the
+/// parapet's ring, `Place::ring`, and a body clear of every cover spot,
+/// nearest the stair's head on foot: the roof's places run that way). A
+/// gap with no roof place at it has no post.
 pub fn places(t: &crate::town_layout::DrumTower) -> (Vec<Vec3>, Vec<Vec3>) {
-    let at_gap: Vec<usize> = t.gaps.iter().filter_map(|g| t.roof_place_at(g.at.xz())).collect();
-    let posts = at_gap.iter().map(|&r| t.roof_places[r].at).chain(t.loops.iter().copied()).collect();
+    let manned: Vec<(usize, &crate::town_layout::Gap)> = t.gaps.iter().filter_map(|g| Some((t.roof_place_at(g.at.xz())?, g))).collect();
+    let at_gap: Vec<usize> = manned.iter().map(|&(r, _)| r).collect();
+    let covers: Vec<Vec3> = manned.iter().map(|&(_, g)| g.cover).filter(|c| c.x.is_finite()).collect();
+    let body = crate::sim::soldier::ready_body();
+    let posts = manned.iter().map(|&(r, g)| if g.cover.x.is_finite() { g.cover } else { t.roof_places[r].at }).chain(t.loops.iter().copied()).collect();
     let reserve = (0..t.roof_places.len())
-        .filter(|r| !at_gap.contains(r) && !t.roof_places[*r].ring)
+        .filter(|r| !at_gap.contains(r) && !t.roof_places[*r].ring && covers.iter().all(|c| c.xz().distance(t.roof_places[*r].at.xz()) >= body))
         .take(RESERVE)
         .map(|r| t.roof_places[r].at)
         .collect();

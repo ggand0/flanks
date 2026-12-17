@@ -66,7 +66,8 @@ pub(crate) struct GarrisonWalks(std::collections::HashMap<(usize, usize), u32>);
 
 /// `FL_LOG_TOWER=1`: the towers' garrisons (garrison.rs). Each time the man
 /// who holds a post, having been off it, stands on it (within the hold's
-/// dead zone, `HOLD_DEADZONE`, where he stops stepping, and on its floor),
+/// dead zone, `HOLD_DEADZONE`, where he stops stepping, of its place or,
+/// for a gap's cover spot, of the step from it to the gap, and on its floor),
 /// how long since he was first seen off it: the walk of a
 /// reserve man who took the post of a dead man. Every 30 s of battle, for
 /// each garrison, its gap posts and loop posts manned (their man alive and
@@ -86,7 +87,15 @@ fn garrison_log(groups: &Groups, units: &Units, terrain: &Terrain, tick: u32, wa
         }
     }
     let feet = |i: usize| units.pos[i].y - crate::unit_types::half_height(units.kind[i] as usize);
-    let on = |i: usize, p: Vec3| units.pos[i].xz().distance(p.xz()) <= crate::sim::soldier::HOLD_DEADZONE && crate::town_fill::steps(feet(i), p.y);
+    // On his post: on its place, or, where the post is a gap's cover spot
+    // (`Gap::cover`), on the step between it and the gap.
+    let on = |i: usize, p: Vec3| {
+        let at = units.pos[i].xz();
+        let dz = crate::sim::soldier::HOLD_DEADZONE;
+        let gap = fine.towers().iter().find(|t| t.holds(p.xz())).and_then(|t| t.cover_at(p.xz()));
+        let off = gap.map_or(at.distance(p.xz()), |g| at.distance(p.xz()) + at.distance(g.at.xz()) - p.xz().distance(g.at.xz()));
+        off <= dz && crate::town_fill::steps(feet(i), p.y)
+    };
     for (g, gd) in groups.list.iter().enumerate() {
         let Some(gar) = &gd.garrison else { continue };
         let t = &fine.towers()[gar.drum as usize];

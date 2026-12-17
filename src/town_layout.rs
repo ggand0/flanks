@@ -862,13 +862,17 @@ pub struct Slit {
 /// middle of the sill's inner edge straight out from there; the way out
 /// through the gap; and the height of the sill's top. A man at the place
 /// shoots and looks out through the gap from over its sill
-/// (sim/soldier/fight.rs `bow_at`).
+/// (sim/soldier/fight.rs `bow_at`). On a drum's roof also the spot
+/// behind the merlon beside the gap where a man of the tower's garrison
+/// reloads in cover (`find_covers`); NaN on the walk and where the roof has
+/// none.
 #[derive(Clone, Copy, Debug)]
 pub struct Gap {
     pub at: Vec3,
     pub mouth: Vec2,
     pub face: Vec2,
     pub sill: f32,
+    pub cover: Vec3,
 }
 
 impl Gap {
@@ -1040,13 +1044,21 @@ impl DrumTower {
         self.roof_places.iter().position(|q| q.at.xz().distance_squared(p) < 1e-4)
     }
 
+    /// The gap whose cover spot (`Gap::cover`) is at `p`, if one is there.
+    pub fn cover_at(&self, p: Vec2) -> Option<&Gap> {
+        self.gaps.iter().find(|g| g.cover.xz().distance_squared(p) < 1e-4)
+    }
+
     /// The way a man at the drum's place `at` faces, if the place has one:
-    /// at a loop out along its slit, on the roof's ring at the parapet out
-    /// from the drum's centre. None for the roof's inner places, whose men
+    /// at a loop out along its slit, on the roof's ring at the parapet and
+    /// at a gap's cover spot out from the drum's centre. None for the roof's inner places, whose men
     /// keep their regiment's facing.
     pub fn place_face(&self, at: Vec3) -> Option<Vec2> {
         if let Some(k) = self.loop_at(at.xz()) {
             return self.loop_face.get(k).copied();
+        }
+        if self.cover_at(at.xz()).is_some() {
+            return Some((at.xz() - self.centre).normalize_or_zero());
         }
         let k = self.roof_place_at(at.xz())?;
         self.roof_places[k].ring.then(|| (at.xz() - self.centre).normalize_or_zero())
@@ -1368,6 +1380,17 @@ impl FineGround {
         };
         let g = &gaps[k];
         (steps(feet, g.at.y) && g.at.xz().distance(p) <= half_to_next(gaps, k)).then_some(g)
+    }
+
+    /// The gap a man whose place is `place` on the floor at `feet` steps
+    /// to and shoots through: on a drum's roof the gap whose cover spot his
+    /// place is (`DrumTower::cover_at`), else the gap nearest his place
+    /// (`gap_near`).
+    pub fn gap_of(&self, place: Vec2, feet: f32) -> Option<&Gap> {
+        if let Some(g) = self.towers.iter().find(|t| t.holds(place)).and_then(|t| t.cover_at(place)) {
+            return steps(feet, g.at.y).then_some(g);
+        }
+        self.gap_near(place, feet)
     }
 
     /// The places at the walk's battlement's gaps (`find_gaps`).
@@ -2675,9 +2698,10 @@ fn find_gaps(fine: &mut FineGround, models: &crate::town_fill::Models, pieces: &
                 let mouth = at.xz() + out * e;
                 let spans = model.sub_at(local(mouth + out * 0.1));
                 let sill = spans.iter().filter(|sp| sp[1] < roof + GAP_OPEN).map(|sp| sp[1]).fold(roof, f32::max);
-                gaps.push(Gap { at, mouth, face: out, sill: base + sill });
+                gaps.push(Gap { at, mouth, face: out, sill: base + sill, cover: Vec3::NAN });
             }
         }
+        find_covers(fine, t, &mut gaps, &field, &|w: Vec2, h: f32| covers(local(w), h - base));
         found.push((k, gaps));
     }
     for (k, gaps) in found {
@@ -2696,6 +2720,17 @@ fn find_gaps(fine: &mut FineGround, models: &crate::town_fill::Models, pieces: &
             gaps.len(),
             places.len()
         );
+        let steps: Vec<f32> = gaps.iter().filter(|g| g.cover.x.is_finite()).map(|g| g.cover.xz().distance(g.at.xz())).collect();
+        bevy::log::info!(
+            "[terrain] drum at ({:.0}, {:.0}): {} gaps with a cover spot behind a merlon, the step from it to the gap {:.2} to {:.2} m, {:.2} to {:.2} m in from the gap's place",
+            t.centre.x,
+            t.centre.y,
+            steps.len(),
+            steps.iter().copied().fold(f32::INFINITY, f32::min),
+            steps.iter().copied().fold(0.0, f32::max),
+            gaps.iter().filter(|g| g.cover.x.is_finite()).map(|g| g.at.xz().distance(t.centre) - g.cover.xz().distance(t.centre)).fold(f32::INFINITY, f32::min),
+            gaps.iter().filter(|g| g.cover.x.is_finite()).map(|g| g.at.xz().distance(t.centre) - g.cover.xz().distance(t.centre)).fold(f32::NEG_INFINITY, f32::max)
+        );
         (t.roof_places, t.roof_ways) = (places, ways);
         t.gaps = gaps;
     }
@@ -2704,10 +2739,88 @@ fn find_gaps(fine: &mut FineGround, models: &crate::town_fill::Models, pieces: &
         .map(|w| {
             let at = Vec2::new(w.x, w.place_z);
             let mouth = Vec2::new(w.x, w.mouth_z);
-            Gap { at: Vec3::new(at.x, ground(at) + WALK, at.y), mouth, face: Vec2::Y, sill: ground(mouth) + WALK + w.sill }
+            Gap { at: Vec3::new(at.x, ground(at) + WALK, at.y), mouth, face: Vec2::Y, sill: ground(mouth) + WALK + w.sill, cover: Vec3::NAN }
         })
         .collect();
     bevy::log::info!("[terrain] the walk's battlement: {} gaps with a place", fine.walk_gaps.len());
+}
+
+/// The spot behind a merlon where a garrison man of a drum's gap reloads
+/// in cover (`Gap::cover`), read from the model as the gaps are, for each
+/// of the roof's gaps `gaps`: round the drum from the gap's place toward
+/// the merlon on one side (the same side for every gap, so each merlon
+/// shelters one man), the first spot on the roof in the parapet's ring (no
+/// more than a body in from the gap's place), as far out as it stands,
+/// where his body stands clear of the stone (`room_at`), the roof's floor
+/// from the stair's head reaches (`field`), every straight line out from
+/// the drum through his body's width meets stone at the height the gaps
+/// are open (`GAP_OPEN`), and he stands a body clear of every other gap's
+/// place and every other cover spot. A gap with no such spot on that side
+/// takes one on the other; one with none on either has none. The spots are
+/// read every sixty-fourth of a metre. `stone` says
+/// whether the world point holds stone at the height.
+fn find_covers(fine: &FineGround, t: &DrumTower, gaps: &mut [Gap], field: &Field, stone: &impl Fn(Vec2, f32) -> bool) {
+    use crate::town_fill::pick;
+    // The read's grain: the gaps' own (`find_gaps`).
+    const GRAIN: f32 = 1.0 / 64.0;
+    let body = crate::sim::soldier::ready_body();
+    let r = 0.5 * body;
+    let h = t.roof + GAP_OPEN;
+    let angle = |p: Vec2| (p.y - t.centre.y).atan2(p.x - t.centre.x);
+    let turn = |a: f32| (a + std::f32::consts::TAU) % std::f32::consts::TAU;
+    // Every straight line out from the drum through his body's width meets
+    // stone before the drum's face.
+    let sheltered = |q: Vec2| {
+        let out = (q - t.centre).normalize();
+        let side = Vec2::new(-out.y, out.x);
+        let lanes = (body / GRAIN).ceil() as i32;
+        (0..=lanes).all(|j| {
+            let u = -r + body * j as f32 / lanes as f32;
+            let from = q + side * u;
+            let reach = t.radius - from.distance(t.centre);
+            let n = (reach / GRAIN).ceil() as i32;
+            (0..=n).any(|k| stone(from + out * (k as f32 * GRAIN), h))
+        })
+    };
+    let places: Vec<Vec2> = gaps.iter().map(|g| g.at.xz()).collect();
+    let mut taken: Vec<Vec2> = Vec::new();
+    for (k, g) in gaps.iter_mut().enumerate() {
+        let a0 = angle(g.at.xz());
+        let rad = g.at.xz().distance(t.centre);
+        let clear = |q: Vec2, taken: &[Vec2]| places.iter().enumerate().all(|(j, &p)| j == k || p.distance(q) >= body) && taken.iter().all(|&c| c.distance(q) >= body);
+        let mut found = None;
+        'sides: for sign in [1.0f32, -1.0] {
+            // As far round as the next gap's place on this side.
+            let span = places.iter().enumerate().filter(|&(j, _)| j != k).map(|(_, &p)| turn(sign * (angle(p) - a0))).fold(std::f32::consts::TAU, f32::min);
+            let da = GRAIN / rad;
+            let mut a = da;
+            while a < span {
+                let dir = Vec2::new((a0 + sign * a).cos(), (a0 + sign * a).sin());
+                let mut d = rad;
+                while d > rad - body {
+                    let q = t.centre + dir * d;
+                    d -= GRAIN;
+                    let Some(f) = fine.floors(q.x, q.y).and_then(|fl| pick(fl, t.roof + 0.05)) else { continue };
+                    if !steps(f.h, t.roof)
+                        || !f.open()
+                        || !fine.room_at(q.x, q.y, t.roof).is_some_and(|room| room >= r)
+                        || !fine.node_of(Vec3::new(q.x, f.h, q.y)).is_some_and(|n| field.contains_key(&n))
+                    {
+                        continue;
+                    }
+                    if clear(q, &taken) && sheltered(q) {
+                        found = Some(Vec3::new(q.x, f.h, q.y));
+                        break 'sides;
+                    }
+                }
+                a += da;
+            }
+        }
+        if let Some(c) = found {
+            taken.push(c.xz());
+            g.cover = c;
+        }
+    }
 }
 
 /// The narrow ways in the drums with an entrance: a floor a body stands on where
@@ -3612,6 +3725,35 @@ mod tests {
                 let room = fine.room_at(g.at.x, g.at.z, g.at.y).expect("a floor");
                 assert!(room >= r - 1e-4 && room < r + 0.1, "the place {:?} hugs the sill: room {room}", g.at);
                 assert!((g.sill - d.roof - 0.5).abs() < 0.05, "the sill {} is half a metre over the roof {}", g.sill, d.roof);
+            }
+        }
+    }
+
+    /// Every gap of a drum's roof with a roof place at it has its cover
+    /// spot behind a merlon: on the roof, the body clear of the stone, a
+    /// body clear of every other gap's place and every other cover spot.
+    #[test]
+    fn every_roof_gap_has_its_cover_spot() {
+        let t = build_terrain(MapKind::WallDebug);
+        let fine = t.fine().expect("the wall's stone");
+        let body = crate::sim::soldier::ready_body();
+        for d in fine.towers() {
+            for (k, g) in d.gaps.iter().enumerate() {
+                if d.roof_place_at(g.at.xz()).is_none() {
+                    continue;
+                }
+                let c = g.cover;
+                assert!(c.x.is_finite(), "the gap {:?} of the drum at {} has a cover spot", g.at, d.centre);
+                assert!(steps(c.y, d.roof), "the cover spot {c:?} is on the roof {}", d.roof);
+                let room = fine.room_at(c.x, c.z, d.roof).expect("a floor");
+                assert!(room >= 0.5 * body - 1e-4, "the body at {c:?} is clear of the stone: room {room}");
+                for (j, o) in d.gaps.iter().enumerate().filter(|&(j, _)| j != k) {
+                    assert!(o.at.xz().distance(c.xz()) >= body - 1e-4, "the cover spot {c:?} is a body clear of the gap's place {:?}", o.at);
+                    if o.cover.x.is_finite() {
+                        assert!(o.cover.xz().distance(c.xz()) >= body - 1e-4, "the cover spots {c:?} and {:?} ({k}, {j}) are a body apart", o.cover);
+                    }
+                }
+                assert_eq!(d.cover_at(c.xz()).map(|o| o.at), Some(g.at));
             }
         }
     }

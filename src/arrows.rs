@@ -1724,4 +1724,61 @@ mod tests {
             assert!(seen(eye, feet, tallest, body_start(&terrain), &terrain) < 4, "{name}: from behind the merlon");
         }
     }
+
+    /// The heights over a drum's roof `lines_meet_stone` aims at: from over
+    /// the gaps' sills (half a metre) to under the merlons' top (1.15 m at
+    /// its lowest, at the drum's face).
+    const COVER_AIM: [f32; 5] = [0.6, 0.75, 0.9, 1.0, 1.1];
+
+    /// Whether every straight line from a bow on the ground `dist` m out
+    /// from the drum `t` straight out from the point `at` on its roof, to
+    /// the points across the front of a man's body standing at `at` at
+    /// the heights `COVER_AIM` over the roof, meets stone on the drum's disc
+    /// before it reaches him.
+    fn lines_meet_stone(terrain: &crate::terrain::Terrain, t: &crate::town_layout::DrumTower, at: Vec2, dist: f32) -> bool {
+        let r = 0.5 * crate::sim::soldier::ready_body();
+        let out = (at - t.centre).normalize();
+        let side = Vec2::new(-out.y, out.x);
+        let bow = at + out * dist;
+        let bow = Vec3::new(bow.x, terrain.height_at(bow.x, bow.y) + 1.5, bow.y);
+        [-1.0f32, -0.5, 0.0, 0.5, 1.0].iter().all(|&u| {
+            let q = at + side * (u * r) + out * (r * (1.0 - u * u).sqrt());
+            COVER_AIM.iter().all(|&h| {
+                let to = Vec3::new(q.x, t.roof + h, q.y);
+                let flat = to.xz() - bow.xz();
+                let d = flat.length();
+                let mut met = false;
+                along_line(bow.xz(), flat / d, d, 0.0, terrain, |s0, s1, c, g, col| {
+                    let y = |s: f32| bow.y + (to.y - bow.y) * s / d;
+                    if c.distance(t.centre) < t.radius + FINE && stone_in(g, col, y(s0).min(y(s1)), y(s0).max(y(s1)), f32::NEG_INFINITY) {
+                        met = true;
+                    }
+                    !met
+                });
+                met
+            })
+        })
+    }
+
+    /// A straight arrow from the ground at 40, 80 and 120 m straight out
+    /// toward a man in cover behind a merlon of a drum's roof
+    /// (town_layout.rs `Gap::cover`) meets the merlon's stone before his
+    /// body below the merlon's top; toward a man standing at the gap it
+    /// does not.
+    #[test]
+    fn a_straight_arrow_toward_a_man_in_cover_meets_stone() {
+        let terrain = build_terrain(MapKind::WallDebug);
+        let fine = terrain.fine().expect("the wall's stone");
+        let mut n = 0;
+        for t in fine.towers() {
+            for g in t.gaps.iter().filter(|g| g.cover.x.is_finite()) {
+                for dist in [40.0, 80.0, 120.0] {
+                    assert!(lines_meet_stone(&terrain, t, g.cover.xz(), dist), "the man in cover at {:?} from {dist} m", g.cover);
+                    assert!(!lines_meet_stone(&terrain, t, g.at.xz(), dist), "the man at the gap {:?} from {dist} m", g.at);
+                }
+                n += 1;
+            }
+        }
+        assert!(n >= 100, "{n} cover spots");
+    }
 }
