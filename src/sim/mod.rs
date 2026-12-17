@@ -504,6 +504,7 @@ fn integrate_chunks(job: &mut TickJob, terrain: &Terrain) {
     } = job;
     let team = &team[..];
     let death_t_in = &death_t_in[..];
+    let drum_men = soldier::drum_men(grid, nav.as_deref(), assault, pos_in, team, kind);
     let field = soldier::Field {
         grid: &*grid,
         terrain,
@@ -533,6 +534,7 @@ fn integrate_chunks(job: &mut TickJob, terrain: &Terrain) {
         hold: &hold[..],
         wall_archers: &wall_archers[..],
         assault: &assault[..],
+        drum_men: &drum_men,
         threat: &threat[..],
         form_face: &form_face[..],
         wall: &wall[..],

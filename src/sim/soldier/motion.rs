@@ -522,6 +522,83 @@ fn tower_step(f: &Field, s: &mut Soldier, st: &Step, nav: &crate::nav::NavGrid, 
     Some((q, th))
 }
 
+/// A living man in a drum on its hall's floor or its roof's, as the
+/// drum's attackers read him (`assault_step`): his team, where he stands,
+/// his feet and whether on the roof.
+#[derive(Clone, Copy)]
+struct DrumMan {
+    team: u8,
+    at: Vec2,
+    feet: f32,
+    roof: bool,
+}
+
+/// The living men in a drum on its hall's floor and on its roof's
+/// (`DrumMan`), in the spatial grid's order, and per team how many stand
+/// on each.
+#[derive(Clone, Default)]
+pub(crate) struct DrumMen {
+    men: Vec<DrumMan>,
+    /// Per team: its men on the roof and in the hall.
+    teams: Vec<(u8, u32, u32)>,
+}
+
+impl DrumMen {
+    /// How many men not of `team` stand on the roof and in the hall.
+    fn foes(&self, team: u8) -> (u32, u32) {
+        self.teams.iter().filter(|c| c.0 != team).fold((0, 0), |a, c| (a.0 + c.1, a.1 + c.2))
+    }
+
+    /// The men not of `team` on the roof (`roof`) or in the hall, in the
+    /// grid's order, each with his distance squared from `p`.
+    fn foes_on(&self, team: u8, roof: bool, p: Vec2) -> Vec<DrumFoe> {
+        self.men.iter().filter(|m| m.team != team && m.roof == roof).map(|m| (m.at.distance_squared(p), m.at, m.feet)).collect()
+    }
+}
+
+/// Per drum, its living men on its hall's floor and on its roof's
+/// (`DrumMen`), for every drum a regiment attacks (`assault`); the others'
+/// empty. Read once a tick: every attacker of a drum reads the same men.
+pub(crate) fn drum_men(
+    grid: &crate::spatial::SpatialGrid,
+    nav: Option<&crate::nav::NavGrid>,
+    assault: &[u16],
+    pos_prev: &[Vec3],
+    team: &[u8],
+    kind: &[u8],
+) -> Vec<DrumMen> {
+    use crate::town_fill::steps;
+    let Some(nav) = nav else { return Vec::new() };
+    let towers = nav.towers();
+    let mut out: Vec<DrumMen> = vec![DrumMen::default(); towers.len()];
+    for (k, t) in towers.iter().enumerate() {
+        if !assault.contains(&(k as u16)) {
+            continue;
+        }
+        grid.for_each_candidate(t.centre, t.radius + 1.0, |o| {
+            let j = o.idx as usize;
+            if (o.meta & crate::spatial::META_DYING) != 0 {
+                return;
+            }
+            let q = pos_prev[j].xz();
+            if !t.holds(q) {
+                return;
+            }
+            let feet = pos_prev[j].y - crate::unit_types::half_height(kind[j] as usize);
+            let roof = steps(feet, t.roof);
+            if roof || steps(feet, t.walk) {
+                let d = &mut out[k];
+                d.men.push(DrumMan { team: team[j], at: q, feet, roof });
+                match d.teams.iter_mut().find(|c| c.0 == team[j]) {
+                    Some(c) => *c = (c.0, c.1 + roof as u32, c.2 + !roof as u32),
+                    None => d.teams.push((team[j], roof as u32, !roof as u32)),
+                }
+            }
+        });
+    }
+    out
+}
+
 /// An enemy in a drum as an attacker reads him (`assault_step`): his
 /// distance squared, where he stands and his feet.
 type DrumFoe = (f32, Vec2, f32);
@@ -545,29 +622,15 @@ fn assault_step(f: &Field, s: &mut Soldier, st: &Step, nav: &crate::nav::NavGrid
     if f.place[i].x.is_finite() {
         return None;
     }
-    let t = nav.towers().get(*f.assault.get(st.gi)? as usize)?;
+    let k = *f.assault.get(st.gi)? as usize;
+    let t = nav.towers().get(k)?;
     let feet = f.pos_prev[i].y - crate::unit_types::half_height(f.kind[i] as usize);
     let head = t.head();
-    // The living enemies in the drum on its hall's floor and on its roof's,
-    // each with his feet and his distance from him.
-    let (mut hall, mut roof): (Vec<DrumFoe>, Vec<DrumFoe>) = (Vec::new(), Vec::new());
-    f.grid.for_each_candidate(t.centre, t.radius + 1.0, |o| {
-        let j = o.idx as usize;
-        if (o.meta & crate::spatial::META_DYING) != 0 || f.team[j] == f.team[i] {
-            return;
-        }
-        let q = f.pos_prev[j].xz();
-        if !t.holds(q) {
-            return;
-        }
-        let o_feet = f.pos_prev[j].y - crate::unit_types::half_height(f.kind[j] as usize);
-        let man = (q.distance_squared(p), q, o_feet);
-        if steps(o_feet, t.roof) {
-            roof.push(man);
-        } else if steps(o_feet, t.walk) {
-            hall.push(man);
-        }
-    });
+    // The living enemies in the drum on its roof's floor and on its
+    // hall's: how many, and the men themselves (each with his feet and his
+    // distance from him) where he reads them.
+    let drum = f.drum_men.get(k)?;
+    let (roof, hall) = drum.foes(f.team[i]);
     let go = |at: Vec2, s: &mut Soldier| {
         *s.way = Vec2::INFINITY;
         Some((at, at.distance_squared(p) > 0.09))
@@ -579,15 +642,16 @@ fn assault_step(f: &Field, s: &mut Soldier, st: &Step, nav: &crate::nav::NavGrid
     };
     let in_drum = t.holds(p);
     let mine = if in_drum && steps(feet, t.roof) {
-        Some(&mut roof)
+        Some((roof, true))
     } else if in_drum && steps(feet, t.walk) {
-        Some(&mut hall)
+        Some((hall, false))
     } else {
         None
     };
-    if let Some(men) = mine
-        && !men.is_empty()
+    if let Some((n, on_roof)) = mine
+        && n > 0
     {
+        let men = &mut drum.foes_on(f.team[i], on_roof, p);
         if let Some(q) = straight(men) {
             return go(q, s);
         }
@@ -607,7 +671,7 @@ fn assault_step(f: &Field, s: &mut Soldier, st: &Step, nav: &crate::nav::NavGrid
         }
         return go(q, s);
     }
-    if roof.is_empty() && !hall.is_empty() {
+    if roof == 0 && hall > 0 {
         // Down to the hall from the stair or the roof; outside the drum,
         // straight to a man in the hall he walks to.
         if nav.on_upper(p, feet) {
@@ -616,13 +680,13 @@ fn assault_step(f: &Field, s: &mut Soldier, st: &Step, nav: &crate::nav::NavGrid
             return Some((q, true));
         }
         if !in_drum
-            && let Some(q) = straight(&mut hall)
+            && let Some(q) = straight(&mut drum.foes_on(f.team[i], false, p))
         {
             return go(q, s);
         }
         return None;
     }
-    if in_drum && roof.is_empty() && steps(feet, t.roof) {
+    if in_drum && roof == 0 && steps(feet, t.roof) {
         return go(head.xz(), s);
     }
     let (at, through) = nav.tower_target(p, feet, head, slot)?;

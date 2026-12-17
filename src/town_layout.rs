@@ -1071,6 +1071,82 @@ type Field = std::collections::HashMap<(usize, usize), (f32, (usize, usize))>;
 
 /// A block with no drum in it.
 const NO_DRUM: u8 = u8::MAX;
+
+thread_local! {
+    /// `WayDist`'s arrays, kept between searches on a thread.
+    static WAY_SCRATCH: std::cell::RefCell<WayScratch> = std::cell::RefCell::new(WayScratch::default());
+}
+
+/// The arrays `FineGround::way`'s search keeps its nodes in: per floor of
+/// a cell of the drum piece it starts in, the search the node was last
+/// reached in (`seen`), its distance and the node it was reached from.
+#[derive(Default)]
+struct WayScratch {
+    search: u32,
+    seen: Vec<u32>,
+    dist: Vec<f32>,
+    from: Vec<(u32, u8)>,
+}
+
+/// `FineGround::way`'s search's distances: the nodes on the drum piece the
+/// search starts in by their cell's place in it, any other in a map.
+struct WayDist<'a> {
+    s: &'a mut WayScratch,
+    i0: usize,
+    k0: usize,
+    w: usize,
+    h: usize,
+    nx: usize,
+    rest: Field,
+}
+
+impl<'a> WayDist<'a> {
+    fn new(fine: &FineGround, s: &'a mut WayScratch, cell: usize) -> Self {
+        let (i, k) = (cell % fine.nx, cell / fine.nx);
+        let d = &fine.drums[fine.block_drum[(k / BLOCK) * fine.bx + i / BLOCK] as usize];
+        let h = d.cells.len() / d.w;
+        let len = d.cells.len() * 2;
+        if s.seen.len() < len {
+            s.seen.resize(len, 0);
+            s.dist.resize(len, 0.0);
+            s.from.resize(len, (0, 0));
+        }
+        s.search = s.search.wrapping_add(1);
+        if s.search == 0 {
+            s.seen.fill(0);
+            s.search = 1;
+        }
+        Self { s, i0: d.i0, k0: d.k0, w: d.w, h, nx: fine.nx, rest: Field::new() }
+    }
+
+    #[inline]
+    fn slot(&self, n: (usize, usize)) -> Option<usize> {
+        let (i, k) = ((n.0 % self.nx).wrapping_sub(self.i0), (n.0 / self.nx).wrapping_sub(self.k0));
+        (i < self.w && k < self.h).then(|| (k * self.w + i) * 2 + n.1)
+    }
+
+    #[inline]
+    fn get(&self, n: (usize, usize)) -> Option<(f32, (usize, usize))> {
+        match self.slot(n) {
+            Some(a) => (self.s.seen[a] == self.s.search).then(|| (self.s.dist[a], (self.s.from[a].0 as usize, self.s.from[a].1 as usize))),
+            None => self.rest.get(&n).copied(),
+        }
+    }
+
+    #[inline]
+    fn insert(&mut self, n: (usize, usize), v: (f32, (usize, usize))) {
+        match self.slot(n) {
+            Some(a) => {
+                self.s.seen[a] = self.s.search;
+                self.s.dist[a] = v.0;
+                self.s.from[a] = (v.1.0 as u32, v.1.1 as u8);
+            }
+            None => {
+                self.rest.insert(n, v);
+            }
+        }
+    }
+}
 /// How much more than a body's radius a stair's legs keep clear of stone
 /// (`drum_towers`), m.
 const STAIR_SLACK: f32 = 0.15;
@@ -1258,6 +1334,12 @@ impl FineGround {
     /// floor (`body_line`). None where no such way joins them. A door's
     /// way and a stair's are the same search with other ends.
     pub fn way(&self, from: Vec3, to: Vec3, r: f32) -> Option<Vec<Vec3>> {
+        let cells = self.way_cells(from, to, r)?;
+        self.way_path(from, to, r, cells)
+    }
+
+    /// The cells of `way`'s search from `from`'s node to `to`'s, in order.
+    fn way_cells(&self, from: Vec3, to: Vec3, r: f32) -> Option<Vec<(usize, usize)>> {
         use crate::town_fill::pick;
         let node = |p: Vec3| -> Option<(usize, usize)> {
             let i = self.index(p.x, p.z)?;
@@ -1270,51 +1352,65 @@ impl FineGround {
             self.cell_floors(i % self.nx, i / self.nx).is_some_and(|fl| fl[slot].open() && fl[slot].sdf >= r)
         };
         let (start, goal) = (node(from)?, node(to)?);
-        let mut dist: Field = std::collections::HashMap::new();
-        let mut heap = std::collections::BinaryHeap::new();
-        dist.insert(start, (0.0, start));
-        heap.push((std::cmp::Reverse(0u32), start));
+        // A step enters only a node the body fits on: a goal it does not
+        // fit on, other than the start, no way reaches.
+        if goal != start && !fits(goal.0, goal.1) {
+            return None;
+        }
         let h_of = |n: (usize, usize)| self.cell_floors(n.0 % self.nx, n.0 / self.nx).map_or(0.0, |fl| fl[n.1].h);
-        while let Some((std::cmp::Reverse(d), n)) = heap.pop() {
-            let d = d as f32 / 1000.0;
-            if dist.get(&n).is_some_and(|e| e.0 < d - 1e-3) {
-                continue;
-            }
-            if n == goal {
-                break;
-            }
-            let (ci, ck) = ((n.0 % self.nx) as isize, (n.0 / self.nx) as isize);
-            let h = h_of(n);
-            for (dx, dk) in [(1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (1, -1), (-1, 1), (-1, -1)] {
-                let (i2, k2) = (ci + dx, ck + dk);
-                if i2 < 0 || k2 < 0 || i2 as usize >= self.nx || k2 as usize >= self.nz {
+        WAY_SCRATCH.with_borrow_mut(|scratch| {
+            let mut dist = WayDist::new(self, scratch, start.0);
+            let mut heap = std::collections::BinaryHeap::new();
+            dist.insert(start, (0.0, start));
+            heap.push((std::cmp::Reverse(0u32), start));
+            while let Some((std::cmp::Reverse(d), n)) = heap.pop() {
+                let d = d as f32 / 1000.0;
+                if dist.get(n).is_some_and(|e| e.0 < d - 1e-3) {
                     continue;
                 }
-                let j = k2 as usize * self.nx + i2 as usize;
-                let Some(fl) = self.cell_floors(i2 as usize, k2 as usize) else { continue };
-                let Some(g) = pick(fl, h) else { continue };
-                if !steps(g.h, h) {
-                    continue;
+                if n == goal {
+                    break;
                 }
-                let slot = fl.iter().position(|x| std::ptr::eq(x, g)).expect("a picked floor is the cell's");
-                if !fits(j, slot) {
-                    continue;
-                }
-                // A step costs more near stone, so the way keeps off the
-                // walls where it has room.
-                let near = 1.0 + 0.5 * (1.0 - (fl[slot].sdf - r)).clamp(0.0, 1.0);
-                let nd = d + FINE * ((dx * dx + dk * dk) as f32).sqrt() * near;
-                if dist.get(&(j, slot)).is_none_or(|e| nd < e.0) {
-                    dist.insert((j, slot), (nd, n));
-                    heap.push((std::cmp::Reverse((nd * 1000.0) as u32), (j, slot)));
+                let (ci, ck) = ((n.0 % self.nx) as isize, (n.0 / self.nx) as isize);
+                let h = h_of(n);
+                for (dx, dk) in [(1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (1, -1), (-1, 1), (-1, -1)] {
+                    let (i2, k2) = (ci + dx, ck + dk);
+                    if i2 < 0 || k2 < 0 || i2 as usize >= self.nx || k2 as usize >= self.nz {
+                        continue;
+                    }
+                    let j = k2 as usize * self.nx + i2 as usize;
+                    let Some(fl) = self.cell_floors(i2 as usize, k2 as usize) else { continue };
+                    let Some(g) = pick(fl, h) else { continue };
+                    if !steps(g.h, h) {
+                        continue;
+                    }
+                    let slot = fl.iter().position(|x| std::ptr::eq(x, g)).expect("a picked floor is the cell's");
+                    if !fits(j, slot) {
+                        continue;
+                    }
+                    // A step costs more near stone, so the way keeps off the
+                    // walls where it has room.
+                    let near = 1.0 + 0.5 * (1.0 - (fl[slot].sdf - r)).clamp(0.0, 1.0);
+                    let nd = d + FINE * ((dx * dx + dk * dk) as f32).sqrt() * near;
+                    if dist.get((j, slot)).is_none_or(|e| nd < e.0) {
+                        dist.insert((j, slot), (nd, n));
+                        heap.push((std::cmp::Reverse((nd * 1000.0) as u32), (j, slot)));
+                    }
                 }
             }
-        }
-        dist.get(&goal)?;
-        let mut cells = vec![goal];
-        while *cells.last().expect("the way has its goal") != start {
-            cells.push(dist[cells.last().expect("the way has its goal")].1);
-        }
+            dist.get(goal)?;
+            let mut cells = vec![goal];
+            while *cells.last().expect("the way has its goal") != start {
+                cells.push(dist.get(*cells.last().expect("the way has its goal")).expect("a reached node has its step").1);
+            }
+            Some(cells)
+        })
+    }
+
+    /// `way` from its search's cells on: the path through their centres and
+    /// its farthest points each walks to straight.
+    fn way_path(&self, from: Vec3, to: Vec3, r: f32, mut cells: Vec<(usize, usize)>) -> Option<Vec<Vec3>> {
+        let h_of = |n: (usize, usize)| self.cell_floors(n.0 % self.nx, n.0 / self.nx).map_or(0.0, |fl| fl[n.1].h);
         cells.reverse();
         let at = |n: (usize, usize)| {
             let c = self.cell_centre(n.0 % self.nx, n.0 / self.nx);

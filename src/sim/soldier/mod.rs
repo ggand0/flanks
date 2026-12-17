@@ -17,6 +17,8 @@ mod passing;
 mod steer;
 mod trace;
 
+pub(crate) use motion::{drum_men, DrumMen};
+
 use body::*;
 use contact::*;
 use fight::*;
@@ -110,6 +112,10 @@ pub(crate) struct Field<'a> {
     /// Per regiment: the drum the regiment it attacks holds, `u16::MAX`
     /// for none (sim/job.rs `assault`).
     pub assault: &'a [u16],
+    /// Per drum, the living men in it on its hall's floor and on its
+    /// roof's, read once a tick (motion.rs `drum_men`); empty for a drum
+    /// no regiment attacks.
+    pub drum_men: &'a [DrumMen],
     pub threat: &'a [Vec2],
     pub form_face: &'a [Vec2],
     pub wall: &'a [u8],
