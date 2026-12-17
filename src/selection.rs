@@ -50,16 +50,27 @@ impl Selection {
     }
 }
 
-/// In-progress drag: projected ground points of the selection line.
-/// In box mode the points are the four ground-projected corners of the
-/// screen-space marquee instead of a freehand stroke.
+/// In-progress drag: projected ground points of the selection line, or
+/// in box mode the box on the screen from the press to the cursor.
 #[derive(Resource, Default)]
 pub struct DragLine {
     points: Vec<Vec2>,
     active: bool,
     /// Box mode only: cursor position at the press, in window coords.
     screen_start: Option<Vec2>,
+    /// Box mode only: the cursor's last position, in window coords.
+    screen_cur: Option<Vec2>,
 }
+
+/// The box a box-mode drag draws: a flat rectangle on the screen from the
+/// press to the cursor (`DragLine`), a thin border and no fill, above the
+/// map and below the HUD's cards.
+#[derive(Component)]
+struct MarqueeBox;
+
+/// The marquee's border colour and width (logical pixels).
+const MARQUEE_COL: Color = Color::srgb(0.95, 0.95, 0.4);
+const MARQUEE_BORDER: f32 = 1.0;
 
 /// Ctrl+1..9 stores the current selection mask; 1..9 recalls it.
 #[derive(Resource, Default)]
@@ -93,11 +104,12 @@ impl Plugin for SelectionPlugin {
                     )
                         .in_set(crate::game_state::MapInputSet),
                     draw_selection_gizmos,
+                    draw_marquee,
                 ),
             )
             .add_systems(
                 OnEnter(crate::game_state::GameState::Battle),
-                select_all_on_start.after(crate::game_state::setup_battle),
+                (select_all_on_start.after(crate::game_state::setup_battle), spawn_marquee),
             );
     }
 }
@@ -114,6 +126,47 @@ fn select_all_on_start(groups: Res<Groups>, mut selection: ResMut<Selection>) {
         .extend(groups.list.iter().map(|gd| gd.commanded() && gd.count > 0));
     selection.recount(&groups);
     info!("FL_SELECT_ALL: {} units selected", selection.count_units);
+}
+
+/// The marquee's node, hidden until a box-mode drag draws it
+/// (`draw_marquee`). Its z index is under the card bar's.
+fn spawn_marquee(mut commands: Commands) {
+    commands.spawn((
+        Node {
+            position_type: PositionType::Absolute,
+            display: Display::None,
+            border: UiRect::all(Val::Px(MARQUEE_BORDER)),
+            ..default()
+        },
+        BorderColor::all(MARQUEE_COL),
+        GlobalZIndex(4),
+        bevy::ui::FocusPolicy::Pass,
+        bevy::picking::Pickable::IGNORE,
+        DespawnOnExit(crate::game_state::GameState::Battle),
+        MarqueeBox,
+    ));
+}
+
+/// The marquee on the screen while a box-mode drag is held: the rectangle
+/// from the press to the cursor, in the window's logical pixels as the UI
+/// lays them.
+fn draw_marquee(drag: Res<DragLine>, mut node: Query<&mut Node, With<MarqueeBox>>) {
+    let Ok(mut node) = node.single_mut() else { return };
+    let rect = match (drag.active, drag.screen_start, drag.screen_cur) {
+        (true, Some(a), Some(b)) if a.distance(b) >= 1.0 => Some(Rect::from_corners(a, b)),
+        _ => None,
+    };
+    let Some(r) = rect else {
+        if node.display != Display::None {
+            node.display = Display::None;
+        }
+        return;
+    };
+    node.display = Display::Flex;
+    node.left = Val::Px(r.min.x);
+    node.top = Val::Px(r.min.y);
+    node.width = Val::Px(r.width());
+    node.height = Val::Px(r.height());
 }
 
 /// Where the cursor's ray first meets the map, the town models' stone
@@ -167,20 +220,14 @@ fn drag_select(
             .box_select
             .then(|| window.cursor_position())
             .flatten();
+        drag.screen_cur = drag.screen_start;
     }
     if drag.active && buttons.pressed(MouseButton::Left) {
-        if let Some(s0) = drag.screen_start {
-            // Box mode: reproject the marquee's four corners to the
-            // ground every frame (the quad follows terrain and camera).
+        if drag.screen_start.is_some() {
+            // Box mode: the box is the screen's, from the press to the
+            // cursor (`draw_marquee`).
             if let Some(cur) = window.cursor_position() {
-                drag.points.clear();
-                for corner in [s0, Vec2::new(cur.x, s0.y), cur, Vec2::new(s0.x, cur.y)] {
-                    if let Ok(ray) = camera.viewport_to_world(cam_tf, corner)
-                        && let Some(hit) = terrain.raycast(ray)
-                    {
-                        drag.points.push(Vec2::new(hit.x, hit.z));
-                    }
-                }
+                drag.screen_cur = Some(cur);
             }
         } else if let Some(p) = cursor_ground_point(window, camera, cam_tf, &terrain)
             && drag.points.last().is_none_or(|l| l.distance(p) > 3.0)
@@ -191,27 +238,30 @@ fn drag_select(
 
     if drag.active && buttons.just_released(MouseButton::Left) {
         drag.active = false;
-        let mut enclose = false;
-        if let Some(s0) = drag.screen_start.take() {
-            let moved = window
-                .cursor_position()
-                .is_some_and(|cur| s0.distance(cur) >= 6.0);
-            if moved {
-                // A ray that missed the map drops its corner; anything
-                // short of the full quad can't enclose.
-                enclose = drag.points.len() == 4;
-            } else {
-                // A stationary click picks like the lasso's point tap.
-                drag.points.clear();
-                if let Some(p) = cursor_ground_point(window, camera, cam_tf, &terrain) {
-                    drag.points.push(p);
+        let start = drag.screen_start.take();
+        let cur = drag.screen_cur.take();
+        match (start, window.cursor_position().or(cur)) {
+            // Box mode, moved: every man whose body the box holds on the
+            // screen, wherever he stands (on the walk or the ground).
+            (Some(s0), Some(cur)) if s0.distance(cur) >= 6.0 => {
+                let rect = Rect::from_corners(s0, cur);
+                let on_screen = |p: Vec3| camera.world_to_viewport(cam_tf, p).ok();
+                select_in_screen_rect(rect, on_screen, &units, &groups, &mut selection);
+            }
+            (start, _) => {
+                if start.is_some() {
+                    // A stationary click picks like the lasso's point tap.
+                    drag.points.clear();
+                    if let Some(p) = cursor_ground_point(window, camera, cam_tf, &terrain) {
+                        drag.points.push(p);
+                    }
                 }
+                if drag.points.is_empty() {
+                    return;
+                }
+                select_along_line(&drag.points, &units, &groups, &mut selection);
             }
         }
-        if drag.points.is_empty() {
-            return;
-        }
-        select_along_line(&drag.points, enclose, &units, &groups, &mut selection);
         if selection.count_units > 0 {
             cues.write(crate::audio::UiCue::Select);
         }
@@ -251,12 +301,10 @@ fn point_in_poly(p: Vec2, poly: &[Vec2]) -> bool {
 
 /// Per-unit stroke hits, promoted to whole regiments: a regiment is
 /// selected when enough of its units are near the stroke (a sloppy lasso
-/// edge shouldn't grab a neighboring regiment). `enclose` forces the
-/// polygon interior test (the box marquee); a lasso stroke closes
-/// itself when its endpoints nearly meet.
+/// edge shouldn't grab a neighboring regiment). A stroke whose endpoints
+/// nearly meet closes itself and selects what it encloses too.
 pub fn select_along_line(
     line: &[Vec2],
-    enclose: bool,
     units: &Units,
     groups: &Groups,
     selection: &mut Selection,
@@ -278,7 +326,7 @@ pub fn select_along_line(
 
     // War-of-Dots style: an enclosing stroke selects everything inside the
     // loop, in addition to units near the stroke itself.
-    let closed = enclose || stroke_is_closed(line);
+    let closed = stroke_is_closed(line);
     let r2 = SELECT_RADIUS * SELECT_RADIUS;
     for i in 0..units.len() {
         if units.team[i] != PLAYER_TEAM || units.death_t[i] > 0 {
@@ -309,7 +357,34 @@ pub fn select_along_line(
         }
     }
 
-    // Promote unit hits to whole regiments.
+    promote_hits(&hits, groups, selection);
+}
+
+/// The box-mode selection: the men of the player's team whose positions
+/// `on_screen` puts inside `rect` (window coords), promoted to whole
+/// regiments as a stroke's hits are (`promote_hits`). What the box holds
+/// on the screen is what it selects, a man on the walk or a roof as one
+/// on the ground.
+pub fn select_in_screen_rect(rect: Rect, on_screen: impl Fn(Vec3) -> Option<Vec2>, units: &Units, groups: &Groups, selection: &mut Selection) {
+    selection.regiments.clear();
+    selection.regiments.resize(groups.list.len(), false);
+    selection.count_units = 0;
+    let mut hits = vec![0usize; groups.list.len()];
+    for i in 0..units.len() {
+        if units.team[i] != PLAYER_TEAM || units.death_t[i] > 0 {
+            continue;
+        }
+        if on_screen(units.pos[i]).is_some_and(|p| rect.contains(p)) {
+            hits[units.group[i] as usize] += 1;
+        }
+    }
+    promote_hits(&hits, groups, selection);
+}
+
+/// Unit hits promoted to whole regiments: a regiment is selected when
+/// enough of its units are hit (a sloppy edge shouldn't grab a
+/// neighbouring regiment).
+fn promote_hits(hits: &[usize], groups: &Groups, selection: &mut Selection) {
     for (g, group) in groups.list.iter().enumerate() {
         if !group.commanded() || group.count == 0 {
             continue;
@@ -468,33 +543,16 @@ fn control_group_keys(
     }
 }
 
-/// Selection stroke feedback. The box marquee is player-facing UI (a
-/// drag with no visible box is a guessing game); the lasso stroke stays
-/// debug-viz gated like the other order gizmos.
+/// The lasso stroke's feedback, debug-viz gated like the other order
+/// gizmos. The box marquee is player-facing UI on the screen
+/// (`draw_marquee`).
 fn draw_selection_gizmos(
     viz: Res<DebugViz>,
     drag: Res<DragLine>,
     terrain: Res<Terrain>,
     mut gizmos: Gizmos,
 ) {
-    if drag.active && drag.screen_start.is_some() && drag.points.len() == 4 {
-        let col = Color::srgb(0.95, 0.95, 0.4);
-        for k in 0..4 {
-            let (a, b) = (drag.points[k], drag.points[(k + 1) % 4]);
-            // Terrain-following segments so the box hugs hills.
-            let steps = (a.distance(b) / 8.0).ceil().max(1.0) as usize;
-            let lift =
-                |p: Vec2| Vec3::new(p.x, terrain.height_at(p.x, p.y) + 1.0, p.y);
-            let mut prev = lift(a);
-            for s in 1..=steps {
-                let p = lift(a.lerp(b, s as f32 / steps as f32));
-                gizmos.line(prev, p, col);
-                prev = p;
-            }
-        }
-        return;
-    }
-    if !viz.0 {
+    if !viz.0 || drag.screen_start.is_some() {
         return;
     }
     // Selection line being drawn; when the stroke would close into a loop,
@@ -510,5 +568,41 @@ fn draw_selection_gizmos(
                 Color::srgb(0.5, 1.0, 0.5),
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The box selects by where the men stand on the screen: with a camera
+    /// that draws a point 8 m up 8 m further back, a unit on the walk is
+    /// selected by a box drawn over its men, and one on the ground below it
+    /// by a box over theirs, each alone.
+    #[test]
+    fn the_box_selects_what_it_holds_on_the_screen() {
+        let terrain = crate::terrain::build_terrain(crate::terrain::MapKind::Grassland);
+        let mut units = Units::default();
+        let mut groups = Groups::default();
+        for g in 0..2u32 {
+            let mut gd = crate::orders::GroupData::new(0, 0, Vec2::ZERO, 20);
+            gd.count = 20;
+            groups.list.push(gd);
+            for k in 0..20 {
+                crate::units::push_unit(&mut units, &terrain, k, 0, 0, g, k as f32, 0.0, Vec2::ZERO);
+            }
+        }
+        // Unit 0 stands 8 m up, unit 1 on the ground under it.
+        for i in 0..20 {
+            units.pos[i].y += 8.0;
+        }
+        let ground = |i: usize| units.pos[i].y;
+        let base = ground(20);
+        let on_screen = |p: Vec3| Some(Vec2::new(p.x, -p.z + (p.y - base)));
+        let mut selection = Selection::default();
+        select_in_screen_rect(Rect::new(-1.0, 6.0, 20.0, 10.0), on_screen, &units, &groups, &mut selection);
+        assert_eq!(selection.regiments, vec![true, false]);
+        select_in_screen_rect(Rect::new(-1.0, -2.0, 20.0, 2.0), on_screen, &units, &groups, &mut selection);
+        assert_eq!(selection.regiments, vec![false, true]);
     }
 }
