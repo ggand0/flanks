@@ -1169,7 +1169,9 @@ fn fight_loops(
             continue;
         }
         let c = gd.centroid;
-        let at = Vec3::new(c.x, terrain.height_at(c.x, c.y) + 1.0, c.y);
+        // Its men's floor (`GroupData::floor`) on a map with the wall.
+        let floor = if terrain.fine().is_some() { gd.floor } else { terrain.height_at(c.x, c.y) };
+        let at = Vec3::new(c.x, floor + 1.0, c.y);
         if at.distance(eye) > FIGHT_CULL_M {
             continue;
         }

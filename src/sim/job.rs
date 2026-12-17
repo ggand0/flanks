@@ -679,11 +679,15 @@ fn rect_gap(a: &crate::formation::BlockRect, b: &crate::formation::BlockRect) ->
 }
 
 /// How far `g`'s bows reach toward `t` from `from` (metres) with `t`
-/// standing: the bows' range plus the height `from` stands above `t`
-/// (the high ground's reach). The ground the firing place is laid on.
+/// standing: the bows' range plus the height `g`'s men stand above `t`'s
+/// with `g` at `from` (the high ground's reach). On a map with the wall
+/// `g`'s floor at `from` is the one nearest its men's feet
+/// (`Terrain::floor_at`) and `t`'s its men's feet (`block_floor`): a
+/// centroid in a drum is over its roof, not where its men stand. On the
+/// other maps the ground under `from` and under `t`'s centroid.
 fn bow_reach_standing(g: &GroupData, from: Vec2, t: &GroupData, terrain: &Terrain) -> f32 {
-    let height = terrain.height_at(from.x, from.y) - terrain.height_at(t.centroid.x, t.centroid.y);
-    crate::unit_types::bow_range(g.kind) + height
+    let own = if terrain.fine().is_some() { terrain.floor_at(from.x, from.y, g.floor) } else { terrain.height_at(from.x, from.y) };
+    crate::unit_types::bow_range(g.kind) + own - block_floor(terrain, t)
 }
 
 /// How far `g`'s bows reach toward `t` from `from` (metres): the
@@ -1277,14 +1281,16 @@ pub(crate) fn end_skirmish(gd: &mut GroupData) {
 
 /// Per regiment: an archer regiment standing on the wall, on a map with
 /// the wall (`MapKind::has_wall`); false for every other. On the wall is
-/// on the walk's level: the ground under the centroid of its men stands
-/// over the drawn ground within a standing man's height of the walk's
-/// height (`levels_apart`), so the walk, a tower's passage, the
-/// gatehouse's top and the last metres of a stair count, and the ground,
-/// a house or a drum's roof do not. The centroid stands for the men: the
-/// walk is a strip 6 m wide, so the middle of a regiment standing on it
-/// is on it, and a regiment strung out up a stair counts once its middle
-/// is up. Two height reads per archer regiment per tick.
+/// on the walk's level: the mean height of its men's feet
+/// (`GroupData::floor`) stands over the drawn ground under its centroid
+/// within a standing man's height of the walk's height (`levels_apart`),
+/// so the walk, a tower's passage, the gatehouse's top and the last
+/// metres of a stair count, and the ground, a house or a drum's roof do
+/// not. The men's feet say where the regiment stands: its centroid may
+/// lie in a drum it stands on both sides of, over the drum's roof, or out
+/// over the ground beside a curve of the walk. A regiment strung out up a
+/// stair counts once the mean of its men's feet is near the top. One
+/// height read per archer regiment per tick.
 fn wall_archers(groups: &Groups, terrain: &Terrain) -> Vec<bool> {
     let walled = terrain.kind.has_wall();
     groups
@@ -1293,7 +1299,7 @@ fn wall_archers(groups: &Groups, terrain: &Terrain) -> Vec<bool> {
         .map(|gd| {
             walled && gd.kind == crate::unit_types::KIND_ARCHER && gd.count > 0 && {
                 let c = gd.centroid;
-                let over = terrain.height_at(c.x, c.y) - terrain.ground_at(c.x, c.y);
+                let over = gd.floor - terrain.ground_at(c.x, c.y);
                 let half = crate::unit_types::half_height(gd.kind as usize);
                 !crate::sim::soldier::levels_apart(over - crate::town_layout::WALK, half, half)
             }

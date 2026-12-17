@@ -2533,7 +2533,9 @@ fn draw_order_gizmos(
             continue;
         }
         let c = groups.list[t].centroid;
-        let top = Vec3::new(c.x, terrain.height_at(c.x, c.y) + 15.0, c.y);
+        // Over its men's floor (`GroupData::floor`) on a map with the wall.
+        let floor = if terrain.fine().is_some() { groups.list[t].floor } else { terrain.height_at(c.x, c.y) };
+        let top = Vec3::new(c.x, floor + 15.0, c.y);
         gizmos.arrow(top, top - Vec3::Y * 4.5, Color::srgb(1.0, 0.25, 0.2));
     }
 
