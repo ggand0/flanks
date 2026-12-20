@@ -78,6 +78,20 @@ pub mod missile {
     pub const AIM_ERR: f32 = 0.016;
     pub const ELEVATION_ERR: f32 = 1.0;
     pub const SPEED_ERR: f32 = 0.5;
+
+    /// How the bow's miss grows with the launch's elevation, `elevation`
+    /// radians over the flat: half the miss for a level shot or one aimed
+    /// down (a shot downward counts as level), rising to the whole miss at
+    /// 45 degrees and three times it at 63 (`0.5 + e/90` to 45 degrees,
+    /// `1 + (e - 45)/9` above, `e` in degrees). A high lob is a shot at a
+    /// spot, its fall drifts and the archer cannot follow it down. It
+    /// multiplies the miss where the arrow is loosed and in the miss the
+    /// solver reads (arrows.rs `miss_clears`).
+    #[inline]
+    pub fn scatter(elevation: f32) -> f32 {
+        let e = elevation.to_degrees().max(0.0);
+        if e <= 45.0 { 0.5 + e / 90.0 } else { 1.0 + (e - 45.0) / 9.0 }
+    }
     /// The bow's typical miss as a share of its widest: the turn is two
     /// draws from 0 to 1 summed less one, which spreads over -1..1 with
     /// one standard deviation of the square root of 1/6. An archer judges

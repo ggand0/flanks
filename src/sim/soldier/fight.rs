@@ -518,7 +518,9 @@ fn loose(f: &Field, s: &mut Soldier, st: &Step, out: &mut ChunkOut, shot: &crate
     };
     // The bow's miss: the shaft leaves turned off the solved launch in
     // heading and elevation and a little fast or slow, and flies as every
-    // shaft does from there, into whatever it meets.
+    // shaft does from there, into whatever it meets. The miss grows with
+    // the launch's elevation (`missile::scatter`).
+    let err = err * missile::scatter(vel.y.atan2(vel.xz().length()));
     let draw = |a: u32, b: u32| h(a) + h(b) - 1.0;
     let heading = vel.x.atan2(vel.z) + draw(0x3B7F, 0x45A3) * err;
     let elevation = vel.y.atan2(vel.xz().length()) + draw(0x5DC1, 0x6B8D) * err * missile::ELEVATION_ERR;

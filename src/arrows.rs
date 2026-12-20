@@ -314,11 +314,12 @@ pub struct LoftBlock {
 /// shooting out over nothing of its own shoots flat. `from_floor` is the
 /// floor the shooter stands on and `to_floor` the floor under the point
 /// aimed at; the stone is read from `start` m along the line on
-/// (`along_line`). `spread` is the bow's typical miss, one standard
-/// deviation of the turn off the solved launch in heading and elevation
-/// (`missile::MISS_SD`): an arc whose typical miss would end in the stone
-/// the shooter stands on is none (`miss_clears`). With the launch, whether
-/// it is the lob.
+/// (`along_line`). `spread` is the bow's typical miss for a level shot
+/// before its growth with the launch's elevation (`missile::scatter`), one
+/// standard deviation of the turn off the solved launch in heading and
+/// elevation (`missile::MISS_SD`): an arc whose typical miss would end in
+/// the stone the shooter stands on is none (`miss_clears`). With the
+/// launch, whether it is the lob.
 #[allow(clippy::too_many_arguments)]
 pub fn solve_shot(
     from: Vec3,
@@ -385,7 +386,8 @@ pub fn solve_shot(
 /// The arc of `tan` (its launch's slope) and `vv` (its speed squared)
 /// along `line`, turned off its launch by the bow's typical miss, `spread`
 /// radians (one standard deviation of `missile::AIM_ERR` times `SIGHT_ERR`,
-/// `missile::MISS_SD`) to either side in heading and up and down in
+/// `missile::MISS_SD`) times its growth with the arc's elevation
+/// (`missile::scatter`), to either side in heading and up and down in
 /// elevation (by `missile::ELEVATION_ERR` of it): each of
 /// those four shafts stays clear of the stone the shooter stands on, read
 /// as the arc test reads it (`along_line`), from where the line's reads
@@ -401,6 +403,7 @@ fn miss_clears(line: &Line, tan: f32, vv: f32, spread: f32, terrain: &crate::ter
     }
     let g = missile::GRAVITY;
     let elevation = tan.atan();
+    let spread = spread * missile::scatter(elevation);
     let rise = spread * missile::ELEVATION_ERR;
     [(spread, 0.0), (-spread, 0.0), (0.0, rise), (0.0, -rise)].into_iter().all(|(turn, up)| {
         let (s, c) = turn.sin_cos();
@@ -1404,6 +1407,16 @@ mod tests {
         assert!(arc(50.0) > block.floor + tallest + 1.3);
         let shot = solve_launch(from, h(a), to, h(b), start, &[block], &terrain).expect("a shot");
         assert!(climb(shot) > 0.7, "the shot over the block is lofted: {}", climb(shot));
+    }
+
+    /// The bow's miss by the launch's elevation: half at level and below,
+    /// whole at 45 degrees, three times at 63.
+    #[test]
+    fn the_miss_grows_with_the_launch() {
+        let at = |deg: f32| missile::scatter(deg.to_radians());
+        for (deg, want) in [(-30.0, 0.5), (0.0, 0.5), (22.5, 0.75), (45.0, 1.0), (63.0, 3.0), (80.0, 1.0 + 35.0 / 9.0)] {
+            assert!((at(deg) - want).abs() < 1e-4, "{deg} degrees: {} against {want}", at(deg));
+        }
     }
 
     /// A man of the walk's front rank shooting down at the wall's foot: at a
