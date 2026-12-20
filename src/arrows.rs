@@ -1791,6 +1791,44 @@ mod tests {
         }
     }
 
+    /// A man at a battlement's gap leans out over its sill to its outer
+    /// edge (town_layout.rs `Gap::outer`), on the walk and on the drums'
+    /// roofs: the stone grid holds the sill's stone up to there and nothing
+    /// past it from the sill's top to over his bow. From over the outer edge
+    /// he sees the whole of a man on the ground 10 m out from the wall's face
+    /// and 10 m along it, past the merlon beside him, and has an arc to him;
+    /// from over the inner edge he saw nothing of him.
+    #[test]
+    fn a_man_leaning_out_at_a_gap_sees_along_the_wall_past_the_merlons() {
+        use crate::town_fill::SLICE;
+        let terrain = build_terrain(MapKind::WallDebug);
+        let fine = terrain.fine().expect("the wall's stone");
+        let tallest = crate::unit_types::tallest();
+        let t = tower_80(&terrain);
+        let roof = t.gaps.iter().copied().max_by(|a, b| a.face.y.total_cmp(&b.face.y)).expect("a gap");
+        let walk = *fine.walk_gaps().iter().find(|g| (g.at.x - 30.0).abs() < 1.1).expect("a gap at x 30");
+        let stone = |q: Vec2, lo: f32, hi: f32| stone_in(terrain.ground_at(q.x, q.y), fine.column_at(q.x, q.y), lo, hi, f32::NEG_INFINITY);
+        for g in fine.walk_gaps().iter().chain(fine.towers().iter().flat_map(|t| t.gaps.iter())) {
+            let depth = (g.outer - g.mouth).dot(g.face);
+            assert!(depth > 0.5 && depth < 1.5, "the sill at {:?} is {depth} m deep", g.at);
+            let top = g.sill - 0.5 * SLICE;
+            assert!(stone(g.outer - g.face / 64.0, top, top), "no sill just inside its outer edge at {:?}", g.outer);
+            assert!(!stone(g.outer, top, g.at.y + tallest + LAUNCH_OVER_HEAD), "stone over the sill's outer edge at {:?}", g.outer);
+        }
+        for (name, g) in [("roof", roof), ("walk", walk)] {
+            let side = Vec2::new(-g.face.y, g.face.x);
+            let lean = |lip: Vec2, over: f32| Vec3::new(lip.x, (g.at.y + over).max(g.sill + SLICE), lip.y);
+            for along in [10.0f32, -10.0] {
+                let man = g.outer + g.face * 10.0 + side * along;
+                let feet = Vec3::new(man.x, terrain.height_at(man.x, man.y), man.y);
+                let to = Vec3::new(man.x, feet.y + AIM_HEIGHT * tallest, man.y);
+                assert_eq!(seen(lean(g.outer, EYE_SHARE * tallest), feet, tallest, 0.0, &terrain), 4, "{name}, {along} m along: from the outer edge");
+                assert!(solve_launch(lean(g.outer, tallest + LAUNCH_OVER_HEAD), g.at.y, to, feet.y, 0.0, &[], &terrain).is_some(), "{name}, {along} m along: no arc from the outer edge");
+                assert_eq!(seen(lean(g.mouth, EYE_SHARE * tallest), feet, tallest, 0.0, &terrain), 0, "{name}, {along} m along: from the inner edge");
+            }
+        }
+    }
+
     /// The heights over a drum's roof `lines_meet_stone` aims at: from over
     /// the gaps' sills (half a metre) to under the merlons' top (1.15 m at
     /// its lowest, at the drum's face).

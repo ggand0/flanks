@@ -578,11 +578,14 @@ fn own_floor(f: &Field, i: usize, p: Vec2) -> f32 {
 /// into the slit: he looses and looks from the slit's inner end, at his
 /// bow's and his eye's height held between its sill and its head, and the
 /// stone counts from there on. A man standing at a battlement's gap's place
-/// (town_layout.rs `Gap`) shooting at a man out beyond the gap leans out
-/// over its sill: he looses and looks from the sill's inner edge straight
-/// out from him, at his bow's and his eye's height, and the stone counts
-/// from there on. Anyone else looses from over his head and looks from his
-/// eye, the stone read past his own body.
+/// (town_layout.rs `Gap`) shooting at a man out beyond the battlement's
+/// face leans out over its sill: he looses and looks from the sill's outer
+/// edge straight out from him, at his bow's and his eye's height, so he
+/// sees and shoots down the wall's face and along its foot past the
+/// merlons beside him; at a man out beyond the sill's inner edge but not
+/// beyond its outer edge, from the inner edge. The stone counts from there
+/// on; his body stays where it stands. Anyone else looses from over his
+/// head and looks from his eye, the stone read past his own body.
 #[inline]
 fn bow_at(f: &Field, i: usize, p: Vec2, at: Vec2) -> (Vec3, Vec3, f32) {
     let terrain = f.terrain;
@@ -603,7 +606,8 @@ fn bow_at(f: &Field, i: usize, p: Vec2, at: Vec2) -> (Vec3, Vec3, f32) {
         && (at - g.mouth).dot(g.face) > 0.0
     {
         let over = |y: f32| y.max(g.sill + crate::town_fill::SLICE);
-        return (Vec3::new(g.mouth.x, over(bow.y), g.mouth.y), Vec3::new(g.mouth.x, over(eye.y), g.mouth.y), 0.0);
+        let lip = if (at - g.outer).dot(g.face) > 0.0 { g.outer } else { g.mouth };
+        return (Vec3::new(lip.x, over(bow.y), lip.y), Vec3::new(lip.x, over(eye.y), lip.y), 0.0);
     }
     (bow, eye, crate::arrows::body_start(terrain))
 }

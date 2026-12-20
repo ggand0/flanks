@@ -872,18 +872,21 @@ pub struct Slit {
 /// far forward as his body stands clear of stone, in the gap's middle (a
 /// gap wide enough for two bodies has two such places, a body apart); the
 /// middle of the sill's inner edge straight out from there; the way out
-/// through the gap; and the height of the sill's top. A man at the place
-/// shoots and looks out through the gap from over its sill
-/// (sim/soldier/fight.rs `bow_at`). On a drum's roof also the spot
-/// behind the merlon beside the gap where a man of the tower's garrison
-/// reloads in cover (`find_covers`); NaN on the walk and where the roof has
-/// none.
+/// through the gap; the height of the sill's top; and the middle of the
+/// sill's outer edge straight out from the place, where the stone grid
+/// holds the sill's stone no farther (`sill_edge`). A man at the place
+/// shoots and looks out through the gap from over its sill, leaning out
+/// to its outer edge (sim/soldier/fight.rs `bow_at`). On a drum's roof
+/// also the spot behind the merlon beside the gap where a man of the
+/// tower's garrison reloads in cover (`find_covers`); NaN on the walk and
+/// where the roof has none.
 #[derive(Clone, Copy, Debug)]
 pub struct Gap {
     pub at: Vec3,
     pub mouth: Vec2,
     pub face: Vec2,
     pub sill: f32,
+    pub outer: Vec2,
     pub cover: Vec3,
 }
 
@@ -2939,7 +2942,8 @@ fn find_gaps(fine: &mut FineGround, models: &crate::town_fill::Models, pieces: &
                 let mouth = at.xz() + out * e;
                 let spans = model.sub_at(local(mouth + out * 0.1));
                 let sill = spans.iter().filter(|sp| sp[1] < roof + GAP_OPEN).map(|sp| sp[1]).fold(roof, f32::max);
-                gaps.push(Gap { at, mouth, face: out, sill: base + sill, cover: Vec3::NAN });
+                let outer = sill_edge(fine, ground, mouth, out, base + sill);
+                gaps.push(Gap { at, mouth, face: out, sill: base + sill, outer, cover: Vec3::NAN });
             }
         }
         find_covers(fine, t, &mut gaps, &field, &|w: Vec2, h: f32| covers(local(w), h - base));
@@ -2988,10 +2992,44 @@ fn find_gaps(fine: &mut FineGround, models: &crate::town_fill::Models, pieces: &
         .map(|w| {
             let at = Vec2::new(w.x, w.place_z);
             let mouth = Vec2::new(w.x, w.mouth_z);
-            Gap { at: Vec3::new(at.x, ground(at) + WALK, at.y), mouth, face: Vec2::Y, sill: ground(mouth) + WALK + w.sill, cover: Vec3::NAN }
+            let sill = ground(mouth) + WALK + w.sill;
+            let outer = sill_edge(fine, ground, mouth, Vec2::Y, sill);
+            Gap { at: Vec3::new(at.x, ground(at) + WALK, at.y), mouth, face: Vec2::Y, sill, outer, cover: Vec3::NAN }
         })
         .collect();
-    bevy::log::info!("[terrain] the walk's battlement: {} gaps with a place", fine.walk_gaps.len());
+    let depth = |gaps: &mut dyn Iterator<Item = &Gap>| gaps.map(|g| g.outer.distance(g.mouth)).fold((f32::INFINITY, 0.0f32), |(a, b), d| (a.min(d), b.max(d)));
+    let (walk_lo, walk_hi) = depth(&mut fine.walk_gaps.iter());
+    let (roof_lo, roof_hi) = depth(&mut fine.towers.iter().flat_map(|t| t.gaps.iter()));
+    bevy::log::info!(
+        "[terrain] the walk's battlement: {} gaps with a place; sills {walk_lo:.2} to {walk_hi:.2} m deep on the walk, {roof_lo:.2} to {roof_hi:.2} m on the drums' roofs",
+        fine.walk_gaps.len()
+    );
+}
+
+/// The middle of a battlement's gap's sill's outer edge straight out from
+/// the middle of its inner edge `mouth` along `face`, as the stone grid
+/// holds the sill (`FineGround::column_at`, the stone the arrows and the
+/// sight lines read): out from `mouth` every sixty-fourth of a metre, the
+/// first point past the sill's stone, stone in the slice under the sill's
+/// top `sill` over the drawn ground `ground` at the point's cell's centre.
+/// The mouth itself where the grid holds no such stone within 2 m of it,
+/// the reach the mouth is looked for in (`find_gaps`).
+fn sill_edge(fine: &FineGround, ground: &impl Fn(Vec2) -> f32, mouth: Vec2, face: Vec2, sill: f32) -> Vec2 {
+    use crate::town_fill::{SLICE, SLICES};
+    const GRAIN: f32 = 1.0 / 64.0;
+    let stone = |q: Vec2| {
+        let Some(i) = fine.index(q.x, q.y) else { return false };
+        let k = ((sill - 0.5 * SLICE - ground(fine.cell_centre(i % fine.nx, i / fine.nx))) / SLICE).floor();
+        k >= 0.0 && (k as usize) < SLICES && fine.column_at(q.x, q.y) >> k as u32 & 1 == 1
+    };
+    let mut e = 0.0;
+    while e < 2.0 && !stone(mouth + face * e) {
+        e += GRAIN;
+    }
+    while e < 2.0 && stone(mouth + face * e) {
+        e += GRAIN;
+    }
+    if e < 2.0 { mouth + face * e } else { mouth }
 }
 
 /// The spot behind a merlon where a garrison man of a drum's gap reloads
