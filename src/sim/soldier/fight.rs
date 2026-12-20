@@ -428,8 +428,9 @@ fn draw(f: &Field, s: &mut Soldier, st: &Step, out: &mut ChunkOut, desired: &mut
 
 /// The loose: an arrow at the man he drew at, led for his block's drift,
 /// leaving the bow off the solved launch by the bow's miss for how much of
-/// the man he sees, and the reload.
-#[inline]
+/// the man he sees, and the reload. Out of line: it runs once an arrow,
+/// and `draw` runs every tick of every drawing man.
+#[inline(never)]
 fn loose(f: &Field, s: &mut Soldier, st: &Step, out: &mut ChunkOut, shot: &crate::sim::job::ShootAt) {
     use crate::unit_types::missile;
     let Field { terrain, pos_prev, team, group, kind, target_members, blocks, tick_seed, .. } = *f;
@@ -446,7 +447,14 @@ fn loose(f: &Field, s: &mut Soldier, st: &Step, out: &mut ChunkOut, shot: &crate
     // in only if every member died this tick. A man he does not see at all
     // he cannot aim at: he knows where the man's unit stands, not where its
     // men are, and shoots at a random point of the unit's block at its
-    // floor. Then a lead for the block's drift over the flight.
+    // floor; where no arc reaches that point (it lies in the stone the
+    // block stands against, or under the battlement below him), at the man
+    // he drew at, as his pick found an arc to him (`can_hit`). Then a lead
+    // for the block's drift over the flight. Whether he may shoot that man
+    // was settled when he picked him (`pick_quarry`: in a search, only a
+    // man he sees): the loose does not ask it again of what his regiment
+    // shoots at now, which can change in the draw's second and a half
+    // (sim/job.rs `bows_target`).
     let q = *s.quarry as usize;
     let man = if q < pos_prev.len() && team[q] != team[i] && f.death_snap[q] == 0 {
         Some(q)
@@ -459,16 +467,6 @@ fn loose(f: &Field, s: &mut Soldier, st: &Step, out: &mut ChunkOut, shot: &crate
     let toward = man.map_or(shot.c, |m| pos_prev[m].xz());
     let (from, eye, start) = bow_at(f, i, p, toward);
     let sees = man.map_or(0, |m| crate::arrows::seen(eye, feet_of(f, m), 2.0 * crate::unit_types::half_height(kind[m] as usize), start, terrain));
-    // In a search only men clear of his own side may be shot (sim/mod.rs
-    // `clear_members`); a spot he cannot see cannot be told clear, so he
-    // does not loose blind into a block in melee: he lowers the bow and
-    // draws at another man.
-    if sees == 0 && shot.search {
-        *s.quarry = u32::MAX;
-        *s.swing = crate::units::SWING_RECOVER;
-        *s.swing_t = missile::CANCEL_TICKS;
-        return;
-    }
     let unit_block = man.filter(|_| sees == 0).and_then(|m| blocks[team[m] as usize].iter().find(|b| b.group == group[m]));
     let (base, floor) = match (man, unit_block) {
         (Some(m), _) if sees > 0 => (pos_prev[m].xz(), None),
@@ -485,29 +483,33 @@ fn loose(f: &Field, s: &mut Soldier, st: &Step, out: &mut ChunkOut, shot: &crate
         .filter(|&m| group[m] as usize != shot.t)
         .and_then(|m| f.other_blocks[group[i] as usize].iter().find(|b| b.0 == group[m]))
         .map_or(shot.vel, |b| b.1);
-    let aim = base + drift * (base.distance(p) / 30.0);
     // The bow leaves above the body-hit band (arrows.rs): a shaft leaving
     // at head height is inside its own shooter's hit cylinder at
     // flight-time zero and kills him.
     let from_floor = own_floor(f, i, p);
-    // The floor under the point aimed at: the man's own where he is seen,
-    // read at his feet, so a man on a roof or in a room is aimed at where
-    // he stands; the unit's where he is not.
-    let to_floor = match (man, floor) {
-        (_, Some(fl)) => fl,
-        (Some(m), None) => terrain.floor_at(aim.x, aim.y, feet_of(f, m).y),
-        (None, None) => terrain.height_at(aim.x, aim.y),
-    };
-    let to = Vec3::new(aim.x, to_floor + crate::arrows::AIM_HEIGHT * crate::unit_types::tallest(), aim.y);
-    // No arc reaches the man without striking the ground, the wall or its
-    // battlements first: he lowers the bow and draws at another man.
     // The bow's miss for how much of the man he sees: no shot whose
     // typical miss would end in the stone he stands on
     // (`arrows::solve_shot`).
     let err = missile::AIM_ERR * missile::SIGHT_ERR[sees as usize];
-    let Some((vel, lob)) =
+    // The launch at the point `base`, led for the drift. The floor under
+    // the point aimed at: the man's own where it is a man's point, read at
+    // his feet, so a man on a roof or in a room is aimed at where he
+    // stands; the unit's (`floor`) where it is a point of his unit's block.
+    let launch = |base: Vec2, floor: Option<f32>| {
+        let aim = base + drift * (base.distance(p) / 30.0);
+        let to_floor = match (man, floor) {
+            (_, Some(fl)) => fl,
+            (Some(m), None) => terrain.floor_at(aim.x, aim.y, feet_of(f, m).y),
+            (None, None) => terrain.height_at(aim.x, aim.y),
+        };
+        let to = Vec3::new(aim.x, to_floor + crate::arrows::AIM_HEIGHT * crate::unit_types::tallest(), aim.y);
         crate::arrows::solve_shot(from, from_floor, to, to_floor, start, err * missile::MISS_SD, &blocks[team[i] as usize], terrain)
-    else {
+    };
+    let solved = launch(base, floor).or_else(|| man.filter(|_| unit_block.is_some()).and_then(|m| launch(pos_prev[m].xz(), None)));
+    // No arc reaches the man without striking the ground, the wall or its
+    // battlements first (he or his man moved in the draw): he lowers the
+    // bow and draws at another man.
+    let Some((vel, lob)) = solved else {
         *s.quarry = u32::MAX;
         *s.swing = crate::units::SWING_RECOVER;
         *s.swing_t = crate::unit_types::missile::CANCEL_TICKS;
