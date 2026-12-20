@@ -52,6 +52,19 @@ pub mod missile {
     /// Launch speed band the arc solver may use (verbatim `velocity 20 48`).
     pub const SPEED_MIN: f32 = 20.0;
     pub const SPEED_MAX: f32 = 48.0;
+    /// The launch's elevation band the arc solver may use, in degrees over
+    /// the flat: no shot is loosed steeper than 45 degrees down (a man on a
+    /// wall cannot bend his draw over its foot) or 80 up (a lob near
+    /// straight up has no aim left in it).
+    pub const ELEVATION_MIN: f32 = -45.0;
+    pub const ELEVATION_MAX: f32 = 80.0;
+
+    /// Whether a launch whose slope (rise over run) is `tan` lies in the
+    /// elevation band (`ELEVATION_MIN`, `ELEVATION_MAX`).
+    #[inline]
+    pub fn elevation_ok(tan: f32) -> bool {
+        tan >= ELEVATION_MIN.to_radians().tan() && tan <= ELEVATION_MAX.to_radians().tan()
+    }
     /// M2TW solves arcs in SI units; arrows fall at real gravity.
     pub const GRAVITY: f32 = 9.81;
     /// The bow's miss, for a man the archer sees whole: the shaft leaves

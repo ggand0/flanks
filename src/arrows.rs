@@ -300,14 +300,15 @@ pub struct LoftBlock {
 }
 
 /// Solve a launch velocity from `from` to `to`: a speed in the 20..48 m/s
-/// band and an arc that fits. The flat
-/// low-root solution at full draw when the path clears every friendly
-/// block and the ground en route; otherwise the slowest lofted arc that
-/// reaches, a high lob just over the crowd (the loft over friendlies;
-/// the ~65 degree max angle emerges from the speed floor), when that arc
-/// clears the ground; otherwise None: no arc reaches the man without
-/// striking the ground, a wall, its parapet or its merlons first, and
-/// the archer does not loose at him. `blocks` are the shooter's side's
+/// band and an arc that fits, launched between 45 degrees down and 80 up
+/// (`missile::elevation_ok`). The flat
+/// low-root solution at full draw when it lies in that band and the path
+/// clears every friendly block and the ground en route; otherwise the
+/// slowest lofted arc that reaches, a high lob just over the crowd (the
+/// loft over friendlies), when it lies in the band and clears the ground;
+/// otherwise None: no arc in the band reaches the man without striking the
+/// ground, a wall, its parapet or its merlons first, and the archer does
+/// not loose at him. `blocks` are the shooter's side's
 /// regiments (`LoftBlock`): the flat arc lofts over a block it passes over
 /// low enough to strike a man of it (`flat_clears`), so a one-rank line
 /// shooting out over nothing of its own shoots flat. `from_floor` is the
@@ -345,7 +346,7 @@ pub fn solve_shot(
     let mut tan = f32::MAX;
     if !lofted {
         tan = (vv - disc.sqrt()) / (g * d);
-        lofted = !flat_clears(from, dir, d, blocks, |s| arc_y(s, tan, vv), terrain);
+        lofted = !missile::elevation_ok(tan) || !flat_clears(from, dir, d, blocks, |s| arc_y(s, tan, vv), terrain);
     }
     // Ground RISING above the shooter's feet blocks the flat shot where
     // the arc passes under a head standing on it: firing up a slope, the
@@ -369,7 +370,10 @@ pub fn solve_shot(
         vv = (vmin2 * 1.15).clamp(missile::SPEED_MIN * missile::SPEED_MIN, missile::SPEED_MAX * missile::SPEED_MAX);
         let disc = vv * vv - g * (g * d * d + 2.0 * dy * vv);
         tan = (vv + disc.max(0.0).sqrt()) / (g * d);
-        if !arc_clears(&line, |s| arc_y(s, tan, vv), apex(tan, vv), terrain, false) || !miss_clears(&line, tan, vv, spread, terrain) {
+        if !missile::elevation_ok(tan)
+            || !arc_clears(&line, |s| arc_y(s, tan, vv), apex(tan, vv), terrain, false)
+            || !miss_clears(&line, tan, vv, spread, terrain)
+        {
             return None;
         }
     }
@@ -1400,6 +1404,28 @@ mod tests {
         assert!(arc(50.0) > block.floor + tallest + 1.3);
         let shot = solve_launch(from, h(a), to, h(b), start, &[block], &terrain).expect("a shot");
         assert!(climb(shot) > 0.7, "the shot over the block is lofted: {}", climb(shot));
+    }
+
+    /// A man of the walk's front rank shooting down at the wall's foot: at a
+    /// man 3 m out from the face no shot lies between 45 degrees down and 80
+    /// up (the straight one is steeper than 45 down, the lob steeper than
+    /// 80 up), so he has none; at a man 30 m out he has one, in the band.
+    #[test]
+    fn no_shot_is_launched_outside_the_elevation_band() {
+        let terrain = build_terrain(MapKind::WallDebug);
+        let tallest = crate::unit_types::tallest();
+        let (x, z) = (-130.0, WALL_Z + 2.55);
+        let floor = terrain.height_at(x, z);
+        let from = Vec3::new(x, floor + tallest + LAUNCH_OVER_HEAD, z);
+        let shot = |out: f32| {
+            let at = Vec2::new(x, WALL_Z + 4.0 + out);
+            let g = terrain.height_at(at.x, at.y);
+            solve_launch(from, floor, Vec3::new(at.x, g + AIM_HEIGHT * tallest, at.y), g, FINE, &[], &terrain)
+        };
+        assert!(shot(3.0).is_none(), "a shot 3 m out: {:?}", shot(3.0));
+        let far = shot(30.0).expect("a shot 30 m out");
+        let e = far.y.atan2(far.xz().length()).to_degrees();
+        assert!((missile::ELEVATION_MIN..=missile::ELEVATION_MAX).contains(&e), "elevation {e}");
     }
 
     /// Archers four ranks deep on the walk shooting down at a man 30 m out
