@@ -807,7 +807,7 @@ fn give_way(f: &Field, i: usize, p: Vec2, feet: f32, nav: &crate::nav::NavGrid, 
         if !at_mouth && (oa.2 - h) * if up { 1.0 } else { -1.0 } <= 0.0 && d.dot(dir) <= 0.0 {
             return;
         }
-        // Going the other way, as his place says.
+        // Going the other way, as his place gives it.
         if roof_place(j) == up {
             return;
         }

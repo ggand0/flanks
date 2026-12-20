@@ -1405,8 +1405,8 @@ mod tests {
     /// walk, up a stair; also with the route planned along the walk from a
     /// regiment standing on it. Every start a man stands clear on, from a
     /// grid about five regiment centres, to nine places along the walk,
-    /// and the starts of every run that once failed: the gate's inner
-    /// foot, drum 10's east door, and the others.
+    /// and extra starts: the gate's inner foot, drum 10's east door and
+    /// others.
     #[test]
     fn a_lone_man_on_the_town_side_never_walks_a_cycle_and_reaches_the_walk() {
         use crate::town_layout::WALL_Z;

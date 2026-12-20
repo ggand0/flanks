@@ -2020,16 +2020,6 @@ mod tests {
         assert!(g.clearance_at(cross) >= 12.0, "wide: crossed at {cross}");
     }
 
-    /// The maps with the wall: the plain, the plaza, the plateau behind the
-    /// wall and the wall walk are one region (the town's streets too, on
-    /// the walled town), the walk reached through the stairs, the towers
-    /// and the gatehouse's drums crossed by their ways from door to door;
-    /// the drum roofs and the house roofs are cut off; the gate is closed,
-    /// so the way from the plain to the plaza goes around an open end of
-    /// the wall. The lanes are as wide as the module docs of town_layout.rs
-    /// work out: 6 m on the walk and over the gatehouse's bridge, 2 m up a
-    /// stair. Wall Debug has no houses, so its house roof check has nothing
-    /// to check.
     /// A regiment attacking men who stand on the walk on both sides of a
     /// drum, their centroid in the drum: the route from the plain outside
     /// ends on the walk beside the drum, not on the ground at the drum's
@@ -2051,6 +2041,16 @@ mod tests {
         assert!(!g.on_floor(foot, Some(walk)), "with no floor the route ends at {foot}, on the walk");
     }
 
+    /// The maps with the wall: the plain, the plaza, the plateau behind the
+    /// wall and the wall walk are one region (the town's streets too, on
+    /// the walled town), the walk reached through the stairs, the towers
+    /// and the gatehouse's drums crossed by their ways from door to door;
+    /// the drum roofs and the house roofs are cut off; the gate is closed,
+    /// so the way from the plain to the plaza goes around an open end of
+    /// the wall. The lanes are as wide as the module docs of town_layout.rs
+    /// work out: 6 m on the walk and over the gatehouse's bridge, 2 m up a
+    /// stair. Wall Debug has no houses, so its house roof check has nothing
+    /// to check.
     #[test]
     fn the_walled_town_walk_is_reached_by_its_stairs_and_its_gate_is_closed() {
         use crate::town_layout::{pieces, spots, Kind, STAIRS_X, TOWERS_X, WALL_Z};

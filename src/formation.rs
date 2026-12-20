@@ -1357,7 +1357,7 @@ fn fill_lane_slots(mut units: ResMut<Units>, mut groups: ResMut<Groups>, terrain
                     }
                 } else {
                     // Too few free spots to lay it again: spots at another
-                    // spacing no longer serve, and its own stay its own.
+                    // spacing do not serve, and its own stay its own.
                     let gd = &mut groups.list[g];
                     if respace {
                         gd.walk = None;
@@ -1528,8 +1528,8 @@ fn fill_lane_slots(mut units: ResMut<Units>, mut groups: ResMut<Groups>, terrain
 /// point. A man inside one of the drums `towers` walking to the side of
 /// it his place is on keeps his place when the order would give him one
 /// on the other side, and the others are dealt round it: a hall is no
-/// walk, and men passing him in it both ways moved his rank across the
-/// boundary between the two sides with each passing, so he was turned
+/// walk, and men passing him in it both ways would move his rank across
+/// the boundary between the two sides with each passing and turn him
 /// round again and again. A man walking the other way, or standing, is
 /// dealt as anyone (the men carried past their places into a hall take
 /// the places beyond it, and the men behind the nearer ones). Whether any

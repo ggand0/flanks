@@ -60,8 +60,6 @@ pub mod missile {
     /// sim/soldier/fight.rs `loose`), so the miss grows with the distance.
     /// The elevation errs in the same way by `ELEVATION_ERR` times this,
     /// and the speed by `SPEED_ERR` times this as a share of the speed.
-    /// Set so the archery scene's men struck and killed stay within a few
-    /// percent of what the old fixed landing scatter gave.
     pub const AIM_ERR: f32 = 0.016;
     pub const ELEVATION_ERR: f32 = 1.0;
     pub const SPEED_ERR: f32 = 0.5;

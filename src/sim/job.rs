@@ -1304,7 +1304,7 @@ pub(crate) fn end_skirmish(gd: &mut GroupData) {
 /// within a standing man's height of the walk's height (`levels_apart`),
 /// so the walk, a tower's passage, the gatehouse's top and the last
 /// metres of a stair count, and the ground, a house or a drum's roof do
-/// not. The men's feet say where the regiment stands: its centroid may
+/// not. The men's feet give where the regiment stands: its centroid may
 /// lie in a drum it stands on both sides of, over the drum's roof, or out
 /// over the ground beside a curve of the walk. A regiment strung out up a
 /// stair counts once the mean of its men's feet is near the top. One

@@ -17,7 +17,7 @@
 //! against the battlement elsewhere (behind a merlon), the row behind, and
 //! the others. With `FL_LOG_ARROWS=1` every arrow's loose (its man and
 //! whether it was the lob) and end, and with `FL_LOG_STRIKES=1` every
-//! strike with its arrow: a script reads the shares per row from these.
+//! strike with its arrow.
 
 use bevy::math::Vec3Swizzles;
 use bevy::prelude::*;

@@ -1026,7 +1026,7 @@ pub fn no_room_why(groups: &Groups, terrain: &Terrain, selected: &[usize], a: Ve
     notes.join("; ")
 }
 
-/// `lane_layout`, its first regiment laid as `from` says, with the reason
+/// `lane_layout`, its first regiment laid as `from` gives, with the reason
 /// each regiment it leaves without a placement got none in `notes`.
 fn lane_layout_noted(groups: &Groups, lane: &Lane, picked: &[usize], a: Vec2, b: Vec2, from: LaneFrom, notes: &mut Vec<String>) -> Vec<LinePlacement> {
     use crate::town_layout::lane_u;
@@ -2317,7 +2317,7 @@ mod tests {
         Groups { list: sizes.iter().map(|&n| archers(n, behind)).collect() }
     }
 
-    /// Gota's first unit: 500 archers dragged 184 files wide from the
+    /// The first unit: 500 archers dragged 184 files wide from the
     /// walk's west end, three ranks of 184, 184 and 132; and its stretch.
     fn thin_first(groups: &mut Groups, lane: &Lane) -> (f32, f32) {
         let pitch = crate::formation::lane_pitch(crate::formation::FormSpacing::Normal, crate::unit_types::KIND_ARCHER).x;
@@ -2342,7 +2342,7 @@ mod tests {
         out
     }
 
-    /// Gota's case: a thin 500, three ranks 184 files wide, leaves the
+    /// A thin 500, three ranks 184 files wide, leaves the
     /// walk 530 free spots; a second 500 dragged or clicked anywhere over
     /// it or past it takes 500 of them. Not one spot of the first changes,
     /// and no two spots of the two stand nearer than two bodies. The same
@@ -2425,8 +2425,8 @@ mod tests {
     }
 
     /// The drags of 500 archers onto an empty walk this test gives, and
-    /// the files and a hash of the spots each gave before the free spots
-    /// (commit 6bb5c32): the same block to the spot.
+    /// the files and a hash of the spots each lays: the same block to the
+    /// spot.
     #[test]
     fn drags_onto_an_empty_walk_lay_the_block_they_laid_before() {
         const BEFORE: [(u32, u64); 20] = [
@@ -2457,8 +2457,7 @@ mod tests {
     }
 
     /// A unit clicked again on itself keeps its spots: a full block laid
-    /// by a click, and the second of Gota's case standing behind the thin
-    /// first.
+    /// by a click, and the second 500 standing behind the thin first.
     #[test]
     fn a_unit_clicked_at_its_own_middle_keeps_its_spots() {
         let lane = walk();
