@@ -571,6 +571,10 @@ pub(super) fn look_around(f: &Field, s: &mut Soldier, st: &mut Step) {
     // his elbow room (`elbow_room`); for everyone else, and for his sides
     // and mark, within SEP_RADIUS.
     let way_r = if st.fight.joining && !elbow_room() { ready_body() + JOIN_ROOM } else { SEP_RADIUS };
+    // The way to the fight with no melee on his regiment's clock: the way
+    // his regiment faces, or his wish for a regiment with no facing
+    // (`join_touch`, `join_way`).
+    let toward_fight = if f.form_face[gi] == Vec2::ZERO { desired.normalize_or_zero() } else { f.form_face[gi] };
     if (i as u32).wrapping_add(tick).is_multiple_of(LOOK_TICKS) {
         let mut seen = 0u16;
         if look_lanes || watch_go || slot_on {
@@ -600,7 +604,12 @@ pub(super) fn look_around(f: &Field, s: &mut Soldier, st: &mut Step) {
         // comrade who has left his rank and stands, leaves his rank too
         // (`join_touch`): he sees that comrade go and has him in his way.
         // Stopped means his own speed is under a step's pace (STEP_PACE):
-        // a soldier still running does not leave his rank.
+        // a soldier still running does not leave his rank. Only a soldier
+        // whose place lies the way his regiment faces walks on to the
+        // fight: one walking back to a place behind him, against that way,
+        // has the comrades who stop him between him and his place, not
+        // between him and a fight. The comrade he sees go stands between him
+        // and the fight.
         if join_touch()
             && st.fight.may_leave
             && !committed
@@ -611,9 +620,21 @@ pub(super) fn look_around(f: &Field, s: &mut Soldier, st: &mut Step) {
             && desired.length_squared() > 0.25
             && st.scan.crowd_still > 0.0
             && s.vel.xz().length_squared() < STEP_PACE * STEP_PACE
-            && touched(f, i, st, desired.normalize_or_zero())
+            && desired.dot(toward_fight) > 0.0
+            && touched(f, i, st, toward_fight)
         {
             seen |= SIGHT_GO | SIGHT_WAY | SIGHT_AHEAD;
+        }
+        // Out of his rank with no melee on his regiment's clock, he stays
+        // out (`decide_to_join`) while a comrade out of his rank stands
+        // ahead of him between him and the fight, as the comrade who took
+        // him out did (`out_ahead`). A comrade in his rank, at his place or
+        // walking back to it, shows him no fight to walk on to.
+        if join_touch() && committed && !in_melee && !dying && !routed {
+            seen &= !(SIGHT_WAY | SIGHT_AHEAD);
+            if best_idx == u32::MAX {
+                seen |= out_ahead(f, i, st, toward_fight, way_r);
+            }
         }
         *s.sight = (*s.sight
             & (SIGHT_GO_FAR | SIGHT_FOE | SIGHT_KNIFE_COUNT | SIGHT_KNIFE))
@@ -635,8 +656,36 @@ pub(super) fn look_around(f: &Field, s: &mut Soldier, st: &mut Step) {
     st.sight.slot_blocked = slot_blocked;
 }
 
+/// The sight bits of a living comrade out of his rank ahead of him within
+/// his scan, within 45 degrees of the way `dir` to the fight and not walking
+/// on that way faster than half a metre a second (`SIGHT_AHEAD`), and of one
+/// of them within `way_r` (`SIGHT_WAY`): the comrade whose touch took him
+/// out of his rank (`touched`) is one of them while he stands there.
+#[inline(never)]
+fn out_ahead(f: &Field, i: usize, st: &Step, dir: Vec2, way_r: f32) -> u16 {
+    let p = st.p;
+    let my_team_bit = st.scan.my_team_bit;
+    let (mut ahead, mut way) = (false, false);
+    f.grid.for_each_candidate_vel(p, st.scan.scan_r, |o, ov| {
+        if o.idx as usize == i
+            || (o.meta & crate::spatial::META_TEAM) != my_team_bit
+            || (o.meta & crate::spatial::META_DYING) != 0
+            || !f.out_form[o.idx as usize]
+        {
+            return;
+        }
+        let to = o.xz() - p;
+        let d2 = to.length_squared();
+        if to.dot(dir) > 0.707 * d2.sqrt() && ov.dot(dir) <= 0.5 {
+            ahead = true;
+            way |= d2 < way_r * way_r;
+        }
+    });
+    (way as u16 * SIGHT_WAY) | (ahead as u16 * SIGHT_AHEAD)
+}
+
 /// Whether a living comrade out of his rank and standing is within
-/// SEP_RADIUS of him, within 45 degrees of his wish `wish_dir`
+/// SEP_RADIUS of him, within 45 degrees of the way `wish_dir` to the fight
 /// (`join_touch`). `look_around` asks it only of a soldier the bodies have
 /// stopped: his own speed under a step's pace.
 #[inline(never)]

@@ -277,10 +277,11 @@ pub(super) fn decide_to_join(f: &Field, s: &mut Soldier, st: &mut Step) {
         let look = look_radius(f.engage_near, engaged[gi], st);
         let sees = best_idx != u32::MAX
             || (memo_valid && memo_d2 < (look + 1.0) * (look + 1.0));
-        // While a comrade stands in his way or ahead of him he stays out
-        // (`join_touch`), and so he does, when the battle's set-up turns on
-        // "Auto-engage nearby units", while he sees a comrade of his
-        // regiment going (`look_around`).
+        // While a comrade out of his rank stands ahead of him between him
+        // and the fight he stays out (`join_touch`, `look_around`), and so
+        // he does, when the battle's set-up turns on "Auto-engage nearby
+        // units", while he sees a comrade of his regiment going
+        // (`look_around`).
         let held = (join_touch() && *s.sight & (SIGHT_WAY | SIGHT_AHEAD) != 0)
             || (f.engage_near && *s.sight & (SIGHT_GO | SIGHT_GO_FAR) != 0);
         if !sees && !held {
