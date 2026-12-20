@@ -3,7 +3,8 @@
 //! 30 Hz flight under gravity, and damage applied to whatever body the
 //! shaft actually crosses. No hit rolls at fire time, no accuracy auras:
 //! friendly fire, the high-ground range bonus, and shield facing all
-//! emerge from the flight itself, as they do in M2TW.
+//! emerge from the flight itself, as they do in M2TW. The one exception:
+//! a shaft passes through the men of its own regiment (`update_arrows`).
 //!
 //! Ordering contract: `update_arrows` runs after `step_sim` (fresh grid,
 //! index-stable columns, spawn buffers filled) and before
@@ -809,11 +810,20 @@ fn update_arrows(
         let mid = (a + b) * 0.5;
         let r_query = ab.length() * 0.5 + HIT_RADIUS + 0.4;
         let mut best: Option<(f32, usize)> = None;
+        // The men of the shooter's own regiment are not struck: they stand
+        // where their own volley leaves and falls, and a regiment that shot
+        // its own ranks would answer every volley with its own dead. Men of
+        // every other regiment, friend or foe, are struck as the shaft
+        // crosses them.
+        let own = arrows.group[i];
         grid.for_each_candidate(mid, r_query, |o| {
             if (o.meta & crate::spatial::META_DYING) != 0 {
                 return;
             }
             let u = o.idx as usize;
+            if units.group[u] == own {
+                return;
+            }
             let t = ((o.xz() - a).dot(ab) / len2).clamp(0.0, 1.0);
             // A man behind the stone the shaft strikes first is not hit.
             if wall_t.is_some_and(|w| t > w) {
@@ -930,7 +940,8 @@ fn update_arrows(
     // M2TW missile resolution is armour everywhere (no AP on plain
     // arrows), shield front + LEFT only, and NO defence skill — a
     // falling shaft cannot be parried. Friendly fire is real: no team
-    // check anywhere (M2TW-evidenced), though a friendly kill is not a
+    // check anywhere (M2TW-evidenced; only the shooter's own regiment is
+    // passed over in the sweep above), though a friendly kill is not a
     // "winning exchange" for the shooter's morale.
     let combat_scale = scale.0;
     for h in hits {
