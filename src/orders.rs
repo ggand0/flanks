@@ -537,7 +537,13 @@ impl Groups {
     /// whose centroid lies in the same corridor; nearest = the smallest
     /// distance along the line to its outline, `outline_entry`). The goal
     /// is on the line, `g`'s own half depth (`formation::front_offset`)
-    /// short of the contact point, so `g`'s front rank stands on it.
+    /// short of the contact point, so `g`'s front rank stands on it. An
+    /// outline that lies at `g`'s front rank or behind it along the line
+    /// (an enemy beside a wide block, whose nearest corner stands level
+    /// with the block or behind it, or a target the block stands in) is
+    /// one the front rank has reached: the contact point is the middle of
+    /// the front rank and the goal `g`'s centroid, so an attack never sends
+    /// its regiment back from its target.
     pub(crate) fn outline_contact(&self, g: usize, t: usize) -> Option<(Vec2, Vec2, bool)> {
         let gd = &self.list[g];
         let td = &self.list[t];
@@ -564,7 +570,9 @@ impl Groups {
                 edge = edge.min(outline_entry(hd, a, d));
             }
         }
-        Some((a + d * (edge - crate::formation::front_offset(gd)), a + d * edge, friend))
+        let front = crate::formation::front_offset(gd);
+        let edge = edge.max(front);
+        Some((a + d * (edge - front), a + d * edge, friend))
     }
 }
 
@@ -2553,5 +2561,38 @@ mod tests {
         assert!(lane_order(&mut groups, &lane, 1, 1.0, 1.0));
         let next = spots_of(&groups.list[1]);
         assert!(apart(&taken.iter().chain(&next).copied().collect::<Vec<_>>()));
+    }
+
+    /// A wide line ordered to attack along the front, a friend between it
+    /// and its target and an enemy block beside the line whose outline
+    /// reaches back past the line's front rank: the front rank has reached
+    /// that outline, so the goal is the line's own centroid, never a point
+    /// behind it. With that enemy gone the goal is the target's outline.
+    #[test]
+    fn an_attack_never_sends_its_regiment_back_from_its_target() {
+        let normal = crate::formation::FormSpacing::Normal;
+        let mut line = regiment(crate::unit_types::KIND_SPEAR, 500, Vec2::ZERO, normal);
+        line.files = 71;
+        line.facing = crate::formation::facing_of(Vec2::X);
+        let friend = regiment(crate::unit_types::KIND_SPEAR, 500, Vec2::new(15.0, -5.0), normal);
+        let mut target = regiment(crate::unit_types::KIND_SPEAR, 500, Vec2::new(30.0, 0.0), normal);
+        target.team = 1;
+        // Its files run along the line to the target, its nearest corner
+        // about 14 m behind the line's centroid.
+        let mut beside = regiment(crate::unit_types::KIND_SPEAR, 500, Vec2::new(3.0, 30.0), normal);
+        beside.team = 1;
+        beside.files = 34;
+        beside.facing = crate::formation::facing_of(Vec2::Y);
+        let mut groups = Groups { list: vec![line, friend, target, beside] };
+        let (goal, point, between) = groups.outline_contact(0, 2).expect("the centroids differ");
+        assert!(between, "the friend stands between");
+        assert!(crate::orders::outline_entry(&groups.list[3], Vec2::ZERO, Vec2::X) < 0.0, "the enemy beside reaches back past the line");
+        assert!(goal.distance(Vec2::ZERO) < 1e-4, "the goal {goal} is the line's own centroid");
+        let front = crate::formation::front_offset(&groups.list[0]);
+        assert!((point.x - front).abs() < 1e-4, "the contact point {point} is the middle of the front rank");
+        groups.list[3].count = 0;
+        let (goal, point, _) = groups.outline_contact(0, 2).expect("the centroids differ");
+        let entry = crate::orders::outline_entry(&groups.list[2], Vec2::ZERO, Vec2::X);
+        assert!((point.x - entry).abs() < 1e-4 && (goal.x - (entry - front)).abs() < 1e-4, "the goal {goal} lies on the target's outline");
     }
 }
