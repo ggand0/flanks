@@ -661,25 +661,32 @@ pub(super) fn look_around(f: &Field, s: &mut Soldier, st: &mut Step) {
 /// on that way faster than half a metre a second (`SIGHT_AHEAD`), and of one
 /// of them within `way_r` (`SIGHT_WAY`): the comrade whose touch took him
 /// out of his rank (`touched`) is one of them while he stands there.
+/// The look stops at the first such comrade within `way_r`, skips a man
+/// beyond `way_r` once one ahead is found, and reads a comrade's rank
+/// (`out_form`) only for a man in that cone.
 #[inline(never)]
 fn out_ahead(f: &Field, i: usize, st: &Step, dir: Vec2, way_r: f32) -> u16 {
     let p = st.p;
     let my_team_bit = st.scan.my_team_bit;
-    let (mut ahead, mut way) = (false, false);
-    f.grid.for_each_candidate_vel(p, st.scan.scan_r, |o, ov| {
+    let way_r2 = way_r * way_r;
+    let mut ahead = false;
+    let way = f.grid.any_candidate_vel(p, st.scan.scan_r, |o, ov| {
         if o.idx as usize == i
             || (o.meta & crate::spatial::META_TEAM) != my_team_bit
             || (o.meta & crate::spatial::META_DYING) != 0
-            || !f.out_form[o.idx as usize]
         {
-            return;
+            return false;
         }
         let to = o.xz() - p;
         let d2 = to.length_squared();
-        if to.dot(dir) > 0.707 * d2.sqrt() && ov.dot(dir) <= 0.5 {
-            ahead = true;
-            way |= d2 < way_r * way_r;
+        if ahead && d2 >= way_r2 {
+            return false;
         }
+        if to.dot(dir) > 0.707 * d2.sqrt() && ov.dot(dir) <= 0.5 && f.out_form[o.idx as usize] {
+            ahead = true;
+            return d2 < way_r2;
+        }
+        false
     });
     (way as u16 * SIGHT_WAY) | (ahead as u16 * SIGHT_AHEAD)
 }
