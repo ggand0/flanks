@@ -125,7 +125,7 @@ pub(super) const CHARGE_SPEED_FRAC: f32 = 0.6;
 /// his regiment's melee, or, with that option on, standing at his place,
 /// notices a comrade of his regiment going to the fight within 6 m. An
 /// archer of a regiment on the wall with his bow in hand does neither.
-#[inline]
+#[inline(always)]
 pub(super) fn acquire(f: &Field, s: &mut Soldier, st: &mut Step) {
     let Field { grid, press, engaged, focus, tick_seed, paths, wall_archers, .. } = *f;
     let i = s.i;
@@ -256,7 +256,7 @@ pub(super) fn acquire(f: &Field, s: &mut Soldier, st: &mut Step) {
 /// enemy within his look (`look_radius`) or his regiment's melee runs. A
 /// man walking to the fight keeps the wish `drive` gave him until an
 /// enemy is in his reach.
-#[inline]
+#[inline(always)]
 pub(super) fn decide_to_join(f: &Field, s: &mut Soldier, st: &mut Step) {
     let Field { melee_ticks, engaged, tick, .. } = *f;
     let i = s.i;
@@ -361,7 +361,7 @@ pub(super) fn decide_to_join(f: &Field, s: &mut Soldier, st: &mut Step) {
 /// its strike (a damage event, resolved by the serial apply), the recovery,
 /// and a ready man's choice of target in his forward half-plane.
 #[inline]
-pub(super) fn swing(f: &Field, s: &mut Soldier, st: &mut Step, out: &mut ChunkOut) {
+pub(super) fn swing<const W: bool>(f: &Field, s: &mut Soldier, st: &mut Step, out: &mut ChunkOut) {
     let params = &TYPES[st.my_kind];
     let mut desired = st.desired;
     // Swing state machine. All writes are to this unit's own row; damage goes
@@ -378,9 +378,12 @@ pub(super) fn swing(f: &Field, s: &mut Soldier, st: &mut Step, out: &mut ChunkOu
             crate::units::SWING_DEFEND => face_target = defend(f, s, st, out, &mut desired),
             crate::units::SWING_RECOVER => {
                 recover(s);
-                step_out_of_cover(f, s, st);
+                // Only a map with the wall has cover behind a gap.
+                if W {
+                    step_out_of_cover(f, s, st);
+                }
             }
-            _ => start_a_swing(f, s, st, out),
+            _ => start_a_swing::<W>(f, s, st, out),
         }
         // A reloading archer contacted in melee drops the reload: he defends
         // at knife tempo instead of standing through the 8 s bow cycle.
@@ -619,7 +622,7 @@ fn slit_held(terrain: &crate::terrain::Terrain, place: Vec3, p: Vec2, feet: f32)
 
 /// A wind-up and its strike: feet planted, eyes on the target, and on the
 /// last tick the blow as a damage event. Returns where he looks.
-#[inline]
+#[inline(always)]
 fn wind_up(f: &Field, s: &mut Soldier, st: &Step, out: &mut ChunkOut, desired: &mut Vec2) -> Option<Vec2> {
     let Field { pos_prev, group, broken, tick_seed, .. } = *f;
     let i = s.i;
@@ -676,7 +679,7 @@ fn wind_up(f: &Field, s: &mut Soldier, st: &Step, out: &mut ChunkOut, desired: &
 
 /// Answering a swing he saw coming, and the counter of a parry that
 /// stopped the blow. Returns where he looks.
-#[inline]
+#[inline(always)]
 fn defend(f: &Field, s: &mut Soldier, st: &Step, out: &mut ChunkOut, desired: &mut Vec2) -> Option<Vec2> {
     let Field { pos_prev, tick_seed, .. } = *f;
     let i = s.i;
@@ -756,7 +759,7 @@ fn recover(s: &mut Soldier) {
 /// A ready man: a swing at the enemy in reach he faces, or an archer's
 /// draw at a man of the block his regiment shoots at.
 #[inline]
-fn start_a_swing(f: &Field, s: &mut Soldier, st: &Step, out: &mut ChunkOut) {
+fn start_a_swing<const W: bool>(f: &Field, s: &mut Soldier, st: &Step, out: &mut ChunkOut) {
     let Field { pos_prev, speed, shoot_at, tick_seed, .. } = *f;
     let i = s.i;
     let params = &TYPES[st.my_kind];
@@ -845,7 +848,7 @@ fn start_a_swing(f: &Field, s: &mut Soldier, st: &Step, out: &mut ChunkOut) {
         && s.vel.xz().length_squared() < 4.0
         && st.desired.length_squared() < 4.0
         && let Some(shot) = &shoot_at[gi]
-        && let Some(q) = archer_pick(f, s, st, shot)
+        && let Some(q) = archer_pick::<W>(f, s, st, shot)
     {
         // Nock and draw at his man (foot archers shoot standing
         // only; the speed test keeps a marching or skirmishing
@@ -877,8 +880,13 @@ fn start_a_swing(f: &Field, s: &mut Soldier, st: &Step, out: &mut ChunkOut) {
 /// draws at nobody, and steps to the gap when the look from it finds a man
 /// (`step_to_gap`).
 #[inline]
-fn archer_pick(f: &Field, s: &mut Soldier, st: &Step, shot: &crate::sim::job::ShootAt) -> Option<u32> {
+fn archer_pick<const W: bool>(f: &Field, s: &mut Soldier, st: &Step, shot: &crate::sim::job::ShootAt) -> Option<u32> {
     let (i, p, gi) = (s.i, st.p, st.gi);
+    // With no wall there is no gap to step to and no cover behind one, and
+    // nobody holds a gap's spot (`bay_for`).
+    if !W {
+        return pick_quarry(f, s, p, gi, shot).map(|(q, _)| q);
+    }
     let bay = *s.bay;
     if bay.x == f32::INFINITY {
         return pick_quarry(f, s, p, gi, shot).map(|(q, _)| q);
@@ -1384,7 +1392,7 @@ fn sight(f: &Field, i: usize, p: Vec2, m: usize) -> u8 {
 /// A waiting man's sidestep: in some one-second windows he steps toward
 /// whichever side is open, at the shuffle's pace, and in the others he
 /// stands.
-#[inline]
+#[inline(always)]
 fn sidestep(i: usize, tick: u32, left_blocked: bool, right_blocked: bool, side_dir: Vec2) -> Vec2 {
     let window = (tick.wrapping_add((i as u32).wrapping_mul(7)) / SIDESTEP_WINDOW)
         .wrapping_mul(0x2545_F491);
@@ -1408,7 +1416,7 @@ fn sidestep(i: usize, tick: u32, left_blocked: bool, right_blocked: bool, side_d
 /// now and then), or, with nobody to close on, joining his regiment's
 /// fight at the jog. Under the friction contact's brake a joining
 /// soldier's walk comes from `drive` (`join_goal`), and this does neither.
-#[inline]
+#[inline(always)]
 pub(super) fn close_in(f: &Field, s: &mut Soldier, st: &mut Step) {
     let mut desired = st.desired;
     let mut fade = st.walk.fade;
@@ -1462,7 +1470,7 @@ fn close_target(f: &Field, s: &Soldier, st: &Step) -> (u32, bool) {
 /// Closing on `close_to` to his weapon's length, or stepping back to it
 /// from an enemy who has come inside it (`close_in`). Returns the surge
 /// toward him, part of his wish.
-#[inline]
+#[inline(always)]
 fn close_on(f: &Field, s: &mut Soldier, st: &Step, close_to: u32, memo_close: bool, desired: &mut Vec2) -> Vec2 {
     let Field { pos_prev, speed, team, group, broken, wall, engaged, hold, moving, focus, tick, .. } = *f;
     let i = s.i;
@@ -1565,7 +1573,7 @@ fn close_on(f: &Field, s: &mut Soldier, st: &Step, close_to: u32, memo_close: bo
 
 /// Joining his regiment's fight at the jog when he has no enemy to close
 /// on (`close_in`), without the friction contact's brake.
-#[inline]
+#[inline(always)]
 fn join_the_fight(f: &Field, s: &Soldier, st: &Step, d_surge: Vec2, desired: &mut Vec2, fade: &mut Vec2) {
     let Field { tick, .. } = *f;
     let i = s.i;

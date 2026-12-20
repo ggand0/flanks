@@ -506,8 +506,19 @@ impl Walk {
     };
 }
 
-/// Run every soldier of a chunk through his tick.
+/// Run every soldier of a chunk through his tick: the tick built for a map
+/// with the wall where `Field::walled` holds, else the one built for a
+/// map without it, which reads no tower, floor or gap.
 pub(crate) fn tick_chunk(f: &Field, rows: Rows, out: &mut ChunkOut) {
+    if f.walled { tick_impl::<true>(f, rows, out) } else { tick_impl::<false>(f, rows, out) }
+}
+
+/// `tick_chunk` with `W` the map's `Field::walled`, known when the tick is
+/// built, so that a map without the wall runs none of its tests. Each of
+/// the two is a function of its own.
+#[inline(never)]
+fn tick_impl<const W: bool>(f: &Field, rows: Rows, out: &mut ChunkOut) {
+    debug_assert_eq!(W, f.walled);
     // The scan's scratch: the ranks of a man's candidates within its cut.
     let mut cands: Vec<u32> = Vec::new();
     for j in 0..rows.pos.len() {
@@ -539,24 +550,24 @@ pub(crate) fn tick_chunk(f: &Field, rows: Rows, out: &mut ChunkOut) {
         let tr = trace::open(f, &s);
         let mut st = begin(f, &mut s);
         st.tr = tr;
-        drive(f, &mut s, &mut st, out.asks);
-        scan(f, &mut s, &mut st, out, &mut cands);
+        drive::<W>(f, &mut s, &mut st, out.asks);
+        scan::<W>(f, &mut s, &mut st, out, &mut cands);
         keep_running_in(f, &mut s, &mut st);
         look_around(f, &mut s, &mut st);
         choose_opening(f, &mut s, &mut st);
         hold_the_frame(f, &mut st);
         acquire(f, &mut s, &mut st);
         decide_to_join(f, &mut s, &mut st);
-        swing(f, &mut s, &mut st, out);
+        swing::<W>(f, &mut s, &mut st, out);
         yield_to_crowd(&mut st);
         keep_arm_length(&mut st);
         step_into_opening(&mut st);
         try_a_side(f, &mut s, &mut st);
         close_in(f, &mut s, &mut st);
         steer(f, &mut s, &mut st);
-        slide(f, s.i, &mut st);
-        face(f, &mut s, &mut st);
-        integrate(f, &mut s, &mut st);
+        slide::<W>(f, s.i, &mut st);
+        face::<W>(f, &mut s, &mut st);
+        integrate::<W>(f, &mut s, &mut st);
         trace::close(f, &s, &mut st);
     }
 }
@@ -564,7 +575,7 @@ pub(crate) fn tick_chunk(f: &Field, rows: Rows, out: &mut ChunkOut) {
 /// The tick's bookkeeping before any decision: who he is, whether he is
 /// dying or broken, the hit flash and the death countdown, and his part
 /// in his regiment's melee.
-#[inline]
+#[inline(always)]
 fn begin(f: &Field, s: &mut Soldier) -> Step {
     let Field { pos_prev, kind, group, broken, fight_point, hold, moving, melee_ticks, .. } = *f;
     let i = s.i;

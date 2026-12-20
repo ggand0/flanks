@@ -492,7 +492,7 @@ fn aim_taken(f: &Field, i: usize, aim: Vec2, body: f32, room: Option<f32>) -> bo
 /// an enemy in reach, a comrade to either side of his way to him and a
 /// man close behind him), remembered in the sight bits until the next
 /// look.
-#[inline]
+#[inline(always)]
 pub(super) fn look_around(f: &Field, s: &mut Soldier, st: &mut Step) {
     let Field { pos_prev, orders, engaged, tick, .. } = *f;
     let i = s.i;
@@ -1087,7 +1087,7 @@ pub(super) fn way_free(terrain: &crate::terrain::Terrain, p: Vec2, to: Vec2) -> 
 /// rear ranks of a fighting regiment keep their own rules (`close_in`),
 /// so the melee keeps its own footwork, and a squeeze ends when the
 /// fight reaches him. His state rides the `stuck` column (STUCK_*).
-#[inline]
+#[inline(always)]
 pub(super) fn try_a_side(f: &Field, s: &mut Soldier, st: &mut Step) {
     let Field { orders, engaged, anchors, home, tick, .. } = *f;
     let i = s.i;
@@ -1212,7 +1212,7 @@ fn turn_shoulders(s: &mut Soldier) {
 /// him and his mark. A man walking to the fight (`joining`) is not going
 /// to his slot, so neither touches his wish; they act on his kept slot
 /// wish, for the tick he comes back into formation.
-#[inline]
+#[inline(always)]
 pub(super) fn hold_the_frame(f: &Field, st: &mut Step) {
     let Field { contact, form_face, orders, moving, .. } = *f;
     let gi = st.gi;

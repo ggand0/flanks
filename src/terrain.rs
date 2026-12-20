@@ -890,7 +890,7 @@ impl Terrain {
     ///   (m a step), so it steps off at that pace whatever pushes it.
     /// - A part that would end with its centre on blocked ground is not
     ///   taken.
-    #[cfg(test)]
+    #[inline]
     pub fn body_step(&self, from: Vec2, to: Vec2, r: f32, ease: f32) -> Vec2 {
         self.step(from, to, r, ease, None)
     }

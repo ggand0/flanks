@@ -125,7 +125,7 @@ pub(crate) const SPEAR_LINE_HALF_W: f32 = 0.35;
 /// rule, the bodies inside his arm's length and the comrade in his way
 /// (`Arm`).
 #[inline]
-pub(super) fn scan(f: &Field, s: &mut Soldier, st: &mut Step, out: &mut ChunkOut, cands: &mut Vec<u32>) {
+pub(super) fn scan<const W: bool>(f: &Field, s: &mut Soldier, st: &mut Step, out: &mut ChunkOut, cands: &mut Vec<u32>) {
     let i = s.i;
     let params = &TYPES[st.my_kind];
     let p = st.p;
@@ -143,7 +143,7 @@ pub(super) fn scan(f: &Field, s: &mut Soldier, st: &mut Step, out: &mut ChunkOut
     let friction = friction_contact();
     let fall_on = fall();
     let mut contact = Contact::new(f, s, st, my_level, pose_lv, friction, fall_on);
-    let mut crowd = Crowd::new(f, i, st, wish_dir, friction);
+    let mut crowd = Crowd::new::<W>(f, i, st, wish_dir, friction);
     let mut reach = Reach::new(params, *s.target);
     let mut spear = Spear::new(f, s, dying);
     let mut obstacles = Obstacles::new(f, s, st, wish_dir, widths[pose_lv].body, widths);
@@ -163,7 +163,7 @@ pub(super) fn scan(f: &Field, s: &mut Soldier, st: &mut Step, out: &mut ChunkOut
         let d2 = d.length_squared();
         let same = (o.meta & crate::spatial::META_TEAM) == my_team_bit;
         let o_dying = (o.meta & crate::spatial::META_DYING) != 0;
-        let along = if crowd.narrow.is_some() { along_of(f, o.idx as usize) } else { None };
+        let along = if W && crowd.narrow.is_some() { along_of(f, o.idx as usize) } else { None };
         let n = Near { o, o_vel, d, d2, same, o_dying, enemy: !same && !o_dying, along };
         reach.see(&n);
         spear.see(&n, f.yaw_snap);
@@ -175,12 +175,12 @@ pub(super) fn scan(f: &Field, s: &mut Soldier, st: &mut Step, out: &mut ChunkOut
             let inv_len = 1.0 / len;
             let w = 1.0 - len * inv_sep;
             contact.touch(&n, len, inv_len, w, hard);
-            crowd.count(&n, len, inv_len, w, hard);
+            crowd.count::<W>(&n, len, inv_len, w, hard);
         }
     }
     spear.impale(f, i, out);
     mark_foe_in_reach(s, dying, reach.best_idx);
-    recall_foe(f, s, st, i, reach.best_idx, reach.prev_target);
+    recall_foe::<W>(f, s, st, i, reach.best_idx, reach.prev_target);
     ramp_stance(f, s, st, friction, fall_on, reach.best_idx);
     let mine = &widths[my_level];
     st.scan.brake = (mine.slow, mine.stop);
@@ -304,7 +304,7 @@ struct Near<'a> {
 
 /// The candidates of his scan within the cut, by rank, in the walk's
 /// order.
-#[inline]
+#[inline(always)]
 fn gather_candidates(
     grid: &crate::spatial::SpatialGrid,
     p: Vec2,
@@ -377,7 +377,7 @@ struct Contact<'a> {
 impl<'a> Contact<'a> {
     /// His side of every pair: his width level, his share of his body, his
     /// wall stance and his brace levels.
-    #[inline]
+    #[inline(always)]
     fn new(
         f: &Field<'a>,
         s: &Soldier,
@@ -588,7 +588,7 @@ struct Crowd {
 
 impl Crowd {
     #[inline]
-    fn new(f: &Field, i: usize, st: &Step, wish_dir: Vec2, friction: bool) -> Self {
+    fn new<const W: bool>(f: &Field, i: usize, st: &Step, wish_dir: Vec2, friction: bool) -> Self {
         // The still men ahead are read only for the friction contact's brake,
         // and only by a man who wishes to go somewhere.
         let still_on = still_brake() && st.desired.length_squared() >= 1e-12;
@@ -605,13 +605,13 @@ impl Crowd {
             crowd_still: 0.0,
             ahead: 0.0,
             press4: [0.0; 4],
-            narrow: if still_on && f.walled { narrow_way(f, i, st.p, wish_dir) } else { None },
+            narrow: if still_on && W { narrow_way(f, i, st.p, wish_dir) } else { None },
         }
     }
 
     /// A neighbour within the pair's rest, `len` from him.
     #[inline(always)]
-    fn count(&mut self, n: &Near, len: f32, inv_len: f32, w: f32, hard: f32) {
+    fn count<const W: bool>(&mut self, n: &Near, len: f32, inv_len: f32, w: f32, hard: f32) {
         let d = n.d;
         let wish_dir = self.wish_dir;
         if len < hard && self.sides_on {
@@ -637,8 +637,8 @@ impl Crowd {
             // On a narrow way the men ahead of him are the men on it
             // further along his way: one beside him a step behind, who
             // came onto it after him, is not in his way, and he is in that
-            // man's.
-            let ahead = match self.narrow {
+            // man's. Only a map with the wall has narrow ways.
+            let ahead = match self.narrow.filter(|_| W) {
                 Some(me) => match n.along {
                     Some((o, _, h)) => me.ahead(o, h),
                     None => d.dot(wish_dir) < 0.0,
@@ -886,7 +886,7 @@ struct Obstacles<'a> {
 }
 
 impl<'a> Obstacles<'a> {
-    #[inline]
+    #[inline(always)]
     fn new(
         f: &Field<'a>,
         s: &Soldier,
@@ -977,7 +977,7 @@ impl<'a> Obstacles<'a> {
 }
 
 /// Whether he reads the comrades ahead for the choice of opening this tick.
-#[inline]
+#[inline(always)]
 fn reads_openings(f: &Field, s: &Soldier, st: &Step) -> bool {
     let Field { orders, engaged, anchors, home, passing, .. } = *f;
     let i = s.i;
@@ -1022,7 +1022,7 @@ fn mark_foe_in_reach(s: &mut Soldier, dying: bool, best_idx: u32) {
 /// look), he forgets: he neither goes to him nor stands facing him through
 /// the floor.
 #[inline]
-fn recall_foe(f: &Field, s: &mut Soldier, st: &mut Step, i: usize, best_idx: u32, prev_target: u32) {
+fn recall_foe<const W: bool>(f: &Field, s: &mut Soldier, st: &mut Step, i: usize, best_idx: u32, prev_target: u32) {
     // The enemy he remembers, if still in sight: he tracks him while he has
     // no enemy in reach, and seeing him is what makes a man still in
     // formation react. A man fighting someone in reach out of formation needs
@@ -1033,7 +1033,7 @@ fn recall_foe(f: &Field, s: &mut Soldier, st: &mut Step, i: usize, best_idx: u32
     // rather than in `look_around` so that his stance below knows whether
     // he is on his way to his place (`on_his_way`).
     let memo = prev_target as usize;
-    if f.walled
+    if W
         && memo < f.pos_prev.len()
         && f.team[memo] != f.team[i]
         && Levels::new(f, i).apart(f, prev_target)
@@ -1098,7 +1098,7 @@ fn ramp_stance(f: &Field, s: &mut Soldier, st: &Step, friction: bool, fall_on: b
 }
 
 /// An archer's knife, out or away for the next tick.
-#[inline]
+#[inline(always)]
 fn draw_knife(f: &Field, s: &mut Soldier, st: &Step, best_idx: u32) {
     let i = s.i;
     let gi = st.gi;

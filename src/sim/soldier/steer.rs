@@ -221,7 +221,7 @@ const WALL_SPEED_FRAC: f32 = 0.72;
 /// alone, the damping and the speed cap, and the shared speed
 /// (`Contact::touch`, `friction_share`), of which his feet take the part
 /// he has no wish for (`share_feet`).
-#[inline]
+#[inline(always)]
 pub(super) fn steer(f: &Field, s: &mut Soldier, st: &mut Step) {
     let Field { speed, orders, wall, fat_speed, dt, .. } = *f;
     let i = s.i;
@@ -420,7 +420,7 @@ fn crowd_walk(st: &mut Step, friction: bool, desired: &mut Vec2) {
 
 /// Whether he stands this tick (`steer`), kept in his stood bit under the
 /// friction contact.
-#[inline]
+#[inline(always)]
 fn keep_stood(s: &mut Soldier, st: &Step, desired: Vec2) {
     let dying = st.dying;
     // Whether he stands, for his bracing next tick (`brace_pairs`) and his
@@ -486,7 +486,7 @@ fn keep_stood(s: &mut Soldier, st: &Step, desired: Vec2) {
 /// walks is read from his wish, not his speed, and walking he faces his
 /// wish.
 #[inline]
-pub(super) fn face(f: &Field, s: &mut Soldier, st: &mut Step) {
+pub(super) fn face<const W: bool>(f: &Field, s: &mut Soldier, st: &mut Step) {
     let Field { pos_prev, team, threat, form_face, dt, .. } = *f;
     let i = s.i;
     let p = st.p;
@@ -507,8 +507,9 @@ pub(super) fn face(f: &Field, s: &mut Soldier, st: &mut Step) {
     *s.yaw_prev = *s.yaw;
     let wish2 = st.desired.length_squared();
     // The way he dresses to: his drum place's own facing where it has one
-    // (town_layout.rs `DrumTower::place_face`), else his regiment's.
-    let place = f.place[i];
+    // (town_layout.rs `DrumTower::place_face`), else his regiment's. Only
+    // a map with the wall has drums, so elsewhere his place is not read.
+    let place = if W { f.place[i] } else { Vec3::NAN };
     let dress = if place.x.is_finite() {
         f.terrain.fine().and_then(|fine| fine.towers().iter().find(|t| t.holds(place.xz()))).and_then(|t| t.place_face(place)).unwrap_or(form_face[gi])
     } else {
@@ -681,7 +682,7 @@ fn stopped_velocity(v: Vec2, off: Vec2) -> Vec2 {
 /// `face`, so he is turned to the way he moves, not to the way he was
 /// pushed at the edge.
 #[inline]
-pub(super) fn slide(f: &Field, i: usize, st: &mut Step) {
+pub(super) fn slide<const W: bool>(f: &Field, i: usize, st: &mut Step) {
     let Field { terrain, pos_prev, kind, dt, bounds_min, bounds_max, .. } = *f;
     let new_v = st.walk.new_v;
     let corr = st.scan.corr;
@@ -692,10 +693,17 @@ pub(super) fn slide(f: &Field, i: usize, st: &mut Step) {
     let r = terrain.body_radius();
     if r > 0.0 {
         // On the floor at his own feet: in a drum's hall, on its stair and
-        // its roof, the model's stone round him on that floor.
-        let feet = pos_prev[i].y - crate::unit_types::half_height(kind[i] as usize);
+        // its roof, the model's stone round him on that floor. With no
+        // wall there are no floors, and the step at his feet is the plain
+        // step.
         let (from, to) = (Vec2::new(pos_prev[i].x, pos_prev[i].z), Vec2::new(nx, nz));
-        let on = terrain.body_step_on(from, to, r, STEP_PACE * dt, feet).clamp(bounds_min, bounds_max);
+        let on = if W {
+            let feet = pos_prev[i].y - crate::unit_types::half_height(kind[i] as usize);
+            terrain.body_step_on(from, to, r, STEP_PACE * dt, feet)
+        } else {
+            terrain.body_step(from, to, r, STEP_PACE * dt)
+        }
+        .clamp(bounds_min, bounds_max);
         let off = on - to;
         if off != Vec2::ZERO {
             if edge_stop() {
@@ -718,13 +726,12 @@ pub(super) fn slide(f: &Field, i: usize, st: &mut Step) {
 /// The step taken: his velocity kept for the next tick, and his body set
 /// down on the terrain where the step ended.
 #[inline]
-pub(super) fn integrate(f: &Field, s: &mut Soldier, st: &mut Step) {
+pub(super) fn integrate<const W: bool>(f: &Field, s: &mut Soldier, st: &mut Step) {
     let Field { terrain, pos_prev, kind, dt, .. } = *f;
     let (new_v, next) = (st.walk.new_v, st.walk.next);
     *s.vel = Vec3::new(new_v.x, 0.0, new_v.y);
     let hh = crate::unit_types::half_height(kind[s.i] as usize);
-    let feet = pos_prev[s.i].y - hh;
-    let floor = if f.walled { terrain.floor_at(next.x, next.y, feet) } else { terrain.height_at(next.x, next.y) };
+    let floor = if W { terrain.floor_at(next.x, next.y, pos_prev[s.i].y - hh) } else { terrain.height_at(next.x, next.y) };
     *s.pos = Vec3::new(next.x, floor + hh, next.y);
     // The friction contact: his kept speed is the move he made, and what
     // the setting apart, the field's edge and the step off blocked ground
