@@ -508,6 +508,7 @@ fn integrate_chunks(job: &mut TickJob, terrain: &Terrain) {
     let field = soldier::Field {
         grid: &*grid,
         terrain,
+        walled: terrain.fine().is_some(),
         pos_prev: &pos_in[..],
         speed: &speed[..],
         team,

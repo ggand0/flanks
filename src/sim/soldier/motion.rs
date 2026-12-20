@@ -112,7 +112,9 @@ pub(super) fn drive(f: &Field, s: &mut Soldier, st: &mut Step, asks: &mut Vec<cr
         // An archer at a battlement's gap beside his place, or stepping to
         // it (fight.rs `archer_pick`): his walk there is a step, straight
         // along the battlement, and he stands once he stands at the gap.
-        keep_bay(f, s, st);
+        if f.walled {
+            keep_bay(f, s, st);
+        }
         let bay = *s.bay;
         // Stepping back from it (`BACK`) he walks to his place as any man
         // does, and has it once he stands there off the gap.
@@ -122,7 +124,7 @@ pub(super) fn drive(f: &Field, s: &mut Soldier, st: &mut Step, asks: &mut Vec<cr
             st.walk.place_dist = to.length();
             st.walk.parked = at_bay(f, i, p, bay);
             if !st.walk.parked && st.walk.place_dist > 1e-3 {
-                let slope = terrain.slope_on(p.x, p.y, feet);
+                let slope = slope_under(f, p, feet);
                 st.desired = to * (STEP_PACE / (1.0 + 3.0 * slope * slope) / st.walk.place_dist);
             }
             return;
@@ -131,7 +133,9 @@ pub(super) fn drive(f: &Field, s: &mut Soldier, st: &mut Step, asks: &mut Vec<cr
         // or his own speed carried him into a nook of a drum's stone), he
         // is not on his way to his place yet: he steps toward more room
         // until his body fits there, then walks on as before.
-        if let Some(out) = room_out(terrain, p, feet) {
+        if f.walled
+            && let Some(out) = room_out(terrain, p, feet)
+        {
             st.walk.rounding = true;
             st.walk.parked = false;
             st.desired = out * STEP_PACE;
@@ -160,7 +164,7 @@ pub(super) fn drive(f: &Field, s: &mut Soldier, st: &mut Step, asks: &mut Vec<cr
         if !st.walk.parked {
             // Slope penalty: steep ground is slow ground. Wading the river is
             // slow too (the bridge deck is dry: full speed).
-            let slope = terrain.slope_on(p.x, p.y, feet);
+            let slope = slope_under(f, p, feet);
             let slope_mult = 1.0 / (1.0 + 3.0 * slope * slope);
             let (gain, arrive) = if holding {
                 (0.6, 10.0)
@@ -222,6 +226,13 @@ pub(super) fn drive(f: &Field, s: &mut Soldier, st: &mut Step, asks: &mut Vec<cr
             st.desired = wish;
         }
     }
+}
+
+/// The slope under a man at `p` whose feet are at `feet`: on a map with
+/// the wall his own floor's (`Terrain::slope_on`), elsewhere the ground's.
+#[inline]
+fn slope_under(f: &Field, p: Vec2, feet: f32) -> f32 {
+    if f.walled { f.terrain.slope_on(p.x, p.y, feet) } else { f.terrain.slope_at(p.x, p.y) }
 }
 
 /// For a man at `p` whose feet are at `feet` on a drum's floor with less
@@ -379,14 +390,16 @@ fn flee(f: &Field, i: usize, p: Vec2) -> Vec2 {
     // it is `(lat, flee_z)`.
     let feet = pos_prev[i].y - crate::unit_types::half_height(kind[i] as usize);
     // On a drum's upper floor he first comes down its stair.
-    if let Some(q) = paths.nav.and_then(|nav| nav.tower_down(p, feet)) {
-        let slope = terrain.slope_on(p.x, p.y, feet);
+    if f.walled
+        && let Some(q) = paths.nav.and_then(|nav| nav.tower_down(p, feet))
+    {
+        let slope = slope_under(f, p, feet);
         return (q - p).normalize_or_zero() * speed[i] * ROUT_FLEE_FRAC / (1.0 + 3.0 * slope * slope);
     }
     let ahead = paths.nav.and_then(|nav| nav.flee_dir(team[i], p)).unwrap_or(Vec2::new(0.0, flee_z));
     let side = Vec2::new(ahead.y, -ahead.x) * flee_z;
     let dir = (ahead + side * lat).normalize_or_zero();
-    let slope = terrain.slope_on(p.x, p.y, feet);
+    let slope = slope_under(f, p, feet);
     dir
         * speed[i]
         * ROUT_FLEE_FRAC
@@ -403,7 +416,8 @@ fn flee(f: &Field, i: usize, p: Vec2) -> Vec2 {
 #[inline]
 fn follow_route(f: &Field, s: &mut Soldier, st: &Step, goal: Vec2, asks: &mut Vec<crate::sim::route::WayAsk>) -> (Vec2, bool) {
     let Field { paths, .. } = *f;
-    if let Some(nav) = paths.nav
+    if f.walled
+        && let Some(nav) = paths.nav
         && let Some(aim) = assault_step(f, s, st, nav, goal).or_else(|| tower_step(f, s, st, nav, goal))
     {
         return aim;
@@ -413,7 +427,7 @@ fn follow_route(f: &Field, s: &mut Soldier, st: &Step, goal: Vec2, asks: &mut Ve
     // he keeps his pace.
     match (paths.routes.get(st.gi).and_then(Option::as_ref), paths.nav) {
         (Some(route), Some(nav)) => on_route(f, s, st, goal, asks, route, nav),
-        (None, Some(nav)) if !nav.towers().is_empty() => by_drum(f, s, st, goal, nav),
+        (None, Some(nav)) if f.walled && !nav.towers().is_empty() => by_drum(f, s, st, goal, nav),
         _ => {
             *s.way = Vec2::NAN;
             (goal, false)

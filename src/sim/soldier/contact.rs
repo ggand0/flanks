@@ -605,7 +605,7 @@ impl Crowd {
             crowd_still: 0.0,
             ahead: 0.0,
             press4: [0.0; 4],
-            narrow: if still_on { narrow_way(f, i, st.p, wish_dir) } else { None },
+            narrow: if still_on && f.walled { narrow_way(f, i, st.p, wish_dir) } else { None },
         }
     }
 
@@ -1033,7 +1033,8 @@ fn recall_foe(f: &Field, s: &mut Soldier, st: &mut Step, i: usize, best_idx: u32
     // rather than in `look_around` so that his stance below knows whether
     // he is on his way to his place (`on_his_way`).
     let memo = prev_target as usize;
-    if memo < f.pos_prev.len()
+    if f.walled
+        && memo < f.pos_prev.len()
         && f.team[memo] != f.team[i]
         && Levels::new(f, i).apart(f, prev_target)
         && let Some(nav) = f.paths.nav

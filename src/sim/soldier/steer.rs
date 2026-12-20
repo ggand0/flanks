@@ -724,7 +724,8 @@ pub(super) fn integrate(f: &Field, s: &mut Soldier, st: &mut Step) {
     *s.vel = Vec3::new(new_v.x, 0.0, new_v.y);
     let hh = crate::unit_types::half_height(kind[s.i] as usize);
     let feet = pos_prev[s.i].y - hh;
-    *s.pos = Vec3::new(next.x, terrain.floor_at(next.x, next.y, feet) + hh, next.y);
+    let floor = if f.walled { terrain.floor_at(next.x, next.y, feet) } else { terrain.height_at(next.x, next.y) };
+    *s.pos = Vec3::new(next.x, floor + hh, next.y);
     // The friction contact: his kept speed is the move he made, and what
     // the setting apart, the field's edge and the step off blocked ground
     // did to it beyond his legs' speed is added to the total his feet take

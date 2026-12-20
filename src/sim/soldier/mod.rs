@@ -70,6 +70,9 @@ pub(crate) const SIGHT_KNIFE: u16 = 1 << 15;
 pub(crate) struct Field<'a> {
     pub grid: &'a SpatialGrid,
     pub terrain: &'a Terrain,
+    /// The map has the wall's pieces (`Terrain::fine`): only there does a
+    /// soldier read the towers, the floors and the battlement's gaps.
+    pub walled: bool,
     /// Positions at the tick's start.
     pub pos_prev: &'a [Vec3],
     pub speed: &'a [f32],
