@@ -165,7 +165,8 @@ struct Ways {
 
 #[derive(Clone, Default)]
 struct RegRoute {
-    /// The order this entry was made for: a different one is new.
+    /// The order this entry was made for (`walks_to`): a different one is
+    /// new.
     order: Option<Order>,
     /// The goal the current plan was made to.
     planned_goal: Vec2,
@@ -579,8 +580,20 @@ fn adopt_way(routes: &mut Routes, plan: Plan) {
     w.view = Some(w.list.clone().into());
 }
 
+/// The order regiment `gd` walks by: its order, or none while it stands
+/// off its target or holds before an enemy block (`standoff`,
+/// `skirmish_hold`). Those keep their attack order but go nowhere: their
+/// frame stays at the anchor and their men stand at their places round it
+/// (sim/job.rs `resolve_orders`), so a way to the order's goal is not
+/// theirs to walk.
+fn walks_to(gd: &GroupData) -> Option<Order> {
+    if gd.standoff || gd.skirmish_hold.is_some() { None } else { gd.order }
+}
+
 /// A new order, an arrival or a moving attack target: the route kept,
-/// dropped, asked for, or asked for again.
+/// dropped, asked for, or asked for again. A regiment that stands to
+/// shoot has arrived where it stands (`walks_to`), and once it marches on
+/// its order is new again.
 #[inline]
 fn notice_order(
     routes: &mut Routes,
@@ -591,9 +604,10 @@ fn notice_order(
     tick: u32,
 ) {
     let gd = &groups.list[g];
-    if gd.order != routes.per[g].order {
-        routes.per[g].order = gd.order;
-        if gd.order.is_none() {
+    let order = walks_to(gd);
+    if order != routes.per[g].order {
+        routes.per[g].order = order;
+        if order.is_none() {
             // Arrived: the route stays while the regiment holds at its
             // end.
             let kept = match &routes.per[g].state {
@@ -622,7 +636,8 @@ fn notice_order(
                     }
                     _ => "it had no route".to_string(),
                 };
-                info!("[route] tick {tick} regiment {g}: order ended, it holds at ({:.1}, {:.1}); {what}", a.x, a.y);
+                let why = if gd.order.is_none() { "order ended" } else { "it stands to shoot" };
+                info!("[route] tick {tick} regiment {g}: {why}, it holds at ({:.1}, {:.1}); {what}", a.x, a.y);
             }
             // Coming round obstacles has mixed up the ranks: the men
             // take the nearest places in them. Done here, between the
@@ -630,8 +645,11 @@ fn notice_order(
             // slots whether the tick is pipelined or inline.
             // Not while its men are still filing onto a lane: their
             // places are handed out as they arrive (formation.rs
-            // `fill_lane_slots`).
+            // `fill_lane_slots`). A regiment that stands to shoot deals
+            // its own slots as it halts (sim/job.rs `stand_off`,
+            // `pin_frame_at_head`).
             if kept.is_some()
+                && gd.order.is_none()
                 && groups.list[g].count > 0
                 && !groups.list[g].state.is_broken()
                 && groups.list[g].lane_fill.is_none()
@@ -678,7 +696,7 @@ fn notice_order(
     }
     // An attack order whose target has gone behind something, or has
     // moved off the end of its route.
-    if let Some(Order::Attack(_)) = gd.order
+    if let Some(Order::Attack(_)) = order
         && (tick + g as u32).is_multiple_of(ATTACK_RECHECK)
         && let Some(goal) = groups.goal(g)
     {
