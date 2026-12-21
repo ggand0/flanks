@@ -124,8 +124,17 @@ pub(crate) const SPEAR_LINE_HALF_W: f32 = 0.35;
 /// (`Obstacles`) and, for a walker to the fight under the arm's length
 /// rule, the bodies inside his arm's length and the comrade in his way
 /// (`Arm`).
+///
+/// The loop goes in three passes over shorter and shorter lists, so that
+/// no pass branches on whether a body touches his or overlaps it, which
+/// no guess predicts in a press: every candidate for the jobs that read
+/// all of them, writing the bodies within the pair's rest (`Touching`);
+/// those bodies for the push and the crowd, writing the bodies that
+/// overlap his (`Overlapping`); and those for the correction and the
+/// sides pressed. Each job adds up its neighbours in the order of the
+/// candidates, as in one pass.
 #[inline]
-pub(super) fn scan<const W: bool>(f: &Field, s: &mut Soldier, st: &mut Step, out: &mut ChunkOut, cands: &mut Vec<u32>) {
+pub(super) fn scan<const W: bool>(f: &Field, s: &mut Soldier, st: &mut Step, out: &mut ChunkOut, lists: &mut ScanLists) {
     let i = s.i;
     let params = &TYPES[st.my_kind];
     let p = st.p;
@@ -149,34 +158,71 @@ pub(super) fn scan<const W: bool>(f: &Field, s: &mut Soldier, st: &mut Step, out
     let mut obstacles = Obstacles::new(f, s, st, wish_dir, widths[pose_lv].body, widths);
     let mut arm = Arm::new(st);
     let scan_r = spear.scan_radius(params);
+    let ScanLists { cands, touching, overlapping } = lists;
     gather_candidates(f.grid, p, i, my_team_bit, scan_r, spear.foe_cut(params), cands);
     let grid = f.grid;
     let sorted = grid.sorted();
     let levels = Levels::new(f, i);
-    for &o_rank in cands.iter() {
+    // A neighbour as the scan reads him, from his rank: his place in the
+    // grid, his velocity, `d` from him and its square, and his team and
+    // fall.
+    let near = |o_rank: u32, along: bool| {
         let o = &sorted[o_rank as usize];
-        if levels.apart(f, o.idx) {
-            continue;
-        }
         let o_vel = grid.sorted_vel(o_rank as usize);
         let d = p - o.xz();
         let d2 = d.length_squared();
         let same = (o.meta & crate::spatial::META_TEAM) == my_team_bit;
         let o_dying = (o.meta & crate::spatial::META_DYING) != 0;
-        let along = if W && crowd.narrow.is_some() { along_of(f, o.idx as usize) } else { None };
-        let n = Near { o, o_vel, d, d2, same, o_dying, enemy: !same && !o_dying, along };
+        let along = if along { along_of(f, o.idx as usize) } else { None };
+        Near { o, o_vel, d, d2, same, o_dying, enemy: !same && !o_dying, along }
+    };
+    // Every candidate on his level, for the jobs that read them all, and
+    // the bodies within the pair's rest written to `touching`: each one is
+    // written, and kept by the test's outcome instead of by a branch on it.
+    touching.clear();
+    touching.reserve(cands.len());
+    let room = touching.spare_capacity_mut();
+    let mut n_touching = 0;
+    for &o_rank in cands.iter() {
+        if levels.apart(f, sorted[o_rank as usize].idx) {
+            continue;
+        }
+        let n = near(o_rank, false);
         reach.see(&n);
         spear.see(&n, f.yaw_snap);
         obstacles.see(&n);
         arm.see(&n);
         let (sep_r, inv_sep, hard) = contact.rest(&n);
-        if d2 < sep_r * sep_r && d2 > 1e-8 {
-            let len = d2.sqrt();
-            let inv_len = 1.0 / len;
-            let w = 1.0 - len * inv_sep;
-            contact.touch(&n, len, inv_len, w, hard);
-            crowd.count::<W>(&n, len, inv_len, w, hard);
-        }
+        room[n_touching].write(Touching { rank: o_rank, inv_sep, hard });
+        n_touching += ((n.d2 < sep_r * sep_r) & (n.d2 > 1e-8)) as usize;
+    }
+    // SAFETY: the first `n_touching` were written above.
+    unsafe { touching.set_len(n_touching) };
+    // The bodies within the pair's rest, `len` from him: the push and the
+    // crowd, and the bodies that overlap his written to `overlapping` as
+    // above.
+    overlapping.clear();
+    overlapping.reserve(touching.len());
+    let room = overlapping.spare_capacity_mut();
+    let mut n_overlapping = 0;
+    let along = W && crowd.narrow.is_some();
+    for t in touching.iter() {
+        let n = near(t.rank, along);
+        let len = n.d2.sqrt();
+        let inv_len = 1.0 / len;
+        let w = 1.0 - len * t.inv_sep;
+        contact.push(&n, inv_len, w);
+        crowd.count::<W>(&n, len, w);
+        room[n_overlapping].write(Overlapping { rank: t.rank, len, inv_len, hard: t.hard });
+        n_overlapping += (len < t.hard) as usize;
+    }
+    // SAFETY: the first `n_overlapping` were written above.
+    unsafe { overlapping.set_len(n_overlapping) };
+    // The bodies that overlap his: the correction and the sides pressed.
+    for v in overlapping.iter() {
+        let n = near(v.rank, false);
+        contact.overlap(&n, v.len, v.inv_len, v.hard);
+        crowd.press(&n, v.len, v.inv_len, v.hard);
     }
     spear.impale(f, i, out);
     mark_foe_in_reach(s, dying, reach.best_idx);
@@ -302,6 +348,35 @@ struct Near<'a> {
     enemy: bool,
 }
 
+/// The scan's scratch lists, kept over a chunk's men (`tick_impl`): the
+/// ranks of his candidates within the cut, the bodies within the pair's
+/// rest and the bodies overlapping his (`scan`).
+#[derive(Default)]
+pub(super) struct ScanLists {
+    cands: Vec<u32>,
+    touching: Vec<Touching>,
+    overlapping: Vec<Overlapping>,
+}
+
+/// A body within the pair's rest: his rank, and the pair's inverse rest
+/// and overlap distance.
+#[derive(Clone, Copy)]
+struct Touching {
+    rank: u32,
+    inv_sep: f32,
+    hard: f32,
+}
+
+/// A body overlapping his: his rank, how far he is and its inverse, and
+/// the pair's overlap distance.
+#[derive(Clone, Copy)]
+struct Overlapping {
+    rank: u32,
+    len: f32,
+    inv_len: f32,
+    hard: f32,
+}
+
 /// The candidates of his scan within the cut, by rank, in the walk's
 /// order.
 #[inline(always)]
@@ -345,7 +420,7 @@ fn gather_candidates(
 /// overlaps give the velocity and his share by weight of the shared speed.
 /// Under the friction contact the shared speed is taken body by body: what
 /// he gives up of the closing speed he shares with each overlapping body
-/// (`touch`).
+/// (`overlap`).
 struct Contact<'a> {
     pairs: &'a [PairWidth; WIDTH_LEVELS],
     masses: &'a [(f32, f32); crate::unit_types::NUM_KINDS],
@@ -475,74 +550,79 @@ impl<'a> Contact<'a> {
         }
     }
 
-    /// A neighbour within the pair's rest, `len` from him: his push, and
-    /// with the bodies overlapping, the correction and the overlap's
+    /// A neighbour within the pair's rest, `1 / inv_len` from him, by `w`
+    /// within it: his push.
+    #[inline(always)]
+    fn push(&mut self, n: &Near, inv_len: f32, w: f32) {
+        // Mass-weighted: heavies shove lights aside.
+        let (mw, _) = self.masses[crate::spatial::meta_kind(n.o.meta)];
+        self.push += n.d * (w * mw * inv_len);
+    }
+
+    /// A neighbour whose body overlaps his, `len` from him, under the
+    /// pair's overlap distance `hard`: the correction and the overlap's
     /// velocity and share.
     #[inline(always)]
-    fn touch(&mut self, n: &Near, len: f32, inv_len: f32, w: f32, hard: f32) {
+    fn overlap(&mut self, n: &Near, len: f32, inv_len: f32, hard: f32) {
         let o = n.o;
         let d = n.d;
         let cross = !n.same;
-        // Mass-weighted: heavies shove lights aside.
         let (mw, share) = self.masses[crate::spatial::meta_kind(o.meta)];
-        if len < hard {
-            // Overlap is resolved POSITIONALLY only. A hard force boost
-            // here as well made packed crowds oscillate at the
-            // acceleration cap, two solvers fighting over the same
-            // overlap, every frame.
-            let back = (hard - len) * CORR_GAIN * mw;
-            // The friction contact sets him apart by the braced
-            // weights; what the contact speed reads below stays by
-            // the plain ones.
-            let set = match self.braces {
-                Some(braces) => {
-                    // `moving` is read only for a walking foe
-                    // (`brace_level`).
-                    let o_brace = brace_level(
-                        crate::spatial::meta_pose(o.meta),
-                        (o.meta & crate::spatial::META_STOOD) != 0,
-                        n.o_dying,
-                        self.fall_on,
-                        cross,
-                        || self.moving[crate::spatial::meta_group(o.meta)],
-                    );
-                    let my_brace = if cross { self.my_brace_cross } else { self.my_brace_same };
-                    braced_set(hard - len, braces[crate::spatial::meta_kind(o.meta)][my_brace][o_brace], mw)
-                }
-                None => back,
-            };
-            self.corr += d * (set * inv_len);
-            if let Some(tr) = self.tr.as_deref_mut() {
-                // `d` points from the body to him: a body ahead of his facing
-                // lies along it, one behind against it.
-                if (-d).dot(tr.face) > 0.0 {
-                    tr.corr_ahead += d * (set * inv_len);
-                    tr.n_ahead += 1;
-                    tr.deep_ahead = tr.deep_ahead.max(hard - len);
-                } else {
-                    tr.corr_behind += d * (set * inv_len);
-                    tr.n_behind += 1;
-                    tr.deep_behind = tr.deep_behind.max(hard - len);
-                }
+        // Overlap is resolved POSITIONALLY only. A hard force boost
+        // here as well made packed crowds oscillate at the
+        // acceleration cap, two solvers fighting over the same
+        // overlap, every frame.
+        let back = (hard - len) * CORR_GAIN * mw;
+        // The friction contact sets him apart by the braced
+        // weights; what the contact speed reads below stays by
+        // the plain ones.
+        let set = match self.braces {
+            Some(braces) => {
+                // `moving` is read only for a walking foe
+                // (`brace_level`).
+                let o_brace = brace_level(
+                    crate::spatial::meta_pose(o.meta),
+                    (o.meta & crate::spatial::META_STOOD) != 0,
+                    n.o_dying,
+                    self.fall_on,
+                    cross,
+                    || self.moving[crate::spatial::meta_group(o.meta)],
+                );
+                let my_brace = if cross { self.my_brace_cross } else { self.my_brace_same };
+                braced_set(hard - len, braces[crate::spatial::meta_kind(o.meta)][my_brace][o_brace], mw)
             }
-            self.overlap_vel += n.o_vel * back;
-            self.overlap_share += share * back;
-            self.overlap += back;
-            // The shared speed under the friction contact: the two close on
-            // each other along the line between them. When they close faster
-            // than `share_hit` they share all of it by weight, each giving
-            // up his part away from the other, and nothing when slower. With
-            // `share_hit` at 0 every touch that closes shares.
-            if self.share_on {
-                let line = d * inv_len;
-                let closing = (n.o_vel - self.my_vel).dot(line);
-                if closing > self.share_hit {
-                    self.trade += line * (closing * share);
-                    self.closing += 1;
-                }
+            None => back,
+        };
+        self.corr += d * (set * inv_len);
+        if let Some(tr) = self.tr.as_deref_mut() {
+            // `d` points from the body to him: a body ahead of his facing
+            // lies along it, one behind against it.
+            if (-d).dot(tr.face) > 0.0 {
+                tr.corr_ahead += d * (set * inv_len);
+                tr.n_ahead += 1;
+                tr.deep_ahead = tr.deep_ahead.max(hard - len);
+            } else {
+                tr.corr_behind += d * (set * inv_len);
+                tr.n_behind += 1;
+                tr.deep_behind = tr.deep_behind.max(hard - len);
             }
         }
-        self.push += d * (w * mw * inv_len);
+        self.overlap_vel += n.o_vel * back;
+        self.overlap_share += share * back;
+        self.overlap += back;
+        // The shared speed under the friction contact: the two close on
+        // each other along the line between them. When they close faster
+        // than `share_hit` they share all of it by weight, each giving
+        // up his part away from the other, and nothing when slower. With
+        // `share_hit` at 0 every touch that closes shares.
+        if self.share_on {
+            let line = d * inv_len;
+            let closing = (n.o_vel - self.my_vel).dot(line);
+            if closing > self.share_hit {
+                self.trade += line * (closing * share);
+                self.closing += 1;
+            }
+        }
     }
 
     /// The push and the correction, and the overlap's velocity and share as
@@ -561,7 +641,7 @@ impl<'a> Contact<'a> {
             st.scan.overlap_share = self.overlap_share / self.overlap;
         }
         // The mean over the bodies whose closing speed he shares this
-        // tick (`touch`), so the count of bodies does not multiply it.
+        // tick (`overlap`), so the count of bodies does not multiply it.
         if self.closing > 0 {
             st.scan.trade = self.trade / self.closing as f32;
         }
@@ -610,21 +690,27 @@ impl Crowd {
         }
     }
 
-    /// A neighbour within the pair's rest, `len` from him.
+    /// A neighbour whose body overlaps his, `len` from him, under the
+    /// pair's overlap distance `hard`.
     #[inline(always)]
-    fn count<const W: bool>(&mut self, n: &Near, len: f32, inv_len: f32, w: f32, hard: f32) {
-        let d = n.d;
-        let wish_dir = self.wish_dir;
-        if len < hard && self.sides_on {
+    fn press(&mut self, n: &Near, len: f32, inv_len: f32, hard: f32) {
+        if self.sides_on {
             // The crowd walk: how deep this body is in his, on the
             // sides of him it lies on (`d` points from it to him).
             let depth = ((hard - len) * self.inv_depth).min(1.0);
-            let shares = press_shares(d * inv_len, wish_dir);
+            let shares = press_shares(n.d * inv_len, self.wish_dir);
             let press4 = &mut self.press4;
             for q in 0..4 {
                 press4[q] = press4[q].max(depth * shares[q]);
             }
         }
+    }
+
+    /// A neighbour within the pair's rest, `len` from him, by `w` within it.
+    #[inline(always)]
+    fn count<const W: bool>(&mut self, n: &Near, len: f32, w: f32) {
+        let d = n.d;
+        let wish_dir = self.wish_dir;
         self.ahead += w * (d.dot(wish_dir) < -0.5 * len) as u32 as f32;
         // Jam density: COMPRESSED pairs only — a neighbor resting AT his
         // pair's rest distance contests nothing, so a formed man's

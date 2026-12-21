@@ -426,7 +426,7 @@ pub(super) fn run_in_on() -> bool {
 }
 /// The shared speed under the friction contact: two soldiers whose bodies
 /// overlap and who close faster than `share_hit` share their closing speed
-/// by weight, along the line between the two bodies (`Contact::touch`), so
+/// by weight, along the line between the two bodies (`Contact::overlap`), so
 /// a runner and the soldier he hits move on together. On under `--physics
 /// hybrid`, the default (cli.rs), and off under `--physics friction`;
 /// FL_SHARE=0 or 1 sets it under either of the two.
@@ -440,7 +440,7 @@ pub(super) fn friction_share() -> bool {
 }
 /// Two overlapping bodies share their whole closing speed when they close
 /// faster than this, m/s, and nothing when they close slower
-/// (`Contact::touch`): a touch at a walking pace is left to the setting
+/// (`Contact::overlap`): a touch at a walking pace is left to the setting
 /// apart alone, as with the shared speed off, and a runner's hit is
 /// shared.
 const SHARE_HIT: f32 = 3.0;

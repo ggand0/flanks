@@ -519,8 +519,8 @@ pub(crate) fn tick_chunk(f: &Field, rows: Rows, out: &mut ChunkOut) {
 #[inline(never)]
 fn tick_impl<const W: bool>(f: &Field, rows: Rows, out: &mut ChunkOut) {
     debug_assert_eq!(W, f.walled);
-    // The scan's scratch: the ranks of a man's candidates within its cut.
-    let mut cands: Vec<u32> = Vec::new();
+    // The scan's scratch lists.
+    let mut lists = ScanLists::default();
     for j in 0..rows.pos.len() {
         let mut s = Soldier {
             i: rows.start + j,
@@ -551,7 +551,7 @@ fn tick_impl<const W: bool>(f: &Field, rows: Rows, out: &mut ChunkOut) {
         let mut st = begin(f, &mut s);
         st.tr = tr;
         drive::<W>(f, &mut s, &mut st, out.asks);
-        scan::<W>(f, &mut s, &mut st, out, &mut cands);
+        scan::<W>(f, &mut s, &mut st, out, &mut lists);
         keep_running_in(f, &mut s, &mut st);
         look_around(f, &mut s, &mut st);
         choose_opening(f, &mut s, &mut st);
