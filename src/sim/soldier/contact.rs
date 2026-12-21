@@ -322,7 +322,7 @@ fn gather_candidates(
     // circle); a foe beyond `foe_cut` fails every foe test. The box stays
     // `scan_r`'s, which the look around him reads again (`look_around`).
     cands.clear();
-    cands.reserve(grid.box_len(p, scan_r));
+    cands.reserve(grid.box_len(p, scan_r) + crate::spatial::KEEP_SLACK);
     let cut = crate::spatial::KeepCut {
         team_bit: my_team_bit,
         me: i as u32,
@@ -330,7 +330,8 @@ fn gather_candidates(
         foe_cut2: foe_cut * foe_cut,
     };
     // SAFETY: `box_len` counts every man of the box the walk visits, and
-    // the list has room for all of them; the first `n_kept` are written.
+    // the list has room for all of them and KEEP_SLACK more; the first
+    // `n_kept` are written.
     unsafe {
         let n_kept = grid.kept_in_box(p, scan_r, &cut, cands.as_mut_ptr());
         cands.set_len(n_kept);
