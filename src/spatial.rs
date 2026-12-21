@@ -447,23 +447,6 @@ impl SpatialGrid {
         false
     }
 
-    /// How many units the cells `for_each_candidate` reads for `center`
-    /// and `radius` hold.
-    #[inline]
-    pub fn box_len(&self, center: Vec2, radius: f32) -> usize {
-        if self.dims.0 == 0 {
-            return 0;
-        }
-        let (cx0, cy0) = self.cell_coords(center - radius);
-        let (cx1, cy1) = self.cell_coords(center + radius);
-        let mut men = 0;
-        for cy in cy0..=cy1 {
-            let row = cy * self.dims.0;
-            men += (self.starts[row + cx1 + 1] - self.starts[row + cx0]) as usize;
-        }
-        men
-    }
-
     /// Every unit in grid order: his rank is his slot here.
     #[inline]
     pub fn sorted(&self) -> &[SortedUnit] {
@@ -480,49 +463,48 @@ impl SpatialGrid {
     /// visits the units of the cells `for_each_candidate` reads for
     /// `center` and `radius`, in the same order, and the rank of every
     /// man it visits who is not `cut.me` and is within his team's cut (not
-    /// d2 >= `same_cut2` for a friend, `foe_cut2` for a foe) is written to
-    /// `out`, in that order, and the count returned. Eight or four men at
+    /// d2 >= `same_cut2` for a friend, `foe_cut2` for a foe) is put in
+    /// `out`, in that order, in place of what it held. Eight or four men at
     /// a time, with the same arithmetic as one at a time.
-    ///
-    /// # Safety
-    /// `out` has room for every man in the cells of the box (`box_len`)
-    /// and KEEP_SLACK more: the eight-wide walk writes eight ranks at a
-    /// time, past the count, also for the last few men of a row.
     #[inline]
-    pub unsafe fn kept_in_box(&self, center: Vec2, radius: f32, cut: &KeepCut, out: *mut u32) -> usize {
+    pub fn kept_in_box(&self, center: Vec2, radius: f32, cut: &KeepCut, out: &mut Vec<u32>) {
+        out.clear();
         #[cfg(target_arch = "x86_64")]
         if simd_avx2() {
-            // SAFETY: the CPU has AVX2; the rest is the caller's.
+            // SAFETY: the CPU has AVX2 and POPCNT.
             return unsafe { self.kept_in_box_avx2(center, radius, cut, out) };
         }
         let lanes = KeepLanes::new(center, cut);
-        // SAFETY: the caller's.
-        self.kept_rows(center, radius, |s, e, n| unsafe {
-            keep_run(&self.sorted[s..e], s as u32, center, cut, &lanes, out, n)
+        // SAFETY: `kept_rows` gives the room `keep_run` asks for.
+        self.kept_rows(center, radius, out, |s, e, o, n| unsafe {
+            keep_run(&self.sorted[s..e], s as u32, center, cut, &lanes, o, n)
         })
     }
 
     /// `kept_in_box` eight candidates at a time, on a CPU with AVX2.
     ///
     /// # Safety
-    /// The CPU has AVX2, and `out` is as for `kept_in_box`.
+    /// The CPU has AVX2 and POPCNT.
     #[cfg(target_arch = "x86_64")]
-    #[target_feature(enable = "avx2")]
-    unsafe fn kept_in_box_avx2(&self, center: Vec2, radius: f32, cut: &KeepCut, out: *mut u32) -> usize {
+    #[target_feature(enable = "avx2,popcnt")]
+    unsafe fn kept_in_box_avx2(&self, center: Vec2, radius: f32, cut: &KeepCut, out: &mut Vec<u32>) {
         let lanes = KeepLanes::new(center, cut);
         let lanes8 = KeepLanes8::new(center, cut);
-        // SAFETY: the caller's.
-        self.kept_rows(center, radius, |s, e, n| unsafe {
-            keep_run8(&self.sorted, s, e, center, cut, &lanes, &lanes8, out, n)
+        // SAFETY: the caller's CPU; `kept_rows` gives the room `keep_run8`
+        // asks for.
+        self.kept_rows(center, radius, out, |s, e, o, n| unsafe {
+            keep_run8(&self.sorted, s, e, center, cut, &lanes, &lanes8, o, n)
         })
     }
 
     /// The walk of `kept_in_box`: each row's run of `sorted` over the box,
-    /// `run(start, end, count)` returning the new count.
+    /// `run(start, end, list, count)` writing from `list[count]` on and
+    /// returning the new count, with room in `out` for the count, the
+    /// row's men and KEEP_SLACK. `out` ends with the count's ranks.
     #[inline(always)]
-    fn kept_rows(&self, center: Vec2, radius: f32, mut run: impl FnMut(usize, usize, usize) -> usize) -> usize {
+    fn kept_rows(&self, center: Vec2, radius: f32, out: &mut Vec<u32>, mut run: impl FnMut(usize, usize, *mut u32, usize) -> usize) {
         if self.dims.0 == 0 {
-            return 0;
+            return;
         }
         let (cx0, cy0) = self.cell_coords(center - radius);
         let (cx1, cy1) = self.cell_coords(center + radius);
@@ -531,9 +513,14 @@ impl SpatialGrid {
             let row = cy * self.dims.0;
             let s = self.starts[row + cx0] as usize;
             let e = self.starts[row + cx1 + 1] as usize;
-            n = run(s, e, n);
+            // SAFETY: the first `n` are written, and the list keeps them
+            // if it grows for this row.
+            unsafe { out.set_len(n) };
+            out.reserve(e - s + KEEP_SLACK);
+            n = run(s, e, out.as_mut_ptr(), n);
         }
-        n
+        // SAFETY: the first `n` are written.
+        unsafe { out.set_len(n) };
     }
 }
 
@@ -548,7 +535,7 @@ pub struct KeepCut {
 
 /// How many ranks past the box's men `kept_in_box` may write: its last
 /// eight-wide store of a row starts at most seven men before the row's end.
-pub const KEEP_SLACK: usize = 8;
+const KEEP_SLACK: usize = 8;
 
 /// The cut runs eight men at a time where the CPU has AVX2, unless
 /// FL_SIMD=sse2 keeps it on four at a time (the same numbers either way;
