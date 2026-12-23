@@ -581,13 +581,14 @@ fn adopt_way(routes: &mut Routes, plan: Plan) {
 }
 
 /// The order regiment `gd` walks by: its order, or none while it stands
-/// off its target or holds before an enemy block (`standoff`,
-/// `skirmish_hold`). Those keep their attack order but go nowhere: their
+/// off its target, holds before an enemy block or holds a contact frame
+/// (`standoff`, `skirmish_hold`, `contact`). Those keep their attack order
+/// but go nowhere: their
 /// frame stays at the anchor and their men stand at their places round it
 /// (sim/job.rs `resolve_orders`), so a way to the order's goal is not
 /// theirs to walk.
 fn walks_to(gd: &GroupData) -> Option<Order> {
-    if gd.standoff || gd.skirmish_hold.is_some() { None } else { gd.order }
+    if gd.standoff || gd.skirmish_hold.is_some() || gd.contact { None } else { gd.order }
 }
 
 /// A new order, an arrival or a moving attack target: the route kept,
@@ -636,7 +637,13 @@ fn notice_order(
                     }
                     _ => "it had no route".to_string(),
                 };
-                let why = if gd.order.is_none() { "order ended" } else { "it stands to shoot" };
+                let why = if gd.order.is_none() {
+                    "order ended"
+                } else if gd.contact {
+                    "it holds in contact"
+                } else {
+                    "it stands to shoot"
+                };
                 info!("[route] tick {tick} regiment {g}: {why}, it holds at ({:.1}, {:.1}); {what}", a.x, a.y);
             }
             // Coming round obstacles has mixed up the ranks: the men
@@ -1208,6 +1215,26 @@ mod tests {
         routes.fill_job(&mut requests, &mut views, &mut nav, 2);
         assert!(requests.is_empty() && views.iter().all(Option::is_none));
         assert!(nav.is_some());
+    }
+
+    /// A regiment walks by its order except while it stands off its
+    /// target, holds before an enemy block or holds a contact frame: then
+    /// it walks nowhere, its route is not its way, and the order is new to
+    /// its route again once it marches on.
+    #[test]
+    fn a_regiment_in_contact_walks_by_no_order() {
+        let mut gd = GroupData::new(0, crate::unit_types::KIND_HEAVY, Vec2::ZERO, 200);
+        gd.order = Some(Order::Attack(3));
+        assert!(walks_to(&gd) == Some(Order::Attack(3)));
+        gd.contact = true;
+        assert!(walks_to(&gd).is_none());
+        gd.contact = false;
+        assert!(walks_to(&gd) == Some(Order::Attack(3)));
+        gd.standoff = true;
+        assert!(walks_to(&gd).is_none());
+        gd.standoff = false;
+        gd.skirmish_hold = Some(5);
+        assert!(walks_to(&gd).is_none());
     }
 
     /// The frame moves on by its men once a fifth of the living are past

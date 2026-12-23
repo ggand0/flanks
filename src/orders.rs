@@ -158,6 +158,11 @@ pub struct GroupData {
     /// vector, fixed when contact begins so the block cannot slide
     /// sideways while it fights.
     pub contact_lateral: f32,
+    /// When its contact frame was laid, its target's centre was a straight
+    /// walk from its block on its floor. Its men still running in after
+    /// the crash go on at the target only then (sim/job.rs `run_goals`):
+    /// with stone between, they take their places in the frame.
+    pub contact_reach: bool,
     /// Ticks this regiment has been in a real melee (engaged, with at
     /// least the count gate's share of its men fighting once); 0 when
     /// not. Men out of sight of an enemy join the fight after their own
@@ -378,6 +383,7 @@ impl GroupData {
             engage_hold: 0,
             contact: false,
             contact_lateral: 0.0,
+            contact_reach: false,
             melee_ticks: 0,
             fight_point: None,
             fight_line: f32::NAN,

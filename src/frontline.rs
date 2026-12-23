@@ -670,7 +670,7 @@ pub(crate) fn update_groups(
     let n = groups.list.len();
     let inputs = sum_inputs(&groups, routes.as_deref());
     let sums = gather_sums(&units, &runs, &inputs, n);
-    let SumInputs { cents: prev_cents, fwd, target: attack_target, open, lines: frame_lines, .. } = inputs;
+    let SumInputs { cents: prev_cents, fwd, target: attack_target, open, lines: frame_lines, nav, .. } = inputs;
     let counts: Vec<usize> = sums.iter().map(|a| a.count).collect();
     let fighting: Vec<bool> = sums.iter().map(|a| a.fight_n > 0).collect();
     let cents: Vec<Vec2> = sums
@@ -691,6 +691,7 @@ pub(crate) fn update_groups(
         attack_target: &attack_target,
         open: &open,
         frame_lines: &frame_lines,
+        nav: nav.as_deref(),
     };
     // For every attacker, whether a living friend stands between it and
     // its target, by the attack front's own test (orders.rs
@@ -779,6 +780,8 @@ struct GroupsTick<'a> {
     attack_target: &'a [Option<u32>],
     open: &'a [Vec<(u32, BlockRect)>],
     frame_lines: &'a [Option<(u32, Vec2, Vec2)>],
+    /// The grid a contact frame's place is read on, if the map has one.
+    nav: Option<&'a crate::nav::NavGrid>,
 }
 
 /// Where a regiment stands against the fight this tick (`engagement`).
@@ -988,9 +991,16 @@ fn melee_clock(g: usize, group: &mut crate::orders::GroupData, tk: &GroupsTick, 
     // An ordered target stays the fight while it has men, routing
     // too: the regiment pursues it, as its march does (orders.rs
     // `goal`), instead of turning to whatever formed enemy is near.
+    // Not from a contact frame laid with stone between the block and
+    // that target (`GroupData::contact_reach`): the regiment was met
+    // on its way round, its fight is the enemy at hand, and its men
+    // out of their ranks walking to the target's centre would walk
+    // along the foot of the wall it stands behind.
     group.fight_point = if group.melee_ticks > 0 && !group.hold && !moving {
         match group.order {
-            Some(crate::orders::Order::Attack(t)) if counts[t as usize] > 0 => {
+            Some(crate::orders::Order::Attack(t))
+                if counts[t as usize] > 0 && (!group.contact || group.contact_reach) =>
+            {
                 Some(cents[t as usize])
             }
             _ => nearest_formed,
@@ -1003,7 +1013,7 @@ fn melee_clock(g: usize, group: &mut crate::orders::GroupData, tk: &GroupsTick, 
 /// The contact frame and the fighting line.
 #[inline]
 fn contact_frame(g: usize, group: &mut crate::orders::GroupData, tk: &GroupsTick, e: &Engagement) {
-    let GroupsTick { sums, counts, cents, broken, fwd, .. } = *tk;
+    let GroupsTick { sums, counts, cents, broken, fwd, nav, .. } = *tk;
     let Engagement { engaged, lock_threshold, fight_n, line_sum, line_n, .. } = *e;
     let attacking = matches!(group.order, Some(crate::orders::Order::Attack(t))
         if counts[t as usize] > 0 && !broken[t as usize]);
@@ -1015,23 +1025,46 @@ fn contact_frame(g: usize, group: &mut crate::orders::GroupData, tk: &GroupsTick
         let r = Vec2::new(f.y, -f.x);
         if !group.contact {
             group.contact = true;
-            // Sideways the frame stays where the slots already
-            // were: an attack lays them around the target's center.
-            // Snapping to the men's average instead sent a wide
-            // line's flanks, still converging, walking back out.
-            group.contact_lateral = match group.order {
-                Some(crate::orders::Order::Attack(t)) => cents[t as usize].dot(r),
-                _ => (group.centroid - group.home_bias).dot(r),
-            };
             let mut depth = (group.centroid - group.home_bias).dot(f);
             if line_n > 0 {
                 depth = line_sum / line_n as f32 - sums[g].front_off;
             }
+            // Sideways the frame stays on its target's center while the
+            // regiment fights that target front to front: an attack lays
+            // the slots around it, and snapping to the men's average
+            // instead sent a wide line's flanks, still converging,
+            // walking back out. Front to front: its men strike the
+            // target, the target's center lies ahead of the block,
+            // within its own half width to either side, and the frame's
+            // place is a straight walk for the block on its floor. A
+            // regiment met on its way by another enemy, or with its
+            // target off to one side of its whole block (on the wall's
+            // walk far along it, in a drum, past a friend it fights
+            // beside), holds where its block stands: a frame at the
+            // target's side position would lie far along the wall's
+            // foot or in the friend's ranks, and its men would walk
+            // there.
+            let own = (group.centroid - group.home_bias).dot(r);
+            let walks = |a: Vec2, b: Vec2| nav.is_none_or(|nav| nav.walk_line_whole_on(a, group.floor, b));
+            (group.contact_lateral, group.contact_reach) = match group.order {
+                Some(crate::orders::Order::Attack(t)) => {
+                    let to = cents[t as usize];
+                    let lateral = to.dot(r);
+                    let (files, _, pitch) = crate::formation::grid(group);
+                    let half_width = (files - 1) as f32 * 0.5 * pitch.x;
+                    let front_to_front = sums[g].target_fight_n > 0
+                        && (lateral - own).abs() <= half_width
+                        && walks(group.centroid, r * lateral + f * depth);
+                    (if front_to_front { lateral } else { own }, walks(group.centroid, to))
+                }
+                _ => (own, false),
+            };
             group.anchor = r * group.contact_lateral + f * depth;
             info!("regiment {g} holds a contact frame");
         }
     } else if group.contact {
         group.contact = false;
+        group.contact_reach = false;
         info!("regiment {g} releases its contact frame");
     }
     // Its fighting line, live, for as long as its melee runs: a tenth
@@ -1425,5 +1458,99 @@ mod tests {
         // Without a grid both are past by their side of the line.
         let no_grid = regiment_sums(&cols, &runs, regiment, &[], Some((here, dir)), None);
         assert_eq!((no_grid.past, no_grid.living), (2, 2));
+    }
+
+    /// The contact frame regiment 0 lays the tick enough of its men
+    /// strike: 200 men in 20 files at `at` facing `facing`, ordered to
+    /// attack regiment 1 whose centre is `target`, with `at_target` of
+    /// its men striking that regiment, on the grid `nav`.
+    fn frame_at_contact(
+        at: Vec2,
+        floor: f32,
+        facing: f32,
+        target: Vec2,
+        at_target: u32,
+        nav: Option<&crate::nav::NavGrid>,
+    ) -> crate::orders::GroupData {
+        let mut group = crate::orders::GroupData::new(0, crate::unit_types::KIND_HEAVY, Vec2::new(500.0, 500.0), 200);
+        group.shape = crate::formation::FormShape::Rect;
+        group.files = 20;
+        group.facing = facing;
+        group.centroid = at;
+        group.floor = floor;
+        group.order = Some(crate::orders::Order::Attack(1));
+        let f = crate::formation::facing_dir(facing);
+        let units = Units::default();
+        let cols = SumColumns::of(&units);
+        let mut own = regiment_sums(&cols, &[], (at, Vec2::ZERO, f, Some(1), false), &[], None, None);
+        own.target_fight_n = at_target;
+        let other = regiment_sums(&cols, &[], (target, Vec2::ZERO, -f, None, false), &[], None, None);
+        let sums = [own, other];
+        let cents = [at, target];
+        let tk = GroupsTick {
+            sums: &sums,
+            counts: &[200, 200],
+            fighting: &[true, true],
+            cents: &cents,
+            teams: &[0, 1],
+            broken: &[false, false],
+            prev_cents: &cents,
+            fwd: &[f, -f],
+            attack_target: &[Some(1), None],
+            open: &[Vec::new(), Vec::new()],
+            frame_lines: &[None, None],
+            nav,
+        };
+        let e = Engagement { engaged: true, lock_threshold: 1, fight_n: 3, line_sum: 0.0, line_n: 0, moving: false };
+        contact_frame(0, &mut group, &tk, &e);
+        assert!(group.contact, "the frame is laid");
+        group
+    }
+
+    /// Sideways a contact frame lies on the target's centre only for a
+    /// regiment striking that target with the centre ahead of its block.
+    /// Met by another enemy, or with the target off to one side of its
+    /// whole block, it holds where its block stands.
+    #[test]
+    fn a_contact_frame_goes_to_the_targets_side_only_front_to_front() {
+        // Facing +z: the right vector is +x. The block is 20 files wide.
+        let at = Vec2::new(10.0, 0.0);
+        let ahead = Vec2::new(15.0, 40.0);
+        let aside = Vec2::new(150.0, 40.0);
+        // Its men strike the target and the target is ahead: on its centre.
+        let direct = frame_at_contact(at, 0.0, 0.0, ahead, 3, None);
+        assert_eq!((direct.contact_lateral, direct.anchor), (15.0, Vec2::new(15.0, 0.0)));
+        // Nobody strikes the target: another enemy met it. Where it stands.
+        let met = frame_at_contact(at, 0.0, 0.0, ahead, 0, None);
+        assert_eq!((met.contact_lateral, met.anchor), (10.0, at));
+        let met_far = frame_at_contact(at, 0.0, 0.0, aside, 0, None);
+        assert_eq!((met_far.contact_lateral, met_far.anchor), (10.0, at));
+        // It strikes men of a target whose centre is 140 m to its side.
+        let beside = frame_at_contact(at, 0.0, 0.0, aside, 3, None);
+        assert_eq!((beside.contact_lateral, beside.anchor), (10.0, at));
+        // With no grid every target is a straight walk.
+        assert!(direct.contact_reach && met.contact_reach && beside.contact_reach);
+    }
+
+    /// A regiment at the outer foot of the curtain wall whose target stands
+    /// on the walk above has no straight walk to it; one whose target
+    /// stands on the plain beside it has.
+    #[test]
+    fn a_target_on_the_walk_is_no_straight_walk_from_the_walls_foot() {
+        use crate::town_layout::{WALL_HALF, WALL_Z};
+        let terrain = crate::terrain::build_terrain(crate::terrain::MapKind::WallDebug);
+        let nav = crate::nav::NavGrid::build(&terrain).expect("a wall map has a grid");
+        // On the plain 15 m out from the outer face, facing the wall.
+        let at = Vec2::new(-110.0, WALL_Z + WALL_HALF + 15.0);
+        let floor = terrain.height_at(at.x, at.y);
+        let facing = std::f32::consts::PI;
+        let on_walk = Vec2::new(-105.0, WALL_Z);
+        let above = frame_at_contact(at, floor, facing, on_walk, 3, Some(&nav));
+        assert!(!above.contact_reach, "the wall stands between the block and the walk");
+        // Its frame still lies under the target, at the block's own depth.
+        assert_eq!(above.anchor, Vec2::new(-105.0, at.y));
+        let on_plain = Vec2::new(-105.0, at.y + 30.0);
+        let beside = frame_at_contact(at, floor, facing + std::f32::consts::PI, on_plain, 3, Some(&nav));
+        assert!(beside.contact_reach, "open ground lies between the block and its target");
     }
 }

@@ -2154,7 +2154,10 @@ fn resolve_orders(groups: &Groups, routes: &crate::sim::route::Routes) -> Vec<Op
 /// order's target's current centroid, on the regiment's route
 /// (orders.rs `goal` in the charge), whether or not the regiment holds a
 /// contact frame. None for a regiment with no attack order on a living
-/// target, or one standing off to shoot. Its soldiers still running in
+/// target, one standing off to shoot, or one whose contact frame was laid
+/// with no straight walk to the target (`GroupData::contact_reach`: it
+/// has dropped its route, sim/route.rs `walks_to`, and its soldiers take
+/// their places in the frame). Its soldiers still running in
 /// after the crash has ended head there (sim/soldier/ `keep_running_in`).
 fn run_goals(groups: &Groups, routes: &crate::sim::route::Routes) -> Vec<Option<Vec2>> {
     (0..groups.list.len())
@@ -2162,7 +2165,10 @@ fn run_goals(groups: &Groups, routes: &crate::sim::route::Routes) -> Vec<Option<
             let gd = &groups.list[g];
             match gd.order {
                 Some(crate::orders::Order::Attack(t))
-                    if groups.list[t as usize].count > 0 && !gd.standoff && gd.skirmish_hold.is_none() =>
+                    if groups.list[t as usize].count > 0
+                        && !gd.standoff
+                        && gd.skirmish_hold.is_none()
+                        && (!gd.contact || gd.contact_reach) =>
                 {
                     Some(routes.frame(g, groups.list[t as usize].centroid))
                 }
