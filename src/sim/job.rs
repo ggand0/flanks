@@ -244,9 +244,10 @@ pub struct TickJob {
     /// Per archer regiment: the enemy blocks its men search in, nearest
     /// first; empty when its bows have a plain target or none.
     pub(crate) search_blocks: Vec<Vec<u32>>,
-    /// Per archer regiment with fire at will on: the other enemy blocks in
-    /// range not in melee, nearest first, each with its drift, which a man
-    /// who finds no man of his regiment's target he can hit may shoot.
+    /// Per archer regiment with fire at will on, unless it shoots the block
+    /// it is ordered to attack: the other enemy blocks in range not in
+    /// melee, nearest first, each with its drift, which a man who finds no
+    /// man of his regiment's target he can hit may shoot.
     pub(crate) other_blocks: Vec<Vec<(u32, Vec2)>>,
     /// Per regiment: why its men take their knives out (archers only).
     pub(crate) sidearm: Vec<Sidearm>,
@@ -1877,8 +1878,10 @@ fn bows_target(
     scan.window = if from_busy { search_in.clone() } else { Vec::new() };
     // With fire at will on, the other blocks in range not in melee, for a
     // man who finds no man of these he can hit (soldier/fight.rs
-    // `pick_quarry`).
-    if gd.fire_at_will {
+    // `pick_quarry`). A regiment that shoots the block it is ordered to
+    // attack shoots that block only.
+    let ordered = matches!(gd.order, Some(crate::orders::Order::Attack(o)) if o as usize == t);
+    if gd.fire_at_will && !ordered {
         others.extend(scan.free.iter().filter(|&&(_, e)| e != t && live(e)).map(|&(_, e)| (e as u32, vel(e))));
     }
     let tg = &gl.list[t];
@@ -2355,6 +2358,40 @@ mod tests {
         // A target coming on leaves the place where a standing one has it.
         let still = firing_place(&g, &t, Vec2::ZERO, &terrain);
         assert_eq!(firing_place(&g, &t, Vec2::new(0.0, -4.0), &terrain), still);
+    }
+
+    /// Two enemy blocks in range, neither in melee: archers shooting at
+    /// will shoot the nearer and may shoot the other; archers ordered to
+    /// attack the nearer shoot that one only.
+    #[test]
+    fn an_ordered_target_is_the_only_block_its_archers_shoot() {
+        let terrain = build_terrain(MapKind::Grassland);
+        let enemy = |at: Vec2| {
+            let mut e = GroupData::new(1, crate::unit_types::KIND_HEAVY, at, 200);
+            e.shape = FormShape::Rect;
+            e.files = 50;
+            e.facing = facing_of(-Vec2::Y);
+            e.centroid = at;
+            e.floor = terrain.height_at(at.x, at.y);
+            e
+        };
+        let tracks = crate::arrows::RegTracks::default();
+        let shoot = |ordered: bool| {
+            let mut archers = holder(Vec2::ZERO, Vec2::ZERO);
+            archers.floor = terrain.height_at(0.0, 0.0);
+            if ordered {
+                archers.order = Some(crate::orders::Order::Attack(1));
+                archers.standoff = true;
+            }
+            // Two wide lines straight ahead, 60 m and 105 m off, both in
+            // range.
+            let gl = Groups { list: vec![archers, enemy(Vec2::new(0.0, 60.0)), enemy(Vec2::new(0.0, 105.0))] };
+            let (mut scan, mut search_in, mut others) = (ArcherScan::default(), Vec::new(), Vec::new());
+            let s = bows_target(&gl, 0, &tracks, &terrain, false, &|_: u32| false, &mut scan, &mut search_in, &mut others, 0);
+            (s.map(|s| s.t), others.iter().map(|&(b, _)| b).collect::<Vec<u32>>())
+        };
+        assert_eq!(shoot(false), (Some(1), vec![2]), "at will: the nearer block, the other as well");
+        assert_eq!(shoot(true), (Some(1), vec![]), "ordered: the ordered block only");
     }
 
     /// An enemy block at the foot of the wall below archers on its walk
