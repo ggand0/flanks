@@ -167,7 +167,7 @@ pub(crate) fn refill(units: &mut Units, groups: &mut Groups) {
 fn refill_posts(units: &mut Units, men: &[usize], gar: &Garrison) -> Vec<(usize, Vec3)> {
     let mut taken = Vec::new();
     for &lp in &gar.posts {
-        if men.iter().any(|&i| units.place[i].xz().distance_squared(lp.xz()) < 1e-4) {
+        if men.iter().any(|&i| units.place[i].distance_squared(lp) < 1e-4) {
             continue;
         }
         let reserve = |i: usize| gar.reserve.iter().any(|r| r.distance_squared(units.place[i]) < 1e-4);
@@ -179,4 +179,30 @@ fn refill_posts(units: &mut Units, men: &[usize], gar: &Garrison) -> Vec<(usize,
         }
     }
     taken
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Two posts one over the other (a roof's cover spot over a hall's
+    /// loop): the man of the lower one lives, the man of the upper one is
+    /// dead, and the reserve man takes the upper post.
+    #[test]
+    fn a_post_over_a_manned_post_is_refilled() {
+        let terrain = crate::terrain::build_terrain(crate::terrain::MapKind::Grassland);
+        let mut units = Units::default();
+        let (low, high, spare) = (Vec3::new(10.0, 2.0, 5.0), Vec3::new(10.0, 8.0, 5.0), Vec3::new(12.0, 8.0, 7.0));
+        for (k, p) in [low, high, spare].into_iter().enumerate() {
+            crate::units::push_unit(&mut units, &terrain, k as u32, DEFENDER, crate::unit_types::KIND_ARCHER, 0, p.x, p.z, Vec2::ZERO);
+            units.place[k] = p;
+            units.pos[k] = p;
+        }
+        let gar = Garrison { drum: 0, at: Vec2::ZERO, mouths: [Vec2::ZERO; 2], posts: vec![low, high], reserve: vec![spare] };
+        // Man 1, at the upper post, is dead: only men 0 and 2 live.
+        let taken = refill_posts(&mut units, &[0, 2], &gar);
+        assert_eq!(taken, vec![(2, high)]);
+        assert_eq!(units.place[2], high);
+        assert_eq!(units.place[0], low);
+    }
 }
