@@ -30,6 +30,7 @@ pub(crate) fn spawn_rout_test(units: &mut Units, terrain: &Terrain, groups: &mut
 
 /// FL_TEST_ROUT bookkeeping: blue regiment morale/state timeline.
 pub fn rout_test_log(
+    config: Res<crate::game_state::BattleConfig>,
     groups: Res<Groups>,
     stats: Res<crate::combat::CombatStats>,
     readout: Res<crate::morale::MoraleReadout>,
@@ -39,7 +40,7 @@ pub fn rout_test_log(
     // Regiment-0 morale/fatigue timeline: the rout acceptance AND a
     // line-fight probe for the front battle (flank ring must read ~0 in
     // a frontal press).
-    if (std::env::var("FL_TEST_ROUT").is_err() && std::env::var("FL_TEST_FRONT").is_err())
+    if (config.scenario != crate::game_state::Scenario::Rout && std::env::var("FL_TEST_FRONT").is_err())
         || groups.list.is_empty()
     {
         return;

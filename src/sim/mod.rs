@@ -24,6 +24,8 @@ use crate::units::Units;
 pub mod contact_viz;
 pub mod damage;
 mod diag;
+#[cfg(test)]
+pub(crate) use diag::state_hash_value;
 pub mod job;
 pub mod route;
 pub mod soldier;

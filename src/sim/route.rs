@@ -270,6 +270,12 @@ impl Routes {
         self.nav.as_deref()
     }
 
+    /// Drop the ground found about each regiment's frame: a new battle's
+    /// regiments are other ones.
+    pub fn forget_grounds(&mut self) {
+        self.grounds.clear();
+    }
+
     /// Bring the grid in step with `terrain`: built at the battle's setup
     /// and after a map change, refreshed after a crater. Returns whether
     /// it changed, in which case every route is stale.
@@ -477,6 +483,7 @@ pub fn update_routes(
     }
     if units.generation != routes.generation {
         routes.generation = units.generation;
+        routes.grounds.clear();
         routes.per.clear();
         routes.queue.clear();
         routes.outgoing.clear();

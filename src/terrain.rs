@@ -233,6 +233,11 @@ pub struct Terrain {
     /// World-space min corner.
     pub origin: Vec2,
     dirty: Vec<bool>,
+    /// A crater was carved since the map was built.
+    deformed: bool,
+    /// Goes up each time the same map is built again in place of a
+    /// deformed one (`rebuilt`), so the chunks know to follow.
+    generation: u64,
 }
 
 impl Terrain {
@@ -246,6 +251,18 @@ impl Terrain {
             (self.verts_x - 1) / CHUNK_CELLS,
             (self.verts_z - 1) / CHUNK_CELLS,
         )
+    }
+
+    /// Whether a crater was carved since the map was built.
+    pub fn is_deformed(&self) -> bool {
+        self.deformed
+    }
+
+    /// The same map as it was built, in place of this one.
+    pub(crate) fn rebuilt(&self) -> Terrain {
+        let mut terrain = build_terrain(self.kind);
+        terrain.generation = self.generation + 1;
+        terrain
     }
 
     /// The vertex heights, row-major [z][x] (`grid_verts` wide and deep):
@@ -1089,6 +1106,7 @@ impl Terrain {
 
     /// Carve a crater: smooth depression + small raised rim. Marks chunks dirty.
     pub fn carve_crater(&mut self, center: Vec2, radius: f32, depth: f32) {
+        self.deformed = true;
         let rim_r = radius * 1.35;
         let gmin = ((center - rim_r - self.origin) / CELL).floor();
         let gmax = ((center + rim_r - self.origin) / CELL).ceil();
@@ -1254,9 +1272,10 @@ pub(crate) struct TerrainChunks {
     band_material: Option<Handle<StandardMaterial>>,
     /// Every map's textures, held so a map switch finds them loaded.
     warm: Vec<Handle<Image>>,
-    /// The map the chunks show; the chunks are rebuilt when the terrain
-    /// becomes another.
-    built_for: Option<MapKind>,
+    /// The map the chunks show and its `Terrain::generation`; the chunks
+    /// are rebuilt when the terrain becomes another, or the same map
+    /// built again.
+    built_for: Option<(MapKind, u64)>,
 }
 
 const GROUND_TEXTURES: [&str; 9] = [
@@ -1714,6 +1733,8 @@ pub(crate) fn build_terrain(kind: MapKind) -> Terrain {
         classic,
         origin,
         dirty: vec![false; chunks_x * chunks_z],
+        deformed: false,
+        generation: 0,
     };
     if kind.has_wall() {
         let t = &terrain;
@@ -1854,12 +1875,12 @@ fn rebuild_chunks(
     mut commands: Commands,
     chunk_entities: Query<Entity, With<GroundChunk>>,
 ) {
-    if chunks.built_for == Some(terrain.kind) {
+    if chunks.built_for == Some((terrain.kind, terrain.generation)) {
         return;
     }
     let kind = terrain.kind;
     let t0 = Instant::now();
-    chunks.built_for = Some(kind);
+    chunks.built_for = Some((kind, terrain.generation));
     chunks.original_heights = terrain.ground_heights().to_vec();
     let material = materials.add(GroundMaterial {
         base: ground_base(),
@@ -1909,7 +1930,7 @@ fn spawn_chunks(
         .map(|path| ground_texture(&assets, path))
         .collect();
     chunks.original_heights = terrain.ground_heights().to_vec();
-    chunks.built_for = Some(terrain.kind);
+    chunks.built_for = Some((terrain.kind, terrain.generation));
     spawn_chunk_meshes(&mut commands, &terrain, &mut meshes, &mut chunks);
 }
 
@@ -2468,6 +2489,8 @@ mod tests {
             classic: true,
             origin: Vec2::ZERO,
             dirty: vec![false; CHUNKS_X * CHUNKS_Z],
+            deformed: false,
+            generation: 0,
         }
     }
 

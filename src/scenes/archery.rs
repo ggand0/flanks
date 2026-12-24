@@ -237,6 +237,7 @@ fn blocked_march_report(groups: &Groups, units: &Units, g: u32) -> String {
 /// FL_TEST_ARCHERY bookkeeping every 4 s: archer strength + ammo, the
 /// live arrow pool, and orange's bleed.
 pub(super) fn archery_log(
+    config: Res<crate::game_state::BattleConfig>,
     groups: Res<Groups>,
     units: Res<Units>,
     arrows: Res<crate::arrows::Arrows>,
@@ -244,7 +245,7 @@ pub(super) fn archery_log(
     clock: Res<BattleClock>,
     mut next: Local<PerBattle<f32>>,
 ) {
-    if std::env::var("FL_TEST_ARCHERY").is_err() || groups.list.len() < 6 {
+    if config.scenario != crate::game_state::Scenario::Archery || groups.list.len() < 6 {
         return;
     }
     let next = next.of(&clock);

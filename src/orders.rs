@@ -1427,7 +1427,7 @@ pub fn line_order(groups: &mut Groups, terrain: &Terrain, selected: &[usize], a:
 /// The player's (team 0) deployment strip: their side of the no-man's
 /// land, inside the same margins the spawner keeps. Returned as
 /// (min, max) corners in ground coordinates.
-fn deploy_zone(terrain: &Terrain) -> (Vec2, Vec2) {
+fn deploy_zone(terrain: &Terrain, open_sides: bool) -> (Vec2, Vec2) {
     let (centre, gap) = crate::regiments::army_lines(terrain.kind);
     let (mut lo, mut hi) = deploy_zone_for(terrain, gap);
     hi.y += centre;
@@ -1438,7 +1438,7 @@ fn deploy_zone(terrain: &Terrain) -> (Vec2, Vec2) {
     }
     // A setup with open sides (the demo battle) deploys out to the map's
     // sides, so a line can close the corridors past its ends.
-    if crate::battle_setup::from_env().is_some_and(|s| s.open_sides) {
+    if open_sides {
         lo.x = terrain.min().x + crate::battle_setup::OPEN_SIDE_MARGIN;
         hi.x = terrain.max().x - crate::battle_setup::OPEN_SIDE_MARGIN;
     }
@@ -1461,8 +1461,8 @@ pub(crate) fn deploy_zone_for(terrain: &Terrain, army_gap: f32) -> (Vec2, Vec2) 
 /// `anchor`: inside the deployment zone, and on a map with blocked
 /// ground, wholly on open ground (the nearest such spot within 300 m,
 /// else the zone clamp alone).
-fn clamp_anchor(anchor: Vec2, he: Vec2, terrain: &Terrain, nav: Option<&crate::nav::NavGrid>) -> Vec2 {
-    let (lo, hi) = deploy_zone(terrain);
+fn clamp_anchor(anchor: Vec2, he: Vec2, terrain: &Terrain, nav: Option<&crate::nav::NavGrid>, open_sides: bool) -> Vec2 {
+    let (lo, hi) = deploy_zone(terrain, open_sides);
     let axis = |v: f32, lo: f32, hi: f32| {
         if lo > hi { (lo + hi) * 0.5 } else { v.clamp(lo, hi) }
     };
@@ -1489,6 +1489,7 @@ fn clamp_layout_to_zone(
     layout: &mut [LinePlacement],
     terrain: &Terrain,
     nav: Option<&crate::nav::NavGrid>,
+    open_sides: bool,
 ) {
     for p in layout {
         let gd = &groups.list[p.g];
@@ -1497,7 +1498,7 @@ fn clamp_layout_to_zone(
             // (`lane_layout`), which the route grid's coarse cells do not
             // see: only the zone can move it, and moved it is a block on
             // the ground.
-            let (lo, hi) = deploy_zone(terrain);
+            let (lo, hi) = deploy_zone(terrain, open_sides);
             if p.walk.as_ref().is_none_or(|w| w.offs.iter().all(|&o| {
                 let q = w.at + o;
                 q.x >= lo.x && q.x <= hi.x && q.y >= lo.y && q.y <= hi.y
@@ -1508,7 +1509,7 @@ fn clamp_layout_to_zone(
             p.walk = None;
         }
         let he = crate::formation::block_half_extents(gd, p.files, p.facing, false);
-        p.anchor = clamp_anchor(p.anchor, he, terrain, nav);
+        p.anchor = clamp_anchor(p.anchor, he, terrain, nav, open_sides);
     }
 }
 
@@ -1547,6 +1548,7 @@ fn deploy_move(
     nav: Option<&crate::nav::NavGrid>,
     picked: &[usize],
     target: Vec2,
+    open_sides: bool,
 ) {
     if picked.is_empty() {
         return;
@@ -1556,7 +1558,7 @@ fn deploy_move(
     for &g in picked {
         let gd = &mut groups.list[g];
         let he = crate::formation::block_half_extents(gd, gd.files, gd.facing, false);
-        gd.anchor = clamp_anchor(target + (gd.centroid - centroid), he, terrain, nav);
+        gd.anchor = clamp_anchor(target + (gd.centroid - centroid), he, terrain, nav, open_sides);
         gd.order = None;
         gd.auto_order = false;
         gd.lane = false;
@@ -1567,8 +1569,8 @@ fn deploy_move(
 
 /// The deployment zone, drawn as terrain-following gizmo lines: gold
 /// boundary toward the enemy, dimmer side and back edges.
-fn draw_deploy_zone(terrain: Res<Terrain>, mut gizmos: Gizmos) {
-    let (lo, hi) = deploy_zone(&terrain);
+fn draw_deploy_zone(terrain: Res<Terrain>, deploy: Res<crate::game_state::Deployment>, mut gizmos: Gizmos) {
+    let (lo, hi) = deploy_zone(&terrain, deploy.open_sides);
     let gold = Color::srgba(0.95, 0.80, 0.30, 0.9);
     let dim = Color::srgba(0.95, 0.80, 0.30, 0.35);
     let lift = |q: Vec2| Vec3::new(q.x, terrain.height_at(q.x, q.y) + 0.5, q.y);
@@ -1665,7 +1667,7 @@ fn issue_order(
             let tight = keys.pressed(KeyCode::ControlLeft) || keys.pressed(KeyCode::ControlRight);
             drag.layout = line_layout(&groups, &terrain, &selected, start, cur, face_hint, tight);
             if deploy.active {
-                clamp_layout_to_zone(&groups, &mut drag.layout, &terrain, routes.grid());
+                clamp_layout_to_zone(&groups, &mut drag.layout, &terrain, routes.grid(), deploy.open_sides);
             }
         }
     }
@@ -1678,7 +1680,7 @@ fn issue_order(
     if drag.active {
         drag_release(&mut groups, &mut units, &terrain, &mut drag, &selected, deploy.active, start, &mut cues, t);
     } else {
-        click_release(&mut groups, &mut units, &terrain, &routes, &selection, &selected, deploy.active, start, &mut cues, t);
+        click_release(&mut groups, &mut units, &terrain, &routes, &selection, &selected, &deploy, start, &mut cues, t);
     }
     drag.active = false;
     drag.layout.clear();
@@ -1742,19 +1744,19 @@ fn click_release(
     routes: &crate::sim::route::Routes,
     selection: &Selection,
     selected: &[usize],
-    deploy_active: bool,
+    deploy: &crate::game_state::Deployment,
     start: Vec2,
     cues: &mut MessageWriter<crate::audio::UiCue>,
     t: f32,
 ) {
-    if deploy_active {
+    if deploy.active {
         // No attack targets while deploying: every click is a placement,
         // on a lane the lane's places about the click, as in battle
         // (`click_order`).
         let picked: Vec<usize> = selection.picked_controllable(groups).collect();
         if lane_at(terrain, start).is_some() {
             let mut layout = line_layout(groups, terrain, &picked, start, start, Vec2::ZERO, false);
-            clamp_layout_to_zone(groups, &mut layout, terrain, routes.grid());
+            clamp_layout_to_zone(groups, &mut layout, terrain, routes.grid(), deploy.open_sides);
             if layout.is_empty() {
                 let why = no_room_why(groups, terrain, &picked, start, start);
                 log_no_room(t, &picked, &format!("deployment click at ({:.1}, {:.1})", start.x, start.y), &why);
@@ -1762,7 +1764,7 @@ fn click_release(
             }
             deploy_place_line(groups, units, terrain, layout);
         } else {
-            deploy_move(groups, units, terrain, routes.grid(), &picked, start);
+            deploy_move(groups, units, terrain, routes.grid(), &picked, start, deploy.open_sides);
         }
         cues.write(crate::audio::UiCue::Deploy);
     } else if let Some(e) = enemy_regiment_at(groups, start) {
@@ -2224,7 +2226,7 @@ mod tests {
             }
             let (a, b) = (Vec2::new(-60.0, z + 1.0), Vec2::new(-60.0 + len, z - 1.0));
             let mut layout = line_layout(&groups, &terrain, &[0], a, b, Vec2::ZERO, false);
-            clamp_layout_to_zone(&groups, &mut layout, &terrain, nav.as_ref());
+            clamp_layout_to_zone(&groups, &mut layout, &terrain, nav.as_ref(), false);
             assert!(layout.len() == 1 && layout[0].lane, "a {len} m drag is a lane's");
             deploy_place_line(&mut groups, &mut units, &terrain, layout);
             let gd = &groups.list[0];
@@ -2267,7 +2269,7 @@ mod tests {
             apply_line_order(groups, layout, a, b);
             return placed;
         }
-        clamp_layout_to_zone(groups, &mut layout, terrain, None);
+        clamp_layout_to_zone(groups, &mut layout, terrain, None, false);
         let placed = !layout.is_empty();
         for p in layout {
             let gd = &mut groups.list[p.g];

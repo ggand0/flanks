@@ -69,12 +69,13 @@ pub(crate) fn spawn_push_test(units: &mut Units, terrain: &Terrain, groups: &mut
 /// FL_TEST_PUSH bookkeeping every 4 s: the line's men and centre, the
 /// mass's men, and how many of them are past the line.
 pub(super) fn push_test_log(
+    config: Res<crate::game_state::BattleConfig>,
     units: Res<Units>,
     groups: Res<crate::orders::Groups>,
     clock: Res<BattleClock>,
     mut next: Local<PerBattle<f32>>,
 ) {
-    if std::env::var("FL_TEST_PUSH").is_err() || groups.list.len() < 4 {
+    if config.scenario != crate::game_state::Scenario::Push || groups.list.len() < 4 {
         return;
     }
     let next = next.of(&clock);

@@ -36,12 +36,13 @@ pub(crate) fn spawn_join_test(units: &mut Units, terrain: &Terrain, groups: &mut
 /// FL_TEST_JOIN bookkeeping every 4 s: does B actually get into the
 /// ordered fight instead of stalling behind A on overflow duels?
 pub(super) fn join_test_log(
+    config: Res<crate::game_state::BattleConfig>,
     units: Res<Units>,
     groups: Res<crate::orders::Groups>,
     clock: Res<BattleClock>,
     mut next: Local<PerBattle<f32>>,
 ) {
-    if std::env::var("FL_TEST_JOIN").is_err() || groups.list.len() < 3 {
+    if config.scenario != crate::game_state::Scenario::Join || groups.list.len() < 3 {
         return;
     }
     let next = next.of(&clock);

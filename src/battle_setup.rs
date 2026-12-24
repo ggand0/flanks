@@ -154,7 +154,7 @@ impl BattleSetup {
             ai_enabled: config.ai_enabled,
             at_ease_attack: config.at_ease_attack,
             engage_near: config.engage_near,
-            open_sides: from_env().is_some_and(|s| s.open_sides),
+            open_sides: for_battle(config.scenario).is_some_and(|s| s.open_sides),
             // The field units: a tower's garrison is the battle's own.
             units: groups
                 .list

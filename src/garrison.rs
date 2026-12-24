@@ -66,8 +66,8 @@ pub fn places(t: &crate::town_layout::DrumTower) -> (Vec<Vec3>, Vec<Vec3>) {
 /// Whether a battle of `scenario` has garrisons in its towers: a battle
 /// the player fights (the menu's, a saved set-up's, the demo), not a
 /// scripted scene.
-pub fn in_battle(scenario: crate::game_state::Scenario) -> bool {
-    matches!(scenario, crate::game_state::Scenario::Normal | crate::game_state::Scenario::Demo) && !crate::game_state::scripts_active()
+pub fn in_battle(config: &crate::game_state::BattleConfig) -> bool {
+    matches!(config.scenario, crate::game_state::Scenario::Normal | crate::game_state::Scenario::Demo) && !config.scripts_active()
 }
 
 /// One garrison unit for every drum tower of the map, after the battle's

@@ -322,13 +322,22 @@ pub const CHAIN_DEPTHS: usize = 5;
 
 impl Default for DirTestStats {
     fn default() -> Self {
+        Self::for_scenario(crate::game_state::Scenario::from_env())
+    }
+}
+
+impl DirTestStats {
+    /// Empty stats for a battle of `scenario`: only the direction test and
+    /// the arena count their blows.
+    pub fn for_scenario(scenario: crate::game_state::Scenario) -> Self {
+        use crate::game_state::Scenario;
         Self {
             kills: [[0; 3]; 2],
             hits: [[0; 3]; 2],
             dmg: [[0.0; 3]; 2],
             outcomes: [[0; NUM_OUTCOMES]; 2],
             chain: [0; CHAIN_DEPTHS],
-            enabled: std::env::var("FL_TEST_DIR").is_ok() || std::env::var("FL_ARENA").is_ok(),
+            enabled: matches!(scenario, Scenario::Dir | Scenario::Arena),
         }
     }
 }

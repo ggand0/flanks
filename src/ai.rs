@@ -47,28 +47,23 @@ impl Plugin for AiPlugin {
     }
 }
 
-/// Test scripts own the orders — every automatic order source stands
-/// down. Shared with game_state (the old private env list here went
-/// stale the moment new scenarios were added: the Archery range's
-/// "static" holders charged because FL_TEST_ARCHERY wasn't on it).
-fn scripts_active() -> bool {
-    crate::game_state::scripts_active()
-}
-
-fn ai_enabled() -> bool {
+/// Whether the enemy's strategy AI plays this battle. Test scripts own the
+/// orders, so it stands down for them, and for the arena, whose enemies
+/// hold where they stand.
+fn ai_enabled(config: &crate::game_state::BattleConfig) -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     // FL_ENEMY_STATIC=1 / FL_ARENA=1: practice-dummy modes — the enemy
     // spawns in hold-position (regiments.rs, scenes/arena.rs) and the
     // strategy AI stands down, so regiments defend where they stand but
     // never advance.
-    // Launch-time knobs stay cached; the scenario check must NOT be
-    // (menu buttons swap scenarios between battles).
+    // The launch's own switches are read once; the scenario is the
+    // battle's, since the menu changes it between battles.
     let static_on = *ON.get_or_init(|| {
         !std::env::var("FL_AI").is_ok_and(|v| v == "0")
             && std::env::var("FL_ENEMY_STATIC").is_err()
             && std::env::var("FL_ARENA").is_err()
     });
-    static_on && !scripts_active()
+    static_on && config.scenario != crate::game_state::Scenario::Arena && !config.scripts_active()
 }
 
 fn ai_think(
@@ -80,7 +75,7 @@ fn ai_think(
     terrain: Res<crate::terrain::Terrain>,
     tracks: Res<crate::arrows::RegTracks>,
 ) {
-    if !config.ai_enabled || !ai_enabled() || outcome.0.is_some() {
+    if !config.ai_enabled || !ai_enabled(&config) || outcome.0.is_some() {
         return;
     }
     let (next, targets) = state.of(&clock);
@@ -187,7 +182,7 @@ fn auto_engage(
     mut groups: ResMut<Groups>,
     mut next: Local<PerBattle<f32>>,
 ) {
-    if scripts_active() || !config.at_ease_attack {
+    if config.scripts_active() || !config.at_ease_attack {
         return;
     }
     let next = next.of(&clock);

@@ -270,6 +270,17 @@ fn casualty_penalty(lost_frac: f32) -> f32 {
     pen
 }
 
+/// What `update_morale` carries from tick to tick of one battle: its tick
+/// count, each regiment's smoothed deaths and kills per second, and per
+/// team the tick its leader was lost on (0 while he lives).
+#[derive(Default)]
+pub struct MoraleState {
+    tick: u32,
+    deaths_ema: Vec<f32>,
+    kills_ema: Vec<f32>,
+    leader_lost: [u32; 2],
+}
+
 /// Per-tick regiment morale update (serial; ~200 rows). Runs after the
 /// damage apply pass so `recent_deaths`/`recent_kills` are this tick's
 /// tally, and after fatigue so the fatigue penalty is current.
@@ -279,16 +290,15 @@ pub fn update_morale(
     field: Res<InfluenceField>,
     time: Res<Time>,
     mut readout: ResMut<MoraleReadout>,
-    mut tick: Local<u32>,
-    mut deaths_ema: Local<Vec<f32>>,
-    mut kills_ema: Local<Vec<f32>>,
-    mut leader_lost: Local<[u32; 2]>,
+    clock: Res<crate::game_state::BattleClock>,
+    mut state: Local<crate::game_state::PerBattle<MoraleState>>,
     // Reused across ticks: these snapshots are rebuilt every tick and
     // would otherwise be two allocations per tick forever.
     mut broken_centroids: Local<Vec<(u8, u8, Vec2)>>,
     mut steady_centroids: Local<Vec<(usize, u8, Vec2)>>,
 ) {
     let _tick_log = crate::frame_log::tick::time(crate::frame_log::tick::Part::Morale);
+    let MoraleState { tick, deaths_ema, kills_ema, leader_lost } = state.of(&clock);
     *tick += 1;
     let dt = time.delta_secs();
     if dt <= 0.0 {
@@ -300,7 +310,7 @@ pub fn update_morale(
     kills_ema.resize(n, 0.0);
 
     assign_leaders(&mut groups);
-    let leader_term = leader_terms(&groups, &mut leader_lost, *tick, dt);
+    let leader_term = leader_terms(&groups, leader_lost, *tick, dt);
 
     // Snapshot broken/steady centroids for the neighbor terms (state
     // from last tick is fine — morale contagion is not latency-sensitive).
@@ -691,6 +701,7 @@ mod tests {
         world.insert_resource(InfluenceField::new(Vec2::splat(-100.0), Vec2::new(1600.0, 100.0)));
         world.insert_resource(MoraleReadout::default());
         world.insert_resource(Time::<()>::default());
+        world.insert_resource(crate::game_state::BattleClock::default());
         let mut system = IntoSystem::into_system(update_morale);
         system.initialize(&mut world);
 

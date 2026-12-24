@@ -1225,8 +1225,14 @@ fn toggle_archers(cmd: FormCmd, picked: Vec<usize>, groups: &mut Groups) {
 /// Consume `reform` requests and run the close-ranks check: a Rect
 /// regiment that lost enough men since it last formed compacts its grid
 /// (only out of contact — nobody dresses ranks mid-melee).
-fn apply_reforms(mut units: ResMut<Units>, mut groups: ResMut<Groups>, mut tick: Local<u32>) {
+fn apply_reforms(
+    mut units: ResMut<Units>,
+    mut groups: ResMut<Groups>,
+    clock: Res<crate::game_state::BattleClock>,
+    mut tick: Local<crate::game_state::PerBattle<u32>>,
+) {
     let _tick_log = crate::frame_log::tick::time(crate::frame_log::tick::Part::Reforms);
+    let tick = tick.of(&clock);
     *tick = tick.wrapping_add(1);
     reform_regiments(&mut units, &mut groups, *tick);
 }
