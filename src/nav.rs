@@ -1051,11 +1051,27 @@ impl NavGrid {
     /// floor (the grid crosses a drum only by its way); elsewhere a point
     /// has one floor.
     pub fn walk_line_whole_on(&self, a: Vec2, feet: f32, b: Vec2) -> bool {
-        let floor = self.towers().iter().find(|t| t.holds(b)).map(|t| t.walk);
-        self.walk_line_floors(a, b, Some((feet, floor)), f32::INFINITY)
+        self.walk_line_whole_end(a, feet, b).is_some()
     }
 
-    fn walk_line_floors(&self, a: Vec2, b: Vec2, mut floors: Option<(f32, Option<f32>)>, reach: f32) -> bool {
+    /// `walk_line_whole_on`, giving the height of the ground his feet
+    /// stand on at `b` where he walks there: the floor of the fine ground
+    /// he ends on (a drum's floor, the walk, a stair, the ground beside
+    /// them), else the grid's ground at `b`.
+    pub fn walk_line_whole_end(&self, a: Vec2, feet: f32, b: Vec2) -> Option<f32> {
+        let floor = self.towers().iter().find(|t| t.holds(b)).map(|t| t.walk);
+        self.walk_line_end(a, b, Some((feet, floor)), f32::INFINITY)
+    }
+
+    fn walk_line_floors(&self, a: Vec2, b: Vec2, floors: Option<(f32, Option<f32>)>, reach: f32) -> bool {
+        self.walk_line_end(a, b, floors, reach).is_some()
+    }
+
+    /// `walk_line_floors`, giving the height of the ground the line ends
+    /// on where it is walked: with `floors` given and the end on the fine
+    /// ground, the floor his feet reach there; off the fine ground, the
+    /// grid's ground there. None where the line is not walked.
+    fn walk_line_end(&self, a: Vec2, b: Vec2, mut floors: Option<(f32, Option<f32>)>, reach: f32) -> Option<f32> {
         let d = b - a;
         let len = d.length();
         let dir = if len > 1e-4 { d / len } else { Vec2::ZERO };
@@ -1082,24 +1098,24 @@ impl NavGrid {
             if let Some((feet, floor_b)) = floors.as_mut()
                 && let Some(here) = self.fine.as_ref().and_then(|f| f.floors(q.x, q.y))
             {
-                let Some(g) = crate::town_fill::pick(here, *feet).filter(|g| g.open()) else { return false };
+                let g = crate::town_fill::pick(here, *feet).filter(|g| g.open())?;
                 // His body steps down a step at most, as it steps up
                 // (town_layout.rs `falls`): a floor more than a step under
                 // the last one read, past the rim of a stair's opening or a
                 // roof's edge, is no floor the walk reaches.
                 if carried && crate::town_fill::over_a_step(*feet, g.h) {
-                    return false;
+                    return None;
                 }
                 if std::mem::replace(&mut first, false) {
                     need = need.min(g.sdf);
                 }
                 if g.sdf < need - 0.02 {
-                    return false;
+                    return None;
                 }
                 *feet = g.h;
                 (on_drum, carried) = (true, true);
                 if t >= len {
-                    return floor_b.is_none_or(|h| crate::town_fill::steps(h, g.h));
+                    return floor_b.is_none_or(|h| crate::town_fill::steps(h, g.h)).then_some(g.h);
                 }
                 t += (g.clear - crate::town_layout::FINE * std::f32::consts::SQRT_2).max(crate::town_layout::FINE * 0.25);
                 continue;
@@ -1107,28 +1123,28 @@ impl NavGrid {
             if let Some(fine) = self.fine.as_deref()
                 && let Some(step) = fine.line_step(q)
             {
-                let Some(step) = step else { return false };
+                let step = step?;
                 if let Some((feet, _)) = floors.as_mut() {
                     let h = self.fine_height(fine, q);
                     if std::mem::replace(&mut on_drum, false) && !crate::town_fill::steps(*feet, h) {
-                        return false;
+                        return None;
                     }
                     *feet = h;
                     carried = true;
                 }
                 if t >= len {
-                    return true;
+                    return Some(floors.map_or(0.0, |(feet, _)| feet));
                 }
                 t += step;
                 continue;
             }
-            let Some(i) = self.cell_at(q) else { return false };
+            let i = self.cell_at(q)?;
             if !self.walk[i] {
-                return false;
+                return None;
             }
             on_drum = false;
             if t >= len {
-                return true;
+                return Some(self.heights[i]);
             }
             t += (self.clear[i] - slack).max(CELL * 0.25);
         }
@@ -1172,6 +1188,79 @@ impl NavGrid {
             }
         }
         None
+    }
+
+    /// The ground about `c`: the walkable cells a man walks to from `c`'s
+    /// cell by the grid's steps (a drum's way from door to door included)
+    /// without leaving the circle of radius `r` about that cell, in index
+    /// order. Ground across a wall from `c`, or at the foot of the walk
+    /// `c` lies on, is walked to only round the wall's end or by a stair:
+    /// it is in here only where that way lies inside the circle. Empty
+    /// where `c`'s cell is not walkable. About (r / CELL)^2 * 3 cells.
+    pub fn ground_about(&self, c: Vec2, r: f32) -> Vec<u32> {
+        let Some(start) = self.cell_at(c).filter(|&i| self.walk[i]) else { return Vec::new() };
+        let centre = |i: usize| self.pos(i);
+        let mid = centre(start);
+        let mut found = vec![start as u32];
+        let mut seen: std::collections::HashSet<u32> = std::collections::HashSet::from([start as u32]);
+        let mut nb = [(0u32, 0.0f32, 0u8); NB];
+        let mut at = 0;
+        while at < found.len() {
+            let k = self.neighbours(found[at] as usize, &mut nb);
+            at += 1;
+            for &(j, _, _) in &nb[..k] {
+                if centre(j as usize).distance_squared(mid) <= r * r && seen.insert(j) {
+                    found.push(j);
+                }
+            }
+        }
+        found.sort_unstable();
+        found
+    }
+
+    /// The cell `ground_about` starts from for a point `c`, if the grid
+    /// holds it.
+    pub fn ground_cell(&self, c: Vec2) -> Option<u32> {
+        self.cell_at(c).map(|i| i as u32)
+    }
+
+    /// `p` stands on the `ground` a `ground_about` found: one of the four
+    /// cells round it is of that ground. A place within a cell of stone
+    /// has stone's cells among the four, and the ground's on its open side.
+    pub fn on_ground(&self, ground: &[u32], p: Vec2) -> bool {
+        let g = (p - self.origin) / CELL;
+        let (x0, z0) = (g.x.floor(), g.y.floor());
+        [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)].iter().any(|&(dx, dz)| {
+            let (x, z) = (x0 + dx, z0 + dz);
+            x >= 0.0
+                && z >= 0.0
+                && x < self.nx as f32
+                && z < self.nz as f32
+                && ground.binary_search(&((z as usize * self.nx + x as usize) as u32)).is_ok()
+        })
+    }
+
+    /// A man at `p` whose feet are at `feet` steps onto the `ground` a
+    /// `ground_about` found: one of its cells within two cells of him is a
+    /// straight walk for him on his floor. The grid closes every cell whose
+    /// own point lies in stone or in a drum's disc, so a place the fine
+    /// ground lets a man stand on beside a drum's base or a stair has no
+    /// open cell round it (`on_ground`); the ground it belongs to is the
+    /// one he steps onto from it. At most 25 lookups, and a short line
+    /// read for each cell of the ground among them.
+    pub fn steps_onto(&self, ground: &[u32], p: Vec2, feet: f32) -> bool {
+        let Some(i) = self.cell_at(p) else { return false };
+        let (x, z) = ((i % self.nx) as i32, (i / self.nx) as i32);
+        (-2..=2).any(|dz| {
+            (-2..=2).any(|dx| {
+                let (cx, cz) = (x + dx, z + dz);
+                if cx < 0 || cz < 0 || cx as usize >= self.nx || cz as usize >= self.nz {
+                    return false;
+                }
+                let j = cz as usize * self.nx + cx as usize;
+                ground.binary_search(&(j as u32)).is_ok() && self.walk_line_whole_on(p, feet, self.pos(j))
+            })
+        })
     }
 
     /// Every point of the line from `a` to `b` stands at least `w` from

@@ -460,6 +460,7 @@ pub(crate) fn prepare_tick(
     job.orders = resolve_orders(groups, routes);
     job.run_goal = run_goals(groups, routes);
     routes.fill_job(&mut job.plan_requests, &mut job.routes, &mut job.nav, groups.list.len());
+    routes.fill_grounds(&mut job.routes, &job.orders, groups);
     snapshot_regiments(job, groups, terrain);
     let t4 = std::time::Instant::now();
 
