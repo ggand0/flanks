@@ -157,15 +157,14 @@ pub(super) fn audit_stats(stats: &mut SimStats, sums: &NeighbourSums, pos: &[Vec
 /// diffs prove nothing; equal hashes at equal ticks do. `now` prints it
 /// on this tick whether FL_HASH is set or not.
 pub(super) fn fingerprint(tick: u32, now: bool, units: &Units) {
-static HASH_EVERY: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
-let hash_every = *HASH_EVERY.get_or_init(|| {
-    let n: u32 = std::env::var("FL_HASH").ok()?.parse().unwrap_or(0);
-    Some(if n > 1 { n } else { 150 })
-});
-if now || hash_every.is_some_and(|every| tick.is_multiple_of(every)) {
-    info!("[hash] tick {} n {} state {:016x}", tick, units.pos.len(), state_hash_value(units));
-}
-
+    static HASH_EVERY: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    let hash_every = *HASH_EVERY.get_or_init(|| {
+        let n: u32 = std::env::var("FL_HASH").ok()?.parse().unwrap_or(0);
+        Some(if n > 1 { n } else { 150 })
+    });
+    if now || hash_every.is_some_and(|every| tick.is_multiple_of(every)) {
+        info!("[hash] tick {} n {} state {:016x}", tick, units.pos.len(), state_hash_value(units));
+    }
 }
 
 /// The FNV-1a hash of the sim state: every man's position with its

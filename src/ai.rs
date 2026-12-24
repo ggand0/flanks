@@ -50,20 +50,18 @@ impl Plugin for AiPlugin {
 /// Whether the enemy's strategy AI plays this battle. Test scripts own the
 /// orders, so it stands down for them, and for the arena, whose enemies
 /// hold where they stand.
-fn ai_enabled(config: &crate::game_state::BattleConfig) -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    // FL_ENEMY_STATIC=1 / FL_ARENA=1: practice-dummy modes — the enemy
+pub(crate) fn ai_enabled(config: &crate::game_state::BattleConfig) -> bool {
+    static ENEMY_STATIC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    // FL_ENEMY_STATIC=1 / Arena: practice-dummy modes where the enemy
     // spawns in hold-position (regiments.rs, scenes/arena.rs) and the
-    // strategy AI stands down, so regiments defend where they stand but
-    // never advance.
-    // The launch's own switches are read once; the scenario is the
-    // battle's, since the menu changes it between battles.
-    let static_on = *ON.get_or_init(|| {
-        !std::env::var("FL_AI").is_ok_and(|v| v == "0")
-            && std::env::var("FL_ENEMY_STATIC").is_err()
-            && std::env::var("FL_ARENA").is_err()
-    });
-    static_on && config.scenario != crate::game_state::Scenario::Arena && !config.scripts_active()
+    // strategy AI stands down, so regiments defend where they stand.
+    // FL_AI and FL_ARENA live on BattleConfig (`ai_enabled`, `scenario`),
+    // so changing them in the menu between battles takes effect.
+    let enemy_static = *ENEMY_STATIC.get_or_init(|| std::env::var("FL_ENEMY_STATIC").is_ok());
+    config.ai_enabled
+        && !enemy_static
+        && config.scenario != crate::game_state::Scenario::Arena
+        && !config.scripts_active()
 }
 
 fn ai_think(
@@ -75,7 +73,7 @@ fn ai_think(
     terrain: Res<crate::terrain::Terrain>,
     tracks: Res<crate::arrows::RegTracks>,
 ) {
-    if !config.ai_enabled || !ai_enabled(&config) || outcome.0.is_some() {
+    if !ai_enabled(&config) || outcome.0.is_some() {
         return;
     }
     let (next, targets) = state.of(&clock);

@@ -1613,7 +1613,10 @@ mod tests {
         assert!(app_men(&fresh) > 0, "the battle has men");
 
         let mut app = small_battle_app();
+        app.insert_resource(crate::selection::ControlGroups(vec![vec![true, false]]));
         run_battle(&mut app, 60, 20);
+        assert!(app.world().resource::<crate::selection::ControlGroups>().0.is_empty(), "control groups cleared on battle setup");
+        app.world_mut().resource_mut::<crate::selection::ControlGroups>().0.push(vec![true]);
         {
             let mut terrain = app.world_mut().resource_mut::<Terrain>();
             let mid = (terrain.min() + terrain.max()) * 0.5;
@@ -1630,6 +1633,24 @@ mod tests {
         assert_eq!(second.0, want.0, "state hash");
         assert_eq!(second.1, want.1, "regiment morale");
         assert!(second.2 == want.2, "the ground's heights");
+        assert!(app.world().resource::<crate::selection::ControlGroups>().0.is_empty(), "control groups cleared for second battle");
+    }
+
+    #[test]
+    fn ai_follows_scenario_and_menu_toggle_across_battles() {
+        let mut config = BattleConfig {
+            ai_enabled: true,
+            scenario: Scenario::Arena,
+            battery_scripts: false,
+            ..default()
+        };
+        assert!(!crate::ai::ai_enabled(&config), "arena holds the enemy AI");
+        config.scenario = Scenario::Normal;
+        assert!(crate::ai::ai_enabled(&config), "a normal battle after the arena turns the AI back on");
+        config.scenario = Scenario::Demo;
+        assert!(crate::ai::ai_enabled(&config), "the demo keeps the enemy AI");
+        config.ai_enabled = false;
+        assert!(!crate::ai::ai_enabled(&config), "the menu AI toggle turns it off");
     }
 
     fn app_men(app: &App) -> usize {
