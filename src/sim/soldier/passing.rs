@@ -193,7 +193,7 @@ fn read_the_ring(f: &Field, s: &mut Soldier, st: &Step, p: Vec2, wd: Vec2, perp:
     let mut ring_aim = false;
     let my_team_bit = st.scan.my_team_bit;
     let widths = widths();
-    let mut men: [(f32, Vec2, f32); 16] = [(0.0, Vec2::ZERO, 0.0); 16];
+    let mut men: [(f32, Vec2, f32, bool); 16] = [(0.0, Vec2::ZERO, 0.0, false); 16];
     let mut n = 0usize;
     let mut own = 0usize;
     grid.for_each_candidate_vel(p, RING_SEE, |o, o_vel| {
@@ -213,7 +213,8 @@ fn read_the_ring(f: &Field, s: &mut Soldier, st: &Step, p: Vec2, wd: Vec2, perp:
             return;
         }
         let ang = (wd.x * to.y - wd.y * to.x).atan2(to.dot(wd));
-        men[n] = (ang, to, 0.5 * widths[crate::spatial::meta_pose(o.meta)].body);
+        let still = o_vel.length_squared() < QUEUE_SPEED * QUEUE_SPEED;
+        men[n] = (ang, to, 0.5 * widths[crate::spatial::meta_pose(o.meta)].body, still);
         n += 1;
         own += usize::from(crate::spatial::meta_group(o.meta) == st.gi);
     });
@@ -235,8 +236,8 @@ fn read_the_ring(f: &Field, s: &mut Soldier, st: &Step, p: Vec2, wd: Vec2, perp:
         let mut best_point = Vec2::ZERO;
         let mut best_fit = 0u8;
         for k in 0..n {
-            let (a0, q0, h0) = men[k];
-            let (a1, q1, h1) = men[(k + 1) % n];
+            let (a0, q0, h0, still0) = men[k];
+            let (a1, q1, h1, still1) = men[(k + 1) % n];
             let span = if k + 1 == n { a1 + std::f32::consts::TAU - a0 } else { a1 - a0 };
             let (point, wf) = if span > std::f32::consts::FRAC_PI_2 {
                 // Open ground between them: the way between at the
@@ -260,6 +261,15 @@ fn read_the_ring(f: &Field, s: &mut Soldier, st: &Step, p: Vec2, wd: Vec2, perp:
                 }
                 (q0 + chord * ((h0 + 0.5 * air) / len), wf)
             };
+            // A man walking a route or a way round what stands between him
+            // and his place (`Walk::rounding`) takes no crack behind him on
+            // that way between two men who stand still: it stays where it
+            // is, and leads him back the way he came, out of the cell he is
+            // in and into it again on the route's next step. A crack between
+            // men on the move opens elsewhere as they go.
+            if st.walk.rounding && still0 && still1 && point.dot(wd) <= 0.0 {
+                continue;
+            }
             let off = (wd.x * point.y - wd.y * point.x).atan2(point.dot(wd)).abs();
             let cost = off + if wf == 1 { SQUEEZE_DETOUR } else { 0.0 };
             if cost < best && way_free(terrain, p, point) {
@@ -482,7 +492,7 @@ fn aim_taken(f: &Field, i: usize, aim: Vec2, body: f32, room: Option<f32>) -> bo
 /// an enemy in reach, a comrade to either side of his way to him and a
 /// man close behind him), remembered in the sight bits until the next
 /// look.
-#[inline]
+#[inline(always)]
 pub(super) fn look_around(f: &Field, s: &mut Soldier, st: &mut Step) {
     let Field { pos_prev, orders, engaged, tick, .. } = *f;
     let i = s.i;
@@ -524,7 +534,10 @@ pub(super) fn look_around(f: &Field, s: &mut Soldier, st: &mut Step) {
     // the fight (`joining`) has his slot wish kept apart; the test reads
     // that, so it stays about his mark. A soldier still running in after
     // his regiment's crash has ended (`Step::runs_on`) has no mark to keep.
-    let slot_dir = if orders[gi].is_none() && engaged[gi] && !routed && !st.runs_on {
+    // A man walking a way round blocked ground or through a drum tower
+    // (`Walk::rounding`, as a garrison man going to a new post) is not
+    // stepping back to his mark: the men he passes stand at their own.
+    let slot_dir = if orders[gi].is_none() && engaged[gi] && !routed && !st.runs_on && !st.walk.rounding {
         if st.fight.joining { st.fight.slot_wish.normalize_or_zero() } else { desired.normalize_or_zero() }
     } else {
         Vec2::ZERO
@@ -558,6 +571,10 @@ pub(super) fn look_around(f: &Field, s: &mut Soldier, st: &mut Step) {
     // his elbow room (`elbow_room`); for everyone else, and for his sides
     // and mark, within SEP_RADIUS.
     let way_r = if st.fight.joining && !elbow_room() { ready_body() + JOIN_ROOM } else { SEP_RADIUS };
+    // The way to the fight with no melee on his regiment's clock: the way
+    // his regiment faces, or his wish for a regiment with no facing
+    // (`join_touch`, `join_way`).
+    let toward_fight = if f.form_face[gi] == Vec2::ZERO { desired.normalize_or_zero() } else { f.form_face[gi] };
     if (i as u32).wrapping_add(tick).is_multiple_of(LOOK_TICKS) {
         let mut seen = 0u16;
         if look_lanes || watch_go || slot_on {
@@ -587,7 +604,12 @@ pub(super) fn look_around(f: &Field, s: &mut Soldier, st: &mut Step) {
         // comrade who has left his rank and stands, leaves his rank too
         // (`join_touch`): he sees that comrade go and has him in his way.
         // Stopped means his own speed is under a step's pace (STEP_PACE):
-        // a soldier still running does not leave his rank.
+        // a soldier still running does not leave his rank. Only a soldier
+        // whose place lies the way his regiment faces walks on to the
+        // fight: one walking back to a place behind him, against that way,
+        // has the comrades who stop him between him and his place, not
+        // between him and a fight. The comrade he sees go stands between him
+        // and the fight.
         if join_touch()
             && st.fight.may_leave
             && !committed
@@ -598,9 +620,21 @@ pub(super) fn look_around(f: &Field, s: &mut Soldier, st: &mut Step) {
             && desired.length_squared() > 0.25
             && st.scan.crowd_still > 0.0
             && s.vel.xz().length_squared() < STEP_PACE * STEP_PACE
-            && touched(f, i, st, desired.normalize_or_zero())
+            && desired.dot(toward_fight) > 0.0
+            && touched(f, i, st, toward_fight)
         {
             seen |= SIGHT_GO | SIGHT_WAY | SIGHT_AHEAD;
+        }
+        // Out of his rank with no melee on his regiment's clock, he stays
+        // out (`decide_to_join`) while a comrade out of his rank stands
+        // ahead of him between him and the fight, as the comrade who took
+        // him out did (`out_ahead`). A comrade in his rank, at his place or
+        // walking back to it, shows him no fight to walk on to.
+        if join_touch() && committed && !in_melee && !dying && !routed {
+            seen &= !(SIGHT_WAY | SIGHT_AHEAD);
+            if best_idx == u32::MAX {
+                seen |= out_ahead(f, i, st, toward_fight, way_r);
+            }
         }
         *s.sight = (*s.sight
             & (SIGHT_GO_FAR | SIGHT_FOE | SIGHT_KNIFE_COUNT | SIGHT_KNIFE))
@@ -622,8 +656,43 @@ pub(super) fn look_around(f: &Field, s: &mut Soldier, st: &mut Step) {
     st.sight.slot_blocked = slot_blocked;
 }
 
+/// The sight bits of a living comrade out of his rank ahead of him within
+/// his scan, within 45 degrees of the way `dir` to the fight and not walking
+/// on that way faster than half a metre a second (`SIGHT_AHEAD`), and of one
+/// of them within `way_r` (`SIGHT_WAY`): the comrade whose touch took him
+/// out of his rank (`touched`) is one of them while he stands there.
+/// The look stops at the first such comrade within `way_r`, skips a man
+/// beyond `way_r` once one ahead is found, and reads a comrade's rank
+/// (`out_form`) only for a man in that cone.
+#[inline(never)]
+fn out_ahead(f: &Field, i: usize, st: &Step, dir: Vec2, way_r: f32) -> u16 {
+    let p = st.p;
+    let my_team_bit = st.scan.my_team_bit;
+    let way_r2 = way_r * way_r;
+    let mut ahead = false;
+    let way = f.grid.any_candidate_vel(p, st.scan.scan_r, |o, ov| {
+        if o.idx as usize == i
+            || (o.meta & crate::spatial::META_TEAM) != my_team_bit
+            || (o.meta & crate::spatial::META_DYING) != 0
+        {
+            return false;
+        }
+        let to = o.xz() - p;
+        let d2 = to.length_squared();
+        if ahead && d2 >= way_r2 {
+            return false;
+        }
+        if to.dot(dir) > 0.707 * d2.sqrt() && ov.dot(dir) <= 0.5 && f.out_form[o.idx as usize] {
+            ahead = true;
+            return d2 < way_r2;
+        }
+        false
+    });
+    (way as u16 * SIGHT_WAY) | (ahead as u16 * SIGHT_AHEAD)
+}
+
 /// Whether a living comrade out of his rank and standing is within
-/// SEP_RADIUS of him, within 45 degrees of his wish `wish_dir`
+/// SEP_RADIUS of him, within 45 degrees of the way `wish_dir` to the fight
 /// (`join_touch`). `look_around` asks it only of a soldier the bodies have
 /// stopped: his own speed under a step's pace.
 #[inline(never)]
@@ -1025,7 +1094,7 @@ pub(super) fn way_free(terrain: &crate::terrain::Terrain, p: Vec2, to: Vec2) -> 
 /// rear ranks of a fighting regiment keep their own rules (`close_in`),
 /// so the melee keeps its own footwork, and a squeeze ends when the
 /// fight reaches him. His state rides the `stuck` column (STUCK_*).
-#[inline]
+#[inline(always)]
 pub(super) fn try_a_side(f: &Field, s: &mut Soldier, st: &mut Step) {
     let Field { orders, engaged, anchors, home, tick, .. } = *f;
     let i = s.i;
@@ -1150,7 +1219,7 @@ fn turn_shoulders(s: &mut Soldier) {
 /// him and his mark. A man walking to the fight (`joining`) is not going
 /// to his slot, so neither touches his wish; they act on his kept slot
 /// wish, for the tick he comes back into formation.
-#[inline]
+#[inline(always)]
 pub(super) fn hold_the_frame(f: &Field, st: &mut Step) {
     let Field { contact, form_face, orders, moving, .. } = *f;
     let gi = st.gi;

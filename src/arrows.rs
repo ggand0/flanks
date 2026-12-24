@@ -77,6 +77,10 @@ pub struct ArrowSpawn {
     pub team: u8,
     /// Shooter regiment (kill attribution feeds morale).
     pub group: u32,
+    /// The man who loosed it and whether his arc was the lob, for the
+    /// arrow log (`arrow_log`).
+    pub shooter: u32,
+    pub lob: bool,
 }
 
 #[derive(Resource, Default)]
@@ -283,14 +287,15 @@ fn setup_arrow_buckets(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>)
 /// A friendly regiment as the loft test reads it (sim/job.rs
 /// `loft_blocks`): its block as its men's bodies take it up (`rect`: its
 /// outer places and a body's hit radius past them), the ground under its
-/// men's centroid (`floor`), its men's height (`head`) and its rank pitch
-/// (`rank`).
+/// men's centroid (`floor`), its men's height (`head`), its rank pitch
+/// (`rank`) and which regiment it is (`group`).
 #[derive(Clone, Copy)]
 pub struct LoftBlock {
     pub rect: crate::formation::BlockRect,
     pub floor: f32,
     pub head: f32,
     pub rank: f32,
+    pub group: u32,
 }
 
 /// Solve a launch velocity from `from` to `to`: a speed in the 20..48 m/s
@@ -304,14 +309,34 @@ pub struct LoftBlock {
 /// the archer does not loose at him. `blocks` are the shooter's side's
 /// regiments (`LoftBlock`): the flat arc lofts over a block it passes over
 /// low enough to strike a man of it (`flat_clears`), so a one-rank line
-/// shooting out over nothing of its own shoots flat.
-pub fn solve_launch(from: Vec3, to: Vec3, blocks: &[LoftBlock], terrain: &crate::terrain::Terrain) -> Option<Vec3> {
+/// shooting out over nothing of its own shoots flat. `from_floor` is the
+/// floor the shooter stands on and `to_floor` the floor under the point
+/// aimed at; the stone is read from `start` m along the line on
+/// (`along_line`). `spread` is the bow's typical miss, one standard
+/// deviation of the turn off the solved launch in heading and elevation
+/// (`missile::MISS_SD`): an arc whose typical miss would end in the stone
+/// the shooter stands on is none (`miss_clears`). With the launch, whether
+/// it is the lob.
+#[allow(clippy::too_many_arguments)]
+pub fn solve_shot(
+    from: Vec3,
+    from_floor: f32,
+    to: Vec3,
+    to_floor: f32,
+    start: f32,
+    spread: f32,
+    blocks: &[LoftBlock],
+    terrain: &crate::terrain::Terrain,
+) -> Option<(Vec3, bool)> {
     let flat = to.xz() - from.xz();
     let d = flat.length().max(0.5);
     let dir = flat / d;
     let dy = to.y - from.y;
     let g = missile::GRAVITY;
     let arc_y = |s: f32, tan: f32, vv: f32| from.y + s * tan - g * s * s * (1.0 + tan * tan) / (2.0 * vv);
+    // Where the arc is highest along the line.
+    let apex = |tan: f32, vv: f32| tan * vv / (g * (1.0 + tan * tan));
+    let line = Line { from, from_floor, dir, d, to_floor, start };
 
     let mut vv = missile::SPEED_MAX * missile::SPEED_MAX;
     let disc = vv * vv - g * (g * d * d + 2.0 * dy * vv);
@@ -327,8 +352,12 @@ pub fn solve_launch(from: Vec3, to: Vec3, blocks: &[LoftBlock], terrain: &crate:
     // (rear archers shot their own front rows), or into the hillside.
     // Only ground a man stands on counts; flat fields keep their flat
     // volleys and downhill stays a sniping shot.
-    let to_ground = terrain.height_at(to.x, to.z);
-    if !lofted && !arc_clears(from, dir, d, to_ground, |s| arc_y(s, tan, vv), terrain, true) {
+    if !lofted && !arc_clears(&line, |s| arc_y(s, tan, vv), apex(tan, vv), terrain, true) {
+        lofted = true;
+    }
+    // A flat shot whose typical miss would end in the stone he stands on,
+    // his own battlement among it, is no flat shot for him.
+    if !lofted && !miss_clears(&line, tan, vv, spread, terrain) {
         lofted = true;
     }
     if lofted {
@@ -339,13 +368,77 @@ pub fn solve_launch(from: Vec3, to: Vec3, blocks: &[LoftBlock], terrain: &crate:
         vv = (vmin2 * 1.15).clamp(missile::SPEED_MIN * missile::SPEED_MIN, missile::SPEED_MAX * missile::SPEED_MAX);
         let disc = vv * vv - g * (g * d * d + 2.0 * dy * vv);
         tan = (vv + disc.max(0.0).sqrt()) / (g * d);
-        if !arc_clears(from, dir, d, to_ground, |s| arc_y(s, tan, vv), terrain, false) {
+        if !arc_clears(&line, |s| arc_y(s, tan, vv), apex(tan, vv), terrain, false) || !miss_clears(&line, tan, vv, spread, terrain) {
             return None;
         }
     }
     let cos = 1.0 / (1.0 + tan * tan).sqrt();
     let speed = vv.sqrt();
-    Some(Vec3::new(dir.x * speed * cos, speed * tan * cos, dir.y * speed * cos))
+    Some((Vec3::new(dir.x * speed * cos, speed * tan * cos, dir.y * speed * cos), lofted))
+}
+
+/// The arc of `tan` (its launch's slope) and `vv` (its speed squared)
+/// along `line`, turned off its launch by the bow's typical miss, `spread`
+/// radians (one standard deviation of `missile::AIM_ERR` times `SIGHT_ERR`,
+/// `missile::MISS_SD`) to either side in heading and up and down in
+/// elevation (by `missile::ELEVATION_ERR` of it): each of
+/// those four shafts stays clear of the stone the shooter stands on, read
+/// as the arc test reads it (`along_line`), from where the line's reads
+/// start out to where the line first leaves the models' stone (a cell
+/// with no stone in its column), so a shot whose typical miss would end in
+/// his own parapet, merlons, sill or face is not one he takes. Past that it
+/// misses as any shot does. Nothing to read with no spread, or off the
+/// town's pieces, where the first cell read has no stone. Four walks over
+/// the cells of his own stone, each ending at the first cell past it.
+fn miss_clears(line: &Line, tan: f32, vv: f32, spread: f32, terrain: &crate::terrain::Terrain) -> bool {
+    if spread <= 0.0 || terrain.fine().is_none() {
+        return true;
+    }
+    let g = missile::GRAVITY;
+    let elevation = tan.atan();
+    let rise = spread * missile::ELEVATION_ERR;
+    [(spread, 0.0), (-spread, 0.0), (0.0, rise), (0.0, -rise)].into_iter().all(|(turn, up)| {
+        let (s, c) = turn.sin_cos();
+        let dir = Vec2::new(line.dir.x * c - line.dir.y * s, line.dir.x * s + line.dir.y * c);
+        let tan = (elevation + up).tan();
+        let arc_y = |s: f32| line.from.y + s * tan - g * s * s * (1.0 + tan * tan) / (2.0 * vv);
+        let apex = tan * vv / (g * (1.0 + tan * tan));
+        let mut clear = true;
+        // Every cell: the first with no stone ends the walk.
+        let low = |_: f32, _: f32| f32::NEG_INFINITY;
+        along_line(line.from.xz(), dir, line.d, line.start, terrain, low, |s0, s1, _, ground, col| {
+            if col == 0 {
+                return false;
+            }
+            let (ya, yb) = (arc_y(s0), arc_y(s1));
+            let lo = ya.min(yb);
+            let hi = if s0 < apex && apex < s1 { arc_y(apex) } else { ya.max(yb) };
+            let excused = if s1 >= line.d - NEAR_TARGET { line.to_floor + 0.35 } else { f32::NEG_INFINITY };
+            clear = !stone_in(ground, col, lo, hi, excused);
+            clear
+        });
+        clear
+    })
+}
+
+/// How far along a line from a man's bow the stone is first read: past
+/// his own body. On a map with the wall's pieces that is a fine cell, for
+/// the parapet or the merlon he stands behind is less than a metre before
+/// him; the vertex grid has nothing that near, and its reads start 2 m out.
+pub fn body_start(terrain: &crate::terrain::Terrain) -> f32 {
+    if terrain.fine().is_some() { crate::town_layout::FINE } else { 2.0 }
+}
+
+/// A flat line an arrow's path is read along: from `from` along `dir` for
+/// `d` metres, the shooter's floor, the floor under the man aimed at and
+/// where the reads start (`along_line`).
+struct Line {
+    from: Vec3,
+    from_floor: f32,
+    dir: Vec2,
+    d: f32,
+    to_floor: f32,
+    start: f32,
 }
 
 /// The flat arc `arc_y` (height at distance s along the line) from `from`
@@ -389,60 +482,196 @@ fn flat_clears(
     })
 }
 
-/// The arc `arc_y` (height at distance s along the line) from `from`
-/// along `dir` for `d` metres to a man standing on ground `to_ground`
-/// stays above the ground under it, and with `heads` above a head
-/// standing on ground that rises above the shooter's feet. Over the last
-/// `NEAR_TARGET` metres the shaft comes down on the man, so ground there
-/// no higher than his own does not count; a wall or its battlements
-/// before him do. Read every `d / 24` metres, never closer than 4, and
-/// near a piece every fine cell (terrain.rs `fine`), so a parapet, a
-/// merlon, a wall's face or a house in the way is met.
-fn arc_clears(
-    from: Vec3,
+/// The arc `arc_y` (height at distance s along the line, highest at
+/// `apex`) along `line` to a man standing on the floor `line.to_floor`
+/// stays clear of the ground and of the stone of the town's models, and
+/// with `heads` above a head standing on ground or stone that rises above
+/// the shooter's floor where a man may stand. Over the last `NEAR_TARGET`
+/// metres the shaft comes down on the man, so ground and stone there no
+/// higher than his own floor do not count; a wall or its battlements
+/// before him do. Read as `along_line` reads, so a parapet, a merlon, a
+/// wall's face, a vault, a lintel, a slit's sides or a house in the way
+/// is met.
+fn arc_clears(line: &Line, arc_y: impl Fn(f32) -> f32, apex: f32, terrain: &crate::terrain::Terrain, heads: bool) -> bool {
+    let head = crate::unit_types::tallest() + 0.2;
+    let d = line.d;
+    let low = |s0: f32, s1: f32| arc_y(s0).min(arc_y(s1)) - if heads { head } else { 0.0 };
+    along_line(line.from.xz(), line.dir, d, line.start, terrain, low, |s0, s1, p, g, col| {
+        let (ya, yb) = (arc_y(s0), arc_y(s1));
+        let lo = ya.min(yb);
+        let hi = if s0 < apex && apex < s1 { arc_y(apex) } else { ya.max(yb) };
+        let near = s1 >= d - NEAR_TARGET;
+        // His own floor: the shaft lands on him there.
+        let excused = if near { line.to_floor + 0.35 } else { f32::NEG_INFINITY };
+        if stone_in(g, col, lo, hi, excused) {
+            return false;
+        }
+        let top = top_below(g, col, lo);
+        !(!near && heads && s0 >= 2.0 && top > line.from_floor + 0.35 && lo < top + head && !terrain.blocked_at(p.x, p.y))
+    })
+}
+
+/// Whether there is stone, or the drawn ground, at some height from `lo`
+/// to `hi` where the drawn ground is at `g` and the stone column over it
+/// is `col` (a quarter-metre slice in each bit, town_fill.rs). Stone no
+/// higher than `excused` is left out, and the ground with it where it is
+/// no higher: a run of stone slices whose top is at or under it, the
+/// floor a man stands on; a run that reaches over it counts whole, as a
+/// parapet before him does.
+#[inline]
+pub fn stone_in(g: f32, col: u64, lo: f32, hi: f32, excused: f32) -> bool {
+    use crate::town_fill::{SLICE, SLICES};
+    if lo < g && g > excused {
+        return true;
+    }
+    if col == 0 {
+        return false;
+    }
+    let k1 = ((hi - g) / SLICE).floor();
+    if k1 < 0.0 {
+        return false;
+    }
+    let k0 = ((lo - g) / SLICE).floor().max(0.0);
+    if k0 >= SLICES as f32 || k0 > k1 {
+        return false;
+    }
+    let (k0, k1) = (k0 as u32, (k1 as u32).min(SLICES as u32 - 1));
+    let mut col = col;
+    let ke = ((excused - g) / SLICE).floor();
+    if ke >= 1.0 {
+        // The slices under it, but the run that goes on up through it.
+        let ke = (ke as u32).min(SLICES as u32);
+        let below = if ke >= SLICES as u32 { !0u64 } else { (1u64 << ke) - 1 };
+        let reaches = ke < SLICES as u32 && col >> ke & 1 == 1;
+        let gaps = !col & below;
+        let run = if !reaches { 0 } else if gaps == 0 { below } else { below & (!0u64 << (SLICES as u32 - gaps.leading_zeros())) };
+        col &= !(below & !run);
+    }
+    col & ((!0u64 >> (SLICES as u32 - 1 - k1)) & (!0u64 << k0)) != 0
+}
+
+/// The top of the stone under the height `y` in the column `col` over the
+/// drawn ground at `g`, or the ground where none is: the floor under a
+/// point.
+#[inline]
+pub fn top_below(g: f32, col: u64, y: f32) -> f32 {
+    use crate::town_fill::{SLICE, SLICES};
+    let k = ((y - g) / SLICE).floor();
+    if col == 0 || k <= 0.0 {
+        return g;
+    }
+    let under = if k >= SLICES as f32 { col } else { col & ((1u64 << k as u32) - 1) };
+    if under == 0 { g } else { g + (SLICES as u32 - under.leading_zeros()) as f32 * SLICE }
+}
+
+/// The floor under the point `p` as an arrow there meets it: near the
+/// town's pieces the top of the models' stone under it, or the drawn
+/// ground; elsewhere the ground (`Terrain::height_at`).
+#[inline]
+pub fn floor_under(terrain: &crate::terrain::Terrain, p: Vec3) -> f32 {
+    match terrain.fine() {
+        Some(f) if f.by_a_piece(p.x, p.z) => top_below(terrain.ground_at(p.x, p.z), f.column(p.x, p.z), p.y),
+        _ => terrain.height_at(p.x, p.z),
+    }
+}
+
+/// The stretch before the man aimed at, or looked at, where the ground
+/// no higher than his own is the ground he stands on and hides nothing.
+const NEAR_TARGET: f32 = 4.0;
+
+/// Read the ground and the stone along the line from `from` along `dir`
+/// from `start` to `d` metres as the arc test and the sight test read
+/// them. Over open ground a point every `d / 24` metres, never closer than
+/// 4: `visit` gets its distance along the line twice, the point, the
+/// ground's height there and no stone. In a block of cells a piece reaches
+/// into (town_layout.rs `FineGround::by_a_piece`), every fine cell the line
+/// crosses, and every sub-sample's square in a cell the stone's face
+/// crosses (`FineGround::walk_stone`): `visit` gets the stretch of the line
+/// in it (from, to), the cell's centre, the drawn ground there and the
+/// models' stone column over it. A stride over open ground ends where such
+/// a block begins, so no read steps over a piece. `visit` stops the walk by
+/// returning false, which this returns. `low` is the lowest height `visit`
+/// asks about over a stretch (from, to): a fine cell whose ground and stone
+/// all lie under it is passed over without a visit. Minus infinity visits
+/// every cell.
+#[inline]
+fn along_line(
+    from: Vec2,
     dir: Vec2,
     d: f32,
-    to_ground: f32,
-    arc_y: impl Fn(f32) -> f32,
+    start: f32,
     terrain: &crate::terrain::Terrain,
-    heads: bool,
+    low: impl Fn(f32, f32) -> f32,
+    mut visit: impl FnMut(f32, f32, Vec2, f32, u64) -> bool,
 ) -> bool {
-    /// The stretch before the man where the shaft comes down on him.
-    const NEAR_TARGET: f32 = 4.0;
-    let from_ground = terrain.height_at(from.x, from.z);
-    let head = crate::unit_types::tallest() + 0.2;
     let coarse = (d / 24.0).max(4.0);
     let fine = terrain.fine();
-    // On a map with the wall's pieces, from just past his own body: the
-    // parapet or the merlon he stands behind is less than a metre before
-    // him. The vertex grid has nothing that near, and its reads start 2 m
-    // out. His own rank's heads count from 2 m.
-    let mut s = if fine.is_some() { crate::town_layout::FINE } else { 2.0 };
+    // A crater's rim stands over the tops read as the map was built.
+    let low = |a: f32, b: f32| low(a, b) - terrain.ground_risen();
+    let mut s = start;
     while s < d {
-        let p = from.xz() + dir * s;
-        let g_s = terrain.height_at(p.x, p.y);
-        let y = arc_y(s);
-        let near = s >= d - NEAR_TARGET;
-        if near && g_s <= to_ground + 0.35 {
-            // His own ground: the shaft lands on him there.
-        } else if y < g_s {
+        let p = from + dir * s;
+        if let Some(f) = fine.filter(|f| f.by_a_piece(p.x, p.y)) {
+            // To the end of this block, the stone cell by cell.
+            let e = (s + f.block_exit(p, dir).max(1e-3)).min(d);
+            if !f.walk_stone(from, dir, s, e, low, |a, b, c, col| visit(a, b, c, terrain.ground_at(c.x, c.y), col)) {
+                return false;
+            }
+            s = e;
+            continue;
+        }
+        if !visit(s, s, p, terrain.height_at(p.x, p.y), 0) {
             return false;
         }
-        if !near && heads && s >= 2.0 && g_s > from_ground + 0.35 && y < g_s + head && !terrain.blocked_at(p.x, p.y) {
-            return false;
-        }
-        let by_a_piece = fine.is_some_and(|f| f.by_a_piece(p.x, p.y));
-        s += if by_a_piece {
-            crate::town_layout::FINE
-        } else {
-            // A stride over open ground ends where a piece's block begins:
-            // a whole one could land past the parapet and the merlons on a
-            // wall's near face, or through a house.
-            let to_piece = fine.and_then(|f| f.to_piece(p, dir, coarse)).map_or(f32::INFINITY, |e| e + 0.5 * crate::town_layout::FINE);
-            coarse.min(to_piece)
-        };
+        // A stride over open ground ends where a piece's block begins:
+        // a whole one could land past the parapet and the merlons on a
+        // wall's near face, or through a house.
+        let to_piece = fine.and_then(|f| f.to_piece(p, dir, coarse)).map_or(f32::INFINITY, |e| e + 0.5 * crate::town_layout::FINE);
+        s += coarse.min(to_piece);
     }
     true
+}
+
+/// The points up a man's body an archer looks for, as shares of the
+/// man's height over his feet: near the feet, the waist, the chest and
+/// the head.
+pub const SIGHT_SHARES: [f32; 4] = [0.1, 0.5, 0.72, 0.93];
+/// An archer's eye over his feet, as a share of his height.
+pub const EYE_SHARE: f32 = 0.93;
+
+/// How much of a man an archer sees: of the straight lines from the eye
+/// at `eye` to the four points up the body of the man whose feet are at
+/// `feet` and who stands `height` tall (`SIGHT_SHARES`), the count that
+/// no ground and no stone cuts, 0 to 4. The ground and the stone are
+/// read as the arc test reads them (`along_line`), from `start` m along
+/// the line on; other men hide nothing. Over the last metres before the
+/// man the ground and stone no higher than the floor he stands on hide
+/// nothing either. One walk along the line for the four.
+pub fn seen(eye: Vec3, feet: Vec3, height: f32, start: f32, terrain: &crate::terrain::Terrain) -> u8 {
+    let flat = feet.xz() - eye.xz();
+    let d = flat.length();
+    if d < 0.5 {
+        return 4;
+    }
+    let dir = flat / d;
+    let y = |k: usize, s: f32| eye.y + (feet.y + SIGHT_SHARES[k] * height - eye.y) * s / d;
+    // The lines still open, a bit each: the lowest of them is the first.
+    let open = std::cell::Cell::new(0b1111u8);
+    let low = |s0: f32, s1: f32| {
+        let k = open.get().trailing_zeros() as usize;
+        y(k, s0).min(y(k, s1))
+    };
+    along_line(eye.xz(), dir, d, start, terrain, low, |s0, s1, _, g, col| {
+        let excused = if s1 >= d - NEAR_TARGET { feet.y + 0.35 } else { f32::NEG_INFINITY };
+        for k in (0..4).filter(|k| open.get() >> k & 1 == 1) {
+            let (ya, yb) = (y(k, s0), y(k, s1));
+            if stone_in(g, col, ya.min(yb), ya.max(yb), excused) {
+                open.set(open.get() & !(1 << k));
+            }
+        }
+        open.get() != 0
+    });
+    open.get().count_ones() as u8
 }
 
 #[allow(clippy::too_many_arguments)] // bevy system params
@@ -509,6 +738,12 @@ fn update_arrows(
             arrows.launch_vel.push(s.vel);
             arrows.age.push(0);
             arrows.next_id = arrows.next_id.wrapping_add(1);
+            if arrow_log() {
+                info!(
+                    "[arrow] tick {} loose {id} team {} group {} man {} lob {} from {:.2},{:.2},{:.2} vel {:.2},{:.2},{:.2}",
+                    *tick, s.team, s.group, s.shooter, s.lob as u8, s.pos.x, s.pos.y, s.pos.z, s.vel.x, s.vel.y, s.vel.z
+                );
+            }
         }
     }
 
@@ -526,6 +761,10 @@ fn update_arrows(
         jit: f32,
         /// False for a shaft that glanced off: heard, nothing else.
         wound: bool,
+        /// For the strike log (`strike_log`): where and how fast the shaft
+        /// left the bow, and its velocity at the strike.
+        shot: Option<(Vec3, Vec3, Vec3)>,
+        id: u32,
     }
     let mut hits: Vec<Hit> = Vec::new();
     let strike_band = crate::unit_types::tallest() + STRIKE_MARGIN;
@@ -550,7 +789,12 @@ fn update_arrows(
         // Near a piece the whole step is read, not its end: a merlon or a
         // rail is thinner than an arrow's step.
         let wall_t = flight_hit(&terrain, prev, p);
-        let ground = terrain.height_at(p.x, p.z);
+        if arrow_log() {
+            audit_step(&terrain, arrows.id[i], *tick, prev, p, wall_t);
+        }
+        // The floor under the shaft: men stand on it, and the shaft that
+        // falls through it is planted there.
+        let ground = floor_under(&terrain, p);
         if wall_t.is_none() && p.y.min(prev.y) > ground + strike_band {
             i += 1;
             continue;
@@ -605,11 +849,17 @@ fn update_arrows(
                     from_dir: -v.xz().normalize_or_zero(),
                     jit: 0.85 + 0.3 * hash01(seed),
                     wound: hash01(seed ^ 0x6A09_E667) < wound_share(),
+                    shot: strike_log().then(|| (arrows.launch[i], arrows.launch_vel[i], v)),
+                    id: arrows.id[i],
                 });
                 stats.hits += 1;
                 stats.landed += 1;
                 if viz {
                     marks.push(units.pos[u], Mark::Man, now);
+                }
+                if arrow_log() {
+                    let at = units.pos[u];
+                    info!("[arrow] tick {} end {} man {u} at {:.2},{:.2},{:.2}", *tick, arrows.id[i], at.x, at.y, at.z);
                 }
                 arrows.swap_remove(i);
                 continue;
@@ -635,8 +885,11 @@ fn update_arrows(
                 se.push_arrow_ground(q);
             }
             if viz {
-                let stone = terrain.fine().is_some_and(|f| f.solid(q.x, q.z));
+                let stone = terrain.fine().is_some_and(|f| f.column(q.x, q.z) != 0);
                 marks.push(q, if stone { Mark::Stone } else { Mark::Ground }, now);
+            }
+            if arrow_log() {
+                info!("[arrow] tick {} end {} stone at {:.2},{:.2},{:.2}", *tick, arrows.id[i], q.x, q.y, q.z);
             }
             arrows.swap_remove(i);
             continue;
@@ -663,6 +916,9 @@ fn update_arrows(
             }
             if viz {
                 marks.push(Vec3::new(p.x, ground, p.z), Mark::Ground, now);
+            }
+            if arrow_log() {
+                info!("[arrow] tick {} end {} ground at {:.2},{:.2},{:.2}", *tick, arrows.id[i], p.x, ground, p.z);
             }
             arrows.swap_remove(i);
             continue;
@@ -699,6 +955,9 @@ fn update_arrows(
         if h.wound {
             units.hp[v] -= dmg;
             units.flash[v] = 4;
+        }
+        if let Some(shot) = h.shot {
+            log_strike(*tick, h.id, &units, &terrain, v, h.team, shot, h.wound && units.hp[v] <= 0.0);
         }
         if let Some(se) = sounds.as_deref_mut() {
             // A shaft cannot be parried: shield or armour takes it.
@@ -761,6 +1020,9 @@ fn update_arrows(
             }
         }
     }
+    if strike_log() && tick.is_multiple_of(300) {
+        log_alive(*tick, &units, &stats);
+    }
     if tally_log() && tick.is_multiple_of(120) {
         log_tally(*tick, &stats, arrows.len());
     }
@@ -770,6 +1032,105 @@ fn update_arrows(
 fn tally_log() -> bool {
     static T: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *T.get_or_init(|| std::env::var("FL_TEST_ARCHERY").is_ok())
+}
+
+/// FL_LOG_ARROWS=1 logs every arrow loosed (where from, how fast) and
+/// where each ended (on a man, the stone or the ground), and checks every
+/// step of every flight against the stone (`audit_step`).
+fn arrow_log() -> bool {
+    static T: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *T.get_or_init(|| std::env::var("FL_LOG_ARROWS").is_ok_and(|v| v == "1"))
+}
+
+/// The arrow log's check of one step of a flight, `a` to `b`, that struck
+/// stone at the share `hit` of it or nothing: every centimetre of it up
+/// to there is clear of the stone as the sim holds it (`column_at`), else
+/// the step is logged as one through stone.
+fn audit_step(terrain: &crate::terrain::Terrain, id: u32, tick: u32, a: Vec3, b: Vec3, hit: Option<f32>) {
+    let Some(f) = terrain.fine() else { return };
+    let end = hit.unwrap_or(1.0);
+    let n = ((b - a).length() * end / 0.01).ceil() as usize;
+    for k in 0..n {
+        let q = a.lerp(b, end * k as f32 / n.max(1) as f32);
+        if !f.by_a_piece(q.x, q.z) {
+            continue;
+        }
+        // The stone stands on the drawn ground at its cell's middle.
+        let c = f.origin() + (((q.xz() - f.origin()) / crate::town_layout::FINE).floor() + 0.5) * crate::town_layout::FINE;
+        let col = f.column_at(q.x, q.z);
+        if col != 0 && stone_in(terrain.ground_at(c.x, c.y), col, q.y, q.y, terrain.ground_at(c.x, c.y)) {
+            info!("[arrow-audit] tick {tick} arrow {id} in stone at {:.2},{:.2},{:.2}", q.x, q.y, q.z);
+            return;
+        }
+    }
+}
+
+/// FL_LOG_STRIKES=1 logs every arrow that strikes a man (`log_strike`)
+/// and the men alive on each side every 30 s.
+fn strike_log() -> bool {
+    static T: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *T.get_or_init(|| std::env::var("FL_LOG_STRIKES").is_ok_and(|v| v == "1"))
+}
+
+/// One strike for `strike_log`: the tick, the shooter's team and where
+/// his bow was, the victim's team, where he stands and his height over
+/// the drawn ground, the flat distance between them, the shaft's descent
+/// at the strike (degrees under the flat), whether the launch was the
+/// lob (the high root of its arc: steeper than the arc of least speed),
+/// how many of the four points up the victim's body the shooter's eye
+/// sees from where he loosed (`seen`), and whether the strike killed.
+#[allow(clippy::too_many_arguments)]
+fn log_strike(
+    tick: u32,
+    id: u32,
+    units: &crate::units::Units,
+    terrain: &crate::terrain::Terrain,
+    v: usize,
+    team: u8,
+    (from, launch_vel, vel): (Vec3, Vec3, Vec3),
+    killed: bool,
+) {
+    let archer = crate::unit_types::half_height(crate::unit_types::KIND_ARCHER as usize);
+    let shooter_feet = from.y - 2.0 * archer - LAUNCH_OVER_HEAD;
+    let eye = Vec3::new(from.x, shooter_feet + EYE_SHARE * 2.0 * archer, from.z);
+    let hh = crate::unit_types::half_height(units.kind[v] as usize);
+    let at = units.pos[v];
+    let feet = Vec3::new(at.x, at.y - hh, at.z);
+    let flat = (at.xz() - from.xz()).length();
+    let descent = (-vel.y).atan2(vel.xz().length()).to_degrees();
+    // The arc of least speed leaves at half the angle between the line
+    // to the man and the vertical.
+    let least = 0.5 * (std::f32::consts::FRAC_PI_2 + (feet.y + hh - from.y).atan2(flat));
+    let lob = launch_vel.y.atan2(launch_vel.xz().length()) > least;
+    info!(
+        "[strike] tick {tick} arrow {id} from {team} at {:.1},{:.1},{:.1} to {} at {:.1},{:.1},{:.1} over {:.1} dist {flat:.1} descent {descent:.1} lob {} seen {} killed {}",
+        from.x,
+        from.y,
+        from.z,
+        units.team[v],
+        feet.x,
+        feet.y,
+        feet.z,
+        feet.y - terrain.ground_at(feet.x, feet.z),
+        lob as u8,
+        seen(eye, feet, 2.0 * hh, body_start(terrain), terrain),
+        killed as u8,
+    );
+}
+
+/// The men alive on each side and the arrows each has loosed, for
+/// `strike_log`.
+fn log_alive(tick: u32, units: &crate::units::Units, stats: &ArrowStats) {
+    let mut alive = [0usize; 2];
+    for i in 0..units.len() {
+        if units.death_t[i] == 0 && units.hp[i] > 0.0 {
+            alive[(units.team[i] as usize).min(1)] += 1;
+        }
+    }
+    info!(
+        "[strike-alive] tick {tick} team0 {} team1 {} loosed {} {}",
+        alive[0], alive[1], stats.loosed_team[0], stats.loosed_team[1]
+    );
 }
 
 /// The calibration tally: arrows loosed and ended, and by kind
@@ -859,12 +1220,14 @@ fn sync_arrow_instances(
     }
 }
 
-/// Where in its step `a` to `b` an arrow by a piece strikes the floor or
-/// the stone under it, as the share of the step (0 to 1), None where it
-/// strikes nothing there or the step passes no block a piece reaches
-/// into (town_layout.rs `FineGround::to_piece`). Read every fine cell
-/// (terrain.rs `fine`), so a merlon, a parapet or a rail in the step is
-/// met; skipped for an arrow above the tallest piece.
+/// Where in its step `a` to `b` an arrow by a piece strikes the drawn
+/// ground or the models' stone, as the share of the step (0 to 1) where
+/// it enters the cell, or the sub-sample's square, it strikes in; None
+/// where it strikes nothing there or the step passes no block a piece
+/// reaches into (town_layout.rs `FineGround::to_piece`). The step is read
+/// cell by cell (`FineGround::walk_stone`), its height across each, so a
+/// merlon, a rail, a lintel or a slit's side in the step is met and the
+/// slit's opening passes it; skipped for an arrow above the tallest piece.
 fn flight_hit(terrain: &crate::terrain::Terrain, a: Vec3, b: Vec3) -> Option<f32> {
     let f = terrain.fine()?;
     let (flat, len) = ((b - a).xz(), (b - a).xz().length());
@@ -875,11 +1238,22 @@ fn flight_hit(terrain: &crate::terrain::Terrain, a: Vec3, b: Vec3) -> Option<f32
     if a.y.min(b.y) > terrain.ground_at(b.x, b.z) + crate::town_layout::TALLEST {
         return None;
     }
-    let n = ((b - a).xz().length() / crate::town_layout::FINE).ceil().max(1.0) as usize;
-    (1..=n).map(|k| k as f32 / n as f32).find(|&t| {
-        let q = a.lerp(b, t);
-        q.y <= terrain.height_at(q.x, q.z)
-    })
+    let dir = if len > 1e-6 { flat / len } else { Vec2::X };
+    let y = |s: f32| if len > 1e-6 { a.y + (b.y - a.y) * s / len } else { a.y };
+    let mut hit = None;
+    f.walk_stone(a.xz(), dir, 0.0, len, |_, _| f32::NEG_INFINITY, |s0, s1, c, col| {
+        let (ya, yb) = if len > 1e-6 { (y(s0), y(s1)) } else { (a.y, b.y) };
+        // The drawn ground where the shaft is at either end of the
+        // stretch; the stone stands on it at the cell's middle.
+        let (qa, qb) = (a.xz() + dir * s0, a.xz() + dir * s1);
+        let under = ya < terrain.ground_at(qa.x, qa.y) || yb < terrain.ground_at(qb.x, qb.y);
+        if under || stone_in(terrain.ground_at(c.x, c.y), col, ya.min(yb), ya.max(yb), f32::NEG_INFINITY) {
+            hit = Some(if len > 1e-6 { s0 / len } else { 0.0 });
+            return false;
+        }
+        true
+    });
+    hit
 }
 
 /// FL_ARROW_VIZ=1: the arrow view. Each flying arrow's path from its bow
@@ -973,8 +1347,13 @@ fn sync_stuck_instances(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The launch with no miss read (`solve_shot`).
+    fn solve_launch(from: Vec3, from_floor: f32, to: Vec3, to_floor: f32, start: f32, blocks: &[LoftBlock], terrain: &crate::terrain::Terrain) -> Option<Vec3> {
+        solve_shot(from, from_floor, to, to_floor, start, 0.0, blocks, terrain).map(|s| s.0)
+    }
     use crate::terrain::{build_terrain, MapKind};
-    use crate::town_layout::{WALK, WALL_Z};
+    use crate::town_layout::{FINE, WALK, WALL_Z};
 
     /// The pitch of a launch above the flat: rise over run.
     fn climb(v: Vec3) -> f32 {
@@ -993,7 +1372,8 @@ mod tests {
         let (a, b) = (Vec2::ZERO, Vec2::new(0.0, 100.0));
         let from = Vec3::new(a.x, h(a) + tallest + LAUNCH_OVER_HEAD, a.y);
         let to = Vec3::new(b.x, h(b) + AIM_HEIGHT * tallest, b.y);
-        let flat = solve_launch(from, to, &[], &terrain).expect("a shot");
+        let start = body_start(&terrain);
+        let flat = solve_launch(from, h(a), to, h(b), start, &[], &terrain).expect("a shot");
         assert!(climb(flat) < 0.4, "the open shot is flat: {}", climb(flat));
         let centre = Vec2::new(0.0, 50.0);
         let block = LoftBlock {
@@ -1001,12 +1381,13 @@ mod tests {
             floor: h(centre),
             head: tallest,
             rank: 1.5,
+            group: 0,
         };
         // The flat arc at the block's middle, 1.3 m over its heads and more.
         let (vh, tan) = (flat.xz().length(), climb(flat));
         let arc = |s: f32| from.y + s * tan - missile::GRAVITY * s * s / (2.0 * vh * vh);
         assert!(arc(50.0) > block.floor + tallest + 1.3);
-        let shot = solve_launch(from, to, &[block], &terrain).expect("a shot");
+        let shot = solve_launch(from, h(a), to, h(b), start, &[block], &terrain).expect("a shot");
         assert!(climb(shot) > 0.7, "the shot over the block is lofted: {}", climb(shot));
     }
 
@@ -1025,13 +1406,15 @@ mod tests {
             floor: terrain.height_at(centre.x, centre.y),
             head: tallest,
             rank,
+            group: 0,
         };
         let man = Vec2::new(120.0, WALL_Z + 30.0);
         let to = Vec3::new(man.x, terrain.height_at(man.x, man.y) + AIM_HEIGHT * tallest, man.y);
         let launch = |z: f32| Vec3::new(centre.x, block.floor + tallest + LAUNCH_OVER_HEAD, z);
-        let rear = solve_launch(launch(WALL_Z - 1.5 * rank), to, &[block], &terrain).expect("a shot");
+        let shot = |z: f32| solve_launch(launch(z), block.floor, to, to.y - AIM_HEIGHT * tallest, FINE, &[block], &terrain);
+        let rear = shot(WALL_Z - 1.5 * rank).expect("a shot");
         assert!(climb(rear) > 0.7, "the rear rank's shot is lofted: {}", climb(rear));
-        let front = solve_launch(launch(WALL_Z + 1.5 * rank), to, &[block], &terrain).expect("a shot");
+        let front = shot(WALL_Z + 1.5 * rank).expect("a shot");
         assert!(climb(front) < 0.4, "the front rank's shot is flat: {}", climb(front));
     }
 
@@ -1063,10 +1446,8 @@ mod tests {
             let from = Vec3::new(x, terrain.height_at(x, z) + 1.5, z);
             let d = (to.xz() - from.xz()).length();
             let line = |s: f32| from.y + (to.y - from.y) * s / d;
-            assert!(
-                !arc_clears(from, Vec2::NEG_Y, d, floor, line, &terrain, false),
-                "a straight shot from {out} m out passes the merlon"
-            );
+            let l = Line { from, from_floor: from.y - 1.5, dir: Vec2::NEG_Y, d, to_floor: floor, start: FINE };
+            assert!(!arc_clears(&l, line, f32::NEG_INFINITY, &terrain, false), "a straight shot from {out} m out passes the merlon");
             out += 0.37;
         }
     }
@@ -1094,7 +1475,8 @@ mod tests {
             let from = Vec3::new(x, terrain.height_at(x, man.y) + 1.5, man.y);
             let d = (to.xz() - from.xz()).length();
             let line = |s: f32| from.y + (to.y - from.y) * s / d;
-            arc_clears(from, Vec2::NEG_X, d, floor, line, &terrain, false)
+            let l = Line { from, from_floor: from.y - 1.5, dir: Vec2::NEG_X, d, to_floor: floor, start: FINE };
+            arc_clears(&l, line, f32::NEG_INFINITY, &terrain, false)
         };
         let (behind, beside) = (Vec2::new(lo.x - 1.0, house.pos.y), Vec2::new(lo.x - 1.0, hi.y + 2.0));
         let mut out = 20.0f32;
@@ -1105,47 +1487,314 @@ mod tests {
         }
     }
 
-    /// An arrow at chest height through the gatehouse's gate block, on its
-    /// edge strips outside the bridge, strikes the block: it stands at the
-    /// walk's height with its kerb, parapet and merlons, out to the drums.
+    /// From the slope 80 m out, an archer sees nothing of a man on the
+    /// walk behind a merlon, and of a man in the gap beside it the body
+    /// over the parapet but not his feet; on open grass he sees a man
+    /// 100 m off whole.
     #[test]
-    fn an_arrow_through_the_gate_blocks_edge_strips_strikes_the_block() {
+    fn a_merlon_hides_a_man_on_the_walk_and_a_gap_shows_him_over_the_parapet() {
         let terrain = build_terrain(MapKind::WallDebug);
-        for z in [WALL_Z - 4.5, WALL_Z + 4.5] {
-            let mut x = -5.75f32;
-            while x < 5.5 {
-                let at = |x: f32| Vec3::new(x, terrain.ground_at(x, z) + 1.2, z);
-                assert!(flight_hit(&terrain, at(x), at(x + 0.5)).is_some(), "an arrow from ({x}, {z}) at chest height flies through the block");
-                x += 0.5;
+        let tall = crate::unit_types::half_height(crate::unit_types::KIND_ARCHER as usize) * 2.0;
+        let stand = |t: &crate::terrain::Terrain, x: f32, z: f32| Vec3::new(x, t.height_at(x, z), z);
+        // A gap's middle and a merlon's on the curtain east of the stair.
+        let z = WALL_Z + 2.4;
+        let out = stand(&terrain, 44.0, WALL_Z + 4.0 + 80.0);
+        let eye = out + Vec3::Y * EYE_SHARE * tall;
+        let gap = seen(eye, stand(&terrain, 44.0, z), tall, FINE, &terrain);
+        assert!((2..4).contains(&gap), "a man in a gap shows his body over the parapet: {gap}");
+        assert_eq!(seen(eye, stand(&terrain, 45.0, z), tall, FINE, &terrain), 0, "a man behind a merlon is hidden");
+        let grass = build_terrain(MapKind::Grassland);
+        let (a, b) = (stand(&grass, 0.0, -50.0), stand(&grass, 0.0, 50.0));
+        assert_eq!(seen(a + Vec3::Y * EYE_SHARE * tall, b, tall, 2.0, &grass), 4, "a man on open grass is seen whole");
+    }
+
+    /// Whether the town's models have stone at the height `y` over the
+    /// point `p`, by rays cast there exactly (town_fill.rs `spans_at`).
+    fn model_stone(terrain: &crate::terrain::Terrain, pieces: &[crate::town_layout::Piece], p: Vec2, y: f32) -> bool {
+        let ms = crate::town_fill::models();
+        let over = y - terrain.ground_at(p.x, p.y);
+        pieces.iter().any(|q| ms.of(q.kind).spans_at(q.local_point(p)).iter().any(|s| s[0] <= over && over <= s[1]))
+    }
+
+    /// Short level arrow steps round the gatehouse and a tower, at the
+    /// heights of the doors, the loops, the vaults, the roof and the
+    /// merlons: a step through stone the models have all round it strikes,
+    /// and a step with no stone near it passes. The models' own rays are
+    /// the judge, a sixteenth of a metre and a slice either way left to the
+    /// cells.
+    #[test]
+    fn an_arrow_meets_the_models_stone_where_they_have_it() {
+        let terrain = build_terrain(MapKind::WallDebug);
+        let pieces = crate::town_layout::pieces(MapKind::WallDebug);
+        let (mut struck, mut passed) = (0, 0);
+        for (cx, half) in [(0.0f32, 17.0f32), (80.0, 9.0)] {
+            let mut k = 0u32;
+            while k < 6000 {
+                k += 1;
+                let r = |salt: u32| crate::units::hash01(k.wrapping_mul(0x9E37_79B1) ^ salt);
+                let at = Vec2::new(cx + (2.0 * r(1) - 1.0) * half, WALL_Z + (2.0 * r(2) - 1.0) * 9.0);
+                let y = terrain.ground_at(at.x, at.y) + 0.5 + 13.5 * r(3);
+                let dir = Vec2::from_angle(r(4) * std::f32::consts::TAU);
+                let (a, b) = (at - dir * 0.2, at + dir * 0.2);
+                // Stone, or none, all round the step: a band of a sixteenth
+                // of a metre beside it and a slice over and under it.
+                let all = |want: bool| {
+                    (0..=8).all(|j| {
+                        let q = a.lerp(b, j as f32 / 8.0);
+                        [Vec2::ZERO, Vec2::X * 0.07, -Vec2::X * 0.07, Vec2::Y * 0.07, -Vec2::Y * 0.07]
+                            .iter()
+                            .all(|&o| [-0.26, 0.0, 0.26].iter().all(|&dy| model_stone(&terrain, &pieces, q + o, y + dy) == want))
+                    })
+                };
+                let hit = flight_hit(&terrain, Vec3::new(a.x, y, a.y), Vec3::new(b.x, y, b.y)).is_some();
+                if all(true) {
+                    assert!(hit, "a step through stone at ({at}, {y}) passes");
+                    struck += 1;
+                } else if all(false) && terrain.ground_at(at.x, at.y) < y - 0.3 {
+                    assert!(!hit, "a step through the air at ({at}, {y}) strikes");
+                    passed += 1;
+                }
+            }
+        }
+        assert!(struck > 500 && passed > 500, "steps through stone {struck}, through the air {passed}");
+    }
+
+    /// The drum at x = 80 on Wall Debug and its tower as men climb it.
+    fn tower_80(terrain: &crate::terrain::Terrain) -> crate::town_layout::DrumTower {
+        let fine = terrain.fine().expect("the wall's fine ground");
+        fine.towers().iter().find(|t| (t.centre.x - 80.0).abs() < 0.5).expect("the tower at 80").clone()
+    }
+
+    /// A level shaft from each arrow loop's place out along its slit,
+    /// between its sill and its head, passes the slit; the same shaft 0.3 m
+    /// beside it meets the stone at the slit's throat.
+    #[test]
+    fn a_shaft_through_a_slit_passes_and_one_beside_it_stops() {
+        let terrain = build_terrain(MapKind::WallDebug);
+        let t = tower_80(&terrain);
+        assert_eq!(t.loops.len(), 6);
+        for (at, face) in t.loops.iter().zip(&t.loop_face) {
+            let y = terrain.ground_at(at.x, at.z) + 9.5;
+            let side = Vec2::new(-face.y, face.x);
+            let shaft = |off: f32| {
+                let a = at.xz() + side * off;
+                let b = a + *face * 4.0;
+                flight_hit(&terrain, Vec3::new(a.x, y, a.y), Vec3::new(b.x, y, b.y))
+            };
+            assert!(shaft(0.0).is_none(), "the shaft out of the loop at {at} meets stone");
+            assert!(shaft(0.3).is_some() && shaft(-0.3).is_some(), "a shaft 0.3 m beside the loop at {at} passes");
+        }
+    }
+
+    /// From each loop's slit (`Slit`), at chest height inside its sill and
+    /// head, an arc reaches a man on the ground 60 m out straight along
+    /// the loop's axis and 30 degrees off it, and none 75 degrees off it:
+    /// the slit's throat, 0.3 m wide, decides.
+    #[test]
+    fn a_shot_from_a_slit_reaches_its_field_and_no_farther() {
+        let terrain = build_terrain(MapKind::WallDebug);
+        let t = tower_80(&terrain);
+        let tallest = crate::unit_types::tallest();
+        for (k, sl) in t.loop_slit.iter().enumerate() {
+            let face = t.loop_face[k];
+            let from = Vec3::new(sl.pivot.x, 0.5 * (sl.sill + sl.head), sl.pivot.y);
+            let shot = |deg: f32| {
+                let dir = Vec2::from_angle(deg.to_radians()).rotate(face);
+                let q = sl.pivot + dir * 60.0;
+                let floor = terrain.height_at(q.x, q.y);
+                let to = Vec3::new(q.x, floor + AIM_HEIGHT * tallest, q.y);
+                solve_launch(from, t.walk, to, floor, 0.0, &[], &terrain).is_some()
+            };
+            for deg in [0.0, 30.0, -30.0] {
+                assert!(shot(deg), "loop {k}: no arc {deg} degrees off its axis");
+            }
+            for deg in [75.0, -75.0] {
+                assert!(!shot(deg), "loop {k}: an arc {deg} degrees off its axis");
             }
         }
     }
 
-    /// An arrow over a drum's roof just under the merlons' tips strikes a
-    /// merlon on the rim and passes a gap between two, and just over the
-    /// parapet in a gap it strikes the parapet: a tower's 24 merlons and a
-    /// gatehouse drum's 18, the first toward +x.
+    /// From the hall of the tower at x = 80, under its vault, no arc
+    /// reaches a man on the ground 60 m out whose line from the hall leaves
+    /// the drum between a door and a loop: a lob meets the vault, a flat
+    /// shot the drum's wall.
     #[test]
-    fn an_arrow_over_a_drums_rim_meets_its_merlons_and_its_parapet() {
+    fn a_lob_from_the_hall_meets_its_vault() {
         let terrain = build_terrain(MapKind::WallDebug);
-        let tower = Vec2::new(crate::town_layout::TOWERS_X[1], WALL_Z);
-        let gate_drum = Vec2::new(10.0, WALL_Z);
-        for (centre, r, merlons) in [(tower, 7.5f32, 24.0f32), (gate_drum, 5.5, 18.0)] {
-            let pitch = std::f32::consts::TAU / merlons;
-            // Beside the passage: the rim's quarter on either side.
-            for k in [(merlons / 4.0).floor(), (merlons * 3.0 / 4.0).floor()] {
-                for (angle, merlon) in [(k * pitch, true), ((k + 0.5) * pitch, false)] {
-                    let c = centre + Vec2::new(angle.cos(), angle.sin()) * r;
-                    let tangent = Vec2::new(-angle.sin(), angle.cos()) * 0.1;
-                    let at = |h: f32, side: f32| {
-                        let p = c + tangent * side;
-                        Vec3::new(p.x, terrain.ground_at(p.x, p.y) + h, p.y)
-                    };
-                    let step = |h: f32| flight_hit(&terrain, at(h, -1.0), at(h, 1.0)).is_some();
-                    assert_eq!(step(13.2), merlon, "an arrow 13.2 m up over the rim at {c}, the merlon's middle: {merlon}");
-                    assert!(step(12.3), "an arrow 12.3 m up over the rim at {c} passes the parapet");
-                }
+        let fine = terrain.fine().expect("the wall's fine ground");
+        let way = fine.ways().iter().find(|w| (w.centre.x - 80.0).abs() < 0.5).expect("the way through the tower at 80");
+        let tallest = crate::unit_types::tallest();
+        for p in &way.points[1..way.points.len() - 1] {
+            let from = Vec3::new(p.x, p.y + tallest + LAUNCH_OVER_HEAD, p.z);
+            for deg in [37.0f32, 143.0, -37.0, -143.0] {
+                let a = deg.to_radians();
+                let rim = way.centre + Vec2::new(a.cos(), a.sin()) * way.radius;
+                let q = p.xz() + (rim - p.xz()).normalize() * 60.0;
+                let floor = terrain.height_at(q.x, q.y);
+                let to = Vec3::new(q.x, floor + AIM_HEIGHT * tallest, q.y);
+                assert!(solve_launch(from, p.y, to, floor, FINE, &[], &terrain).is_none(), "a shot from the hall at {p} reaches {q}");
             }
         }
+    }
+
+    /// A level shaft through a door of the tower at x = 80 passes under
+    /// its lintel and meets the stone over it.
+    #[test]
+    fn a_shaft_through_a_door_passes_under_its_lintel_and_stops_over_it() {
+        let terrain = build_terrain(MapKind::WallDebug);
+        let t = tower_80(&terrain);
+        for door in t.doors {
+            let inward = (t.centre - door.xz()).normalize();
+            let (a, b) = (door.xz() - inward * 2.0, door.xz() + inward * 2.0);
+            let shaft = |over: f32| {
+                let y = door.y + over;
+                flight_hit(&terrain, Vec3::new(a.x, y, a.y), Vec3::new(b.x, y, b.y))
+            };
+            assert!(shaft(1.5).is_none(), "a shaft through the door at {door} under the lintel meets stone");
+            assert!(shaft(3.5).is_some(), "a shaft over the door at {door} passes");
+        }
+    }
+
+    /// From the plain 30 m out from the tower at x = 80, an archer sees
+    /// nothing of a man on its roof behind a merlon, and of a man behind a
+    /// gap between two his head over the parapet.
+    #[test]
+    fn a_merlon_hides_a_man_on_a_drums_roof_and_a_gap_shows_him() {
+        let terrain = build_terrain(MapKind::WallDebug);
+        let fine = terrain.fine().expect("the wall's fine ground");
+        let t = tower_80(&terrain);
+        let tall = crate::unit_types::half_height(crate::unit_types::KIND_ARCHER as usize) * 2.0;
+        let rim = |a: f32, r: f32| t.centre + Vec2::new(a.cos(), a.sin()) * r;
+        let top = |p: Vec2| crate::town_fill::col_top(fine.column(p.x, p.y)) + terrain.ground_at(p.x, p.y);
+        // Bearings on the outer half, a merlon's middle and a gap's: stone
+        // over the parapet across 0.3 m of the rim, or none.
+        let roof = t.roof;
+        let tangent = |a: f32| Vec2::new(-a.sin(), a.cos());
+        let (mut merlon, mut gap) = (None, None);
+        for j in 0..720 {
+            let a = 0.2 + j as f32 / 720.0 * (std::f32::consts::PI - 0.4);
+            let c = rim(a, t.radius - 0.5);
+            let tops: Vec<f32> = [-0.15f32, 0.0, 0.15].iter().map(|&o| top(c + tangent(a) * o)).collect();
+            if merlon.is_none() && tops.iter().all(|&h| h > roof + 1.2) {
+                merlon = Some(a);
+            }
+            if gap.is_none() && tops.iter().all(|&h| h < roof + 0.8) {
+                gap = Some(a);
+            }
+        }
+        let see = |a: f32| {
+            let man = rim(a, t.radius - 1.3);
+            let feet = Vec3::new(man.x, terrain.floor_at(man.x, man.y, roof), man.y);
+            assert!((feet.y - roof).abs() < 0.1, "the man at {man} stands on the roof: {}", feet.y);
+            let out = rim(a, t.radius + 30.0);
+            let eye = Vec3::new(out.x, terrain.height_at(out.x, out.y) + EYE_SHARE * tall, out.y);
+            seen(eye, feet, tall, 2.0, &terrain)
+        };
+        let (merlon, gap) = (merlon.expect("a merlon"), gap.expect("a gap"));
+        assert_eq!(see(merlon), 0, "a man behind the merlon at {merlon} rad is seen");
+        assert!(see(gap) > 0, "a man behind the gap at {gap} rad is hidden");
+    }
+
+    /// The gap of the walk's battlement nearest a point on the walk, while
+    /// the point lies nearer it than halfway to the next gap: a front
+    /// rank's place half a file from a gap has it; a point halfway between
+    /// two gaps, a hair to one side, has the nearer; on the walk's floor
+    /// only.
+    #[test]
+    fn a_place_on_the_walk_has_the_gap_nearest_it() {
+        let terrain = build_terrain(MapKind::WallDebug);
+        let fine = terrain.fine().expect("the wall's stone");
+        let walk = *fine.walk_gaps().iter().find(|g| (g.at.x - 30.0).abs() < 1.1).expect("a gap at x 30");
+        let feet = walk.at.y;
+        let side = Vec2::new(-walk.face.y, walk.face.x);
+        let near = |q: Vec2| fine.gap_near(q, feet).map(|g| g.at.x);
+        assert_eq!(near(walk.at.xz() + side * 0.55), Some(walk.at.x));
+        let next = fine.walk_gaps().iter().map(|g| g.at.x).filter(|&x| x > walk.at.x).fold(f32::INFINITY, f32::min);
+        let mid = 0.5 * (walk.at.x + next);
+        assert_eq!(near(Vec2::new(mid - 0.01, walk.at.z)), Some(walk.at.x));
+        assert_eq!(near(Vec2::new(mid + 0.01, walk.at.z)), Some(next));
+        assert!(fine.gap_near(walk.at.xz(), feet + 2.0).is_none(), "another floor");
+    }
+
+    /// A man at a battlement's gap's place looks out over its sill and
+    /// sees the whole of a man standing on the ground 40 m out beyond it,
+    /// from the drum's roof and from the walk; from where he stood behind
+    /// the merlon beside the gap he saw less of him.
+    #[test]
+    fn a_man_at_a_gap_sees_a_man_40_m_out_whole() {
+        let terrain = build_terrain(MapKind::WallDebug);
+        let fine = terrain.fine().expect("the wall's stone");
+        let tallest = crate::unit_types::tallest();
+        let t = tower_80(&terrain);
+        let roof = t.gaps.iter().copied().max_by(|a, b| a.face.y.total_cmp(&b.face.y)).expect("a gap");
+        let walk = *fine.walk_gaps().iter().find(|g| (g.at.x - 30.0).abs() < 1.1).expect("a gap at x 30");
+        for (name, g) in [("roof", roof), ("walk", walk)] {
+            let man = g.mouth + g.face * 40.0;
+            let feet = Vec3::new(man.x, terrain.height_at(man.x, man.y), man.y);
+            let eye = Vec3::new(g.mouth.x, g.at.y + EYE_SHARE * tallest, g.mouth.y);
+            assert_eq!(seen(eye, feet, tallest, 0.0, &terrain), 4, "{name}: from the gap");
+            // A metre to the side, behind the merlon, from his own eye.
+            let side = Vec2::new(-g.face.y, g.face.x);
+            let behind = g.at.xz() + side * 1.0;
+            let eye = Vec3::new(behind.x, g.at.y + EYE_SHARE * tallest, behind.y);
+            assert!(seen(eye, feet, tallest, body_start(&terrain), &terrain) < 4, "{name}: from behind the merlon");
+        }
+    }
+
+    /// The heights over a drum's roof `lines_meet_stone` aims at: from over
+    /// the gaps' sills (half a metre) to under the merlons' top (1.15 m at
+    /// its lowest, at the drum's face).
+    const COVER_AIM: [f32; 5] = [0.6, 0.75, 0.9, 1.0, 1.1];
+
+    /// Whether every straight line from a bow on the ground `dist` m out
+    /// from the drum `t` straight out from the point `at` on its roof, to
+    /// the points across the front of a man's body standing at `at` at
+    /// the heights `COVER_AIM` over the roof, meets stone on the drum's disc
+    /// before it reaches him.
+    fn lines_meet_stone(terrain: &crate::terrain::Terrain, t: &crate::town_layout::DrumTower, at: Vec2, dist: f32) -> bool {
+        let r = 0.5 * crate::sim::soldier::ready_body();
+        let out = (at - t.centre).normalize();
+        let side = Vec2::new(-out.y, out.x);
+        let bow = at + out * dist;
+        let bow = Vec3::new(bow.x, terrain.height_at(bow.x, bow.y) + 1.5, bow.y);
+        [-1.0f32, -0.5, 0.0, 0.5, 1.0].iter().all(|&u| {
+            let q = at + side * (u * r) + out * (r * (1.0 - u * u).sqrt());
+            COVER_AIM.iter().all(|&h| {
+                let to = Vec3::new(q.x, t.roof + h, q.y);
+                let flat = to.xz() - bow.xz();
+                let d = flat.length();
+                let mut met = false;
+                along_line(bow.xz(), flat / d, d, 0.0, terrain, |_, _| f32::NEG_INFINITY, |s0, s1, c, g, col| {
+                    let y = |s: f32| bow.y + (to.y - bow.y) * s / d;
+                    if c.distance(t.centre) < t.radius + FINE && stone_in(g, col, y(s0).min(y(s1)), y(s0).max(y(s1)), f32::NEG_INFINITY) {
+                        met = true;
+                    }
+                    !met
+                });
+                met
+            })
+        })
+    }
+
+    /// A straight arrow from the ground at 40, 80 and 120 m straight out
+    /// toward a man in cover behind a merlon of a drum's roof
+    /// (town_layout.rs `Gap::cover`) meets the merlon's stone before his
+    /// body below the merlon's top; toward a man standing at the gap it
+    /// does not.
+    #[test]
+    fn a_straight_arrow_toward_a_man_in_cover_meets_stone() {
+        let terrain = build_terrain(MapKind::WallDebug);
+        let fine = terrain.fine().expect("the wall's stone");
+        let mut n = 0;
+        for t in fine.towers() {
+            for g in t.gaps.iter().filter(|g| g.cover.x.is_finite()) {
+                for dist in [40.0, 80.0, 120.0] {
+                    assert!(lines_meet_stone(&terrain, t, g.cover.xz(), dist), "the man in cover at {:?} from {dist} m", g.cover);
+                    assert!(!lines_meet_stone(&terrain, t, g.at.xz(), dist), "the man at the gap {:?} from {dist} m", g.at);
+                }
+                n += 1;
+            }
+        }
+        assert!(n >= 100, "{n} cover spots");
     }
 }

@@ -1,8 +1,8 @@
 //! A record of a played battle for finding a defect seen in play, so one
-//! play is enough. It is written in every game with a window and in no
-//! other launch (`--headless`, with or without `--shots`, and the tests);
-//! `FL_PLAY_LOG=0` turns it off and `FL_PLAY_LOG=1` turns it on in any
-//! launch. Files go to `tmp/runs/play-logs/<start time>/`, one folder per
+//! play is enough. It is written in every game with a window started
+//! with no test scene, and in no other launch (`--headless`, with or
+//! without `--shots`, a test scene's and the tests); `FL_PLAY_LOG=0` turns
+//! it off and `FL_PLAY_LOG=1` turns it on in any launch. Files go to `tmp/runs/play-logs/<start time>/`, one folder per
 //! launch:
 //!
 //! - `regs.log`: every five seconds of battle (on the sim tick, by the
@@ -13,7 +13,8 @@
 //!   skirmish, its spacing and files, how far its men spread, and how
 //!   many stand off their places and how far.
 //! - `orders.log`: every `[order]` line (orders.rs `log_order`) as it is
-//!   given, and a line `[battle] <n> started t=<game clock>` on each
+//!   given, every order the wall had too few free spots for with its
+//!   men and free spots (`log_no_room`), and a line `[battle] <n> started t=<game clock>` on each
 //!   battle's first tick, so the orders read by battle and against its
 //!   start, with a `[physics]` line after it for the contact in force
 //!   (sim/soldier/ `physics_line`).
@@ -71,7 +72,8 @@ impl Plugin for PlayLogViewPlugin {
 /// Set by main.rs before the app runs when the game opens a window.
 static WINDOW: AtomicBool = AtomicBool::new(false);
 
-/// This launch opens a window: the play log is on unless `FL_PLAY_LOG=0`.
+/// This launch opens a window: the play log is on unless `FL_PLAY_LOG=0`
+/// or a test scene is set.
 pub fn in_window() {
     WINDOW.store(true, Ordering::Relaxed);
 }
@@ -79,15 +81,22 @@ pub fn in_window() {
 /// Whether this launch writes the play log (the module docs).
 pub fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| on_for(std::env::var("FL_PLAY_LOG").ok().as_deref(), WINDOW.load(Ordering::Relaxed)))
+    *ON.get_or_init(|| on_for(std::env::var("FL_PLAY_LOG").ok().as_deref(), WINDOW.load(Ordering::Relaxed) && !test_scene()))
+}
+
+/// A test scene is set: a scenario (game_state.rs `Scenario`) or any
+/// `FL_TEST_*` variable.
+fn test_scene() -> bool {
+    crate::game_state::Scenario::from_env() != crate::game_state::Scenario::Normal
+        || std::env::vars_os().any(|(k, _)| k.to_string_lossy().starts_with("FL_TEST_"))
 }
 
 /// The rule from `FL_PLAY_LOG`'s value (`None` when unset) and whether
-/// the launch has a window.
-fn on_for(value: Option<&str>, window: bool) -> bool {
+/// the launch is a game with a window and no test scene.
+fn on_for(value: Option<&str>, played: bool) -> bool {
     match value {
         Some(v) => v != "0",
-        None => window,
+        None => played,
     }
 }
 
@@ -357,8 +366,8 @@ fn snapshot(
 mod tests {
     use super::on_for;
 
-    /// Unset, the log is on with a window only; `FL_PLAY_LOG` decides in
-    /// any launch.
+    /// Unset, the log is on in a game with a window and no test scene
+    /// only; `FL_PLAY_LOG` decides in any launch.
     #[test]
     fn on_rule() {
         assert!(on_for(None, true));

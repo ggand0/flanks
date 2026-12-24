@@ -48,7 +48,7 @@ struct Part {
 #[derive(Resource, Default)]
 struct TownModels(HashMap<Kind, Vec<Part>>);
 
-const FILES: [(Kind, &str); 9] = [
+pub(crate) const FILES: [(Kind, &str); 9] = [
     (Kind::Wall, "wall_unit.glb"),
     (Kind::Landing, "wall_unit_landing.glb"),
     (Kind::Stair, "stair_ramp.glb"),
@@ -164,10 +164,26 @@ fn load_models(
 
 type ModelPart = (Mesh, String, f32, Transform);
 
-/// One GLB's parts: each node's mesh with its atlas's file name, its
-/// roughness and the node's transform as exported (the gatehouse's gates
-/// carry their pivots there).
-fn read_model(path: &Path, dir: &Path, atlases: &mut HashMap<String, Image>) -> Result<Vec<ModelPart>, String> {
+/// One triangle primitive of a GLB node, as exported: its vertices in the
+/// node's own frame, the node's transform from the model's origin, and
+/// its material's atlas file name and roughness. The drawn models and the
+/// sim's stone (town_fill.rs) both read the models through this.
+pub(crate) struct GlbPart {
+    pub name: String,
+    pub matrix: Mat4,
+    pub positions: Vec<[f32; 3]>,
+    pub normals: Vec<[f32; 3]>,
+    pub uv: Vec<[f32; 2]>,
+    pub indices: Vec<u32>,
+    /// The base colour atlas's URI, None where it is embedded or missing.
+    pub atlas: Option<Result<String, String>>,
+    pub roughness: f32,
+}
+
+/// Every triangle primitive of the GLB at `path`, with its node's
+/// transform: no Bevy asset is made, so the sim's ground reads the models
+/// with no window.
+pub(crate) fn read_glb(path: &Path) -> Result<Vec<GlbPart>, String> {
     let bytes = crate::game_files::read(path).map_err(|e| e.to_string())?;
     let glb = gltf::Gltf::from_slice(&bytes).map_err(|e| e.to_string())?;
     let blob = glb.blob.as_deref().ok_or("missing binary buffer")?;
@@ -187,13 +203,11 @@ fn read_model(path: &Path, dir: &Path, atlases: &mut HashMap<String, Image>) -> 
             }
             let reader = primitive.reader(|buffer| (buffer.index() == 0).then_some(blob));
             let positions: Vec<_> = reader.read_positions().ok_or("missing positions")?.collect();
-            let normals: Vec<_> = reader.read_normals().ok_or("missing normals")?.collect();
-            let uv: Vec<_> = reader.read_tex_coords(0).ok_or("missing UV0")?.into_f32().collect();
+            let normals: Vec<_> = reader.read_normals().map(|n| n.collect()).unwrap_or_default();
+            let uv: Vec<_> = reader.read_tex_coords(0).map(|t| t.into_f32().collect()).unwrap_or_default();
             let indices: Vec<_> = reader.read_indices().ok_or("missing indices")?.into_u32().collect();
             let count = positions.len();
             if count == 0
-                || normals.len() != count
-                || uv.len() != count
                 || indices.is_empty()
                 || !indices.len().is_multiple_of(3)
                 || indices.iter().any(|&i| i as usize >= count)
@@ -201,24 +215,50 @@ fn read_model(path: &Path, dir: &Path, atlases: &mut HashMap<String, Image>) -> 
                 return Err(format!("{} has invalid geometry", mesh.name().unwrap_or("a mesh")));
             }
             let material = primitive.material();
-            let texture = material.pbr_metallic_roughness().base_color_texture().ok_or("missing atlas")?;
-            if texture.tex_coord() != 0 {
-                return Err("atlas must use UV0".into());
-            }
-            let gltf::image::Source::Uri { uri, .. } = texture.texture().source().source() else {
-                return Err("atlas must be a separate file (tools/blender/town/install_assets.py)".into());
-            };
-            if !atlases.contains_key(uri) {
-                atlases.insert(uri.to_string(), read_atlas(&dir.join(uri))?);
-            }
-            let roughness = material.pbr_metallic_roughness().roughness_factor();
-            let mesh = Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default())
-                .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, positions)
-                .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, normals)
-                .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, uv)
-                .with_inserted_indices(Indices::U32(indices));
-            parts.push((mesh, uri.to_string(), roughness, Transform::from_matrix(matrix)));
+            let atlas = material.pbr_metallic_roughness().base_color_texture().map(|texture| {
+                if texture.tex_coord() != 0 {
+                    return Err("atlas must use UV0".to_string());
+                }
+                match texture.texture().source().source() {
+                    gltf::image::Source::Uri { uri, .. } => Ok(uri.to_string()),
+                    _ => Err("atlas must be a separate file (tools/blender/town/install_assets.py)".to_string()),
+                }
+            });
+            parts.push(GlbPart {
+                name: node.name().or(mesh.name()).unwrap_or("").to_string(),
+                matrix,
+                positions,
+                normals,
+                uv,
+                indices,
+                atlas,
+                roughness: material.pbr_metallic_roughness().roughness_factor(),
+            });
         }
+    }
+    Ok(parts)
+}
+
+/// One GLB's parts: each node's mesh with its atlas's file name, its
+/// roughness and the node's transform as exported (the gatehouse's gates
+/// carry their pivots there).
+fn read_model(path: &Path, dir: &Path, atlases: &mut HashMap<String, Image>) -> Result<Vec<ModelPart>, String> {
+    let mut parts = Vec::new();
+    for part in read_glb(path)? {
+        let count = part.positions.len();
+        if part.normals.len() != count || part.uv.len() != count {
+            return Err(format!("{} has invalid geometry: normals or UV0 missing", part.name));
+        }
+        let uri = part.atlas.ok_or("missing atlas")??;
+        if !atlases.contains_key(&uri) {
+            atlases.insert(uri.clone(), read_atlas(&dir.join(&uri))?);
+        }
+        let mesh = Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default())
+            .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, part.positions)
+            .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, part.normals)
+            .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, part.uv)
+            .with_inserted_indices(Indices::U32(part.indices));
+        parts.push((mesh, uri, part.roughness, Transform::from_matrix(part.matrix)));
     }
     Ok(parts)
 }

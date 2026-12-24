@@ -1104,6 +1104,11 @@ pub fn setup_battle(
             None => warn!("setup: the armies differ from the setup's; units stay where they spawned"),
         }
     }
+    // The towers' garrisons, after the armies and their set-up, which list
+    // the field units only.
+    if crate::garrison::in_battle(config.scenario) {
+        crate::garrison::spawn(&mut units, &terrain, &mut groups);
+    }
     // Scripted scenarios and test batteries start fighting immediately;
     // a normal battle and the Demo open in deployment unless the launch
     // skips it (FL_DEPLOY=0, the headless shell).

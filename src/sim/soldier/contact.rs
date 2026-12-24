@@ -124,8 +124,17 @@ pub(crate) const SPEAR_LINE_HALF_W: f32 = 0.35;
 /// (`Obstacles`) and, for a walker to the fight under the arm's length
 /// rule, the bodies inside his arm's length and the comrade in his way
 /// (`Arm`).
+///
+/// The loop goes in three passes over shorter and shorter lists, so that
+/// no pass branches on whether a body touches his or overlaps it, which
+/// no guess predicts in a press: every candidate for the jobs that read
+/// all of them, writing the bodies within the pair's rest (`Touching`);
+/// those bodies for the push and the crowd, writing the bodies that
+/// overlap his (`Overlapping`); and those for the correction and the
+/// sides pressed. Each job adds up its neighbours in the order of the
+/// candidates, as in one pass.
 #[inline]
-pub(super) fn scan(f: &Field, s: &mut Soldier, st: &mut Step, out: &mut ChunkOut, cands: &mut Vec<u32>) {
+pub(super) fn scan<const W: bool>(f: &Field, s: &mut Soldier, st: &mut Step, out: &mut ChunkOut, lists: &mut ScanLists) {
     let i = s.i;
     let params = &TYPES[st.my_kind];
     let p = st.p;
@@ -143,43 +152,81 @@ pub(super) fn scan(f: &Field, s: &mut Soldier, st: &mut Step, out: &mut ChunkOut
     let friction = friction_contact();
     let fall_on = fall();
     let mut contact = Contact::new(f, s, st, my_level, pose_lv, friction, fall_on);
-    let mut crowd = Crowd::new(st, wish_dir, friction);
+    let mut crowd = Crowd::new::<W>(f, i, st, wish_dir, friction);
     let mut reach = Reach::new(params, *s.target);
     let mut spear = Spear::new(f, s, dying);
     let mut obstacles = Obstacles::new(f, s, st, wish_dir, widths[pose_lv].body, widths);
     let mut arm = Arm::new(st);
     let scan_r = spear.scan_radius(params);
+    let ScanLists { cands, touching, overlapping } = lists;
     gather_candidates(f.grid, p, i, my_team_bit, scan_r, spear.foe_cut(params), cands);
     let grid = f.grid;
     let sorted = grid.sorted();
     let levels = Levels::new(f, i);
-    for &o_rank in cands.iter() {
+    // A neighbour as the scan reads him, from his rank: his place in the
+    // grid, his velocity, `d` from him and its square, and his team and
+    // fall.
+    let near = |o_rank: u32, along: bool| {
         let o = &sorted[o_rank as usize];
-        if levels.apart(f, o.idx) {
-            continue;
-        }
         let o_vel = grid.sorted_vel(o_rank as usize);
         let d = p - o.xz();
         let d2 = d.length_squared();
         let same = (o.meta & crate::spatial::META_TEAM) == my_team_bit;
         let o_dying = (o.meta & crate::spatial::META_DYING) != 0;
-        let n = Near { o, o_vel, d, d2, same, o_dying, enemy: !same && !o_dying };
+        let along = if along { along_of(f, o.idx as usize) } else { None };
+        Near { o, o_vel, d, d2, same, o_dying, enemy: !same && !o_dying, along }
+    };
+    // Every candidate on his level, for the jobs that read them all, and
+    // the bodies within the pair's rest written to `touching`: each one is
+    // written, and kept by the test's outcome instead of by a branch on it.
+    touching.clear();
+    touching.reserve(cands.len());
+    let room = touching.spare_capacity_mut();
+    let mut n_touching = 0;
+    for &o_rank in cands.iter() {
+        if levels.apart(f, sorted[o_rank as usize].idx) {
+            continue;
+        }
+        let n = near(o_rank, false);
         reach.see(&n);
         spear.see(&n, f.yaw_snap);
         obstacles.see(&n);
         arm.see(&n);
         let (sep_r, inv_sep, hard) = contact.rest(&n);
-        if d2 < sep_r * sep_r && d2 > 1e-8 {
-            let len = d2.sqrt();
-            let inv_len = 1.0 / len;
-            let w = 1.0 - len * inv_sep;
-            contact.touch(&n, len, inv_len, w, hard);
-            crowd.count(&n, len, inv_len, w, hard);
-        }
+        room[n_touching].write(Touching { rank: o_rank, inv_sep, hard });
+        n_touching += ((n.d2 < sep_r * sep_r) & (n.d2 > 1e-8)) as usize;
+    }
+    // SAFETY: the first `n_touching` were written above.
+    unsafe { touching.set_len(n_touching) };
+    // The bodies within the pair's rest, `len` from him: the push and the
+    // crowd, and the bodies that overlap his written to `overlapping` as
+    // above.
+    overlapping.clear();
+    overlapping.reserve(touching.len());
+    let room = overlapping.spare_capacity_mut();
+    let mut n_overlapping = 0;
+    let along = W && crowd.narrow.is_some();
+    for t in touching.iter() {
+        let n = near(t.rank, along);
+        let len = n.d2.sqrt();
+        let inv_len = 1.0 / len;
+        let w = 1.0 - len * t.inv_sep;
+        contact.push(&n, inv_len, w);
+        crowd.count::<W>(&n, len, w);
+        room[n_overlapping].write(Overlapping { rank: t.rank, len, inv_len, hard: t.hard });
+        n_overlapping += (len < t.hard) as usize;
+    }
+    // SAFETY: the first `n_overlapping` were written above.
+    unsafe { overlapping.set_len(n_overlapping) };
+    // The bodies that overlap his: the correction and the sides pressed.
+    for v in overlapping.iter() {
+        let n = near(v.rank, false);
+        contact.overlap(&n, v.len, v.inv_len, v.hard);
+        crowd.press(&n, v.len, v.inv_len, v.hard);
     }
     spear.impale(f, i, out);
     mark_foe_in_reach(s, dying, reach.best_idx);
-    recall_foe(f, st, i, reach.best_idx, reach.prev_target);
+    recall_foe::<W>(f, s, st, i, reach.best_idx, reach.prev_target);
     ramp_stance(f, s, st, friction, fall_on, reach.best_idx);
     let mine = &widths[my_level];
     st.scan.brake = (mine.slow, mine.stop);
@@ -191,6 +238,57 @@ pub(super) fn scan(f: &Field, s: &mut Soldier, st: &mut Step, out: &mut ChunkOut
     st.scan.scan_r = scan_r;
     st.scan.my_team_bit = my_team_bit;
     obstacles.hand_on(s, st, widths[pose_lv].sep);
+}
+
+/// How far in along a narrow way in a drum man `i` stands at the tick's
+/// start (town_layout.rs `FineGround::along_at`): None off one.
+#[inline]
+fn along_of(f: &Field, i: usize) -> Option<(f32, bool, f32)> {
+    let p = f.pos_prev[i];
+    f.terrain.fine()?.along_at(p.x, p.z, p.y - crate::unit_types::half_height(f.kind[i] as usize))
+}
+
+/// For man `i` at `p` on a narrow way in a drum, where he stands on it
+/// (`Onward`) and which way his wish `wish_dir` leads along it, read half a
+/// metre ahead: None off one, or where that point is off the drum's floors.
+#[inline]
+fn narrow_way(f: &Field, i: usize, p: Vec2, wish_dir: Vec2) -> Option<Onward> {
+    let (along, narrow, h) = along_of(f, i)?;
+    if !narrow {
+        return None;
+    }
+    let feet = f.pos_prev[i].y - crate::unit_types::half_height(f.kind[i] as usize);
+    let q = p + wish_dir * 0.5;
+    let (next, _, next_h) = f.terrain.fine()?.along_at(q.x, q.y, feet + 0.25)?;
+    Some(Onward { along, h, up: (next_h - h).signum() * ((next_h - h).abs() > RISE_SEEN) as u32 as f32, out: (next - along).signum() })
+}
+
+/// A rise a man sees between two points of a way (m).
+const RISE_SEEN: f32 = 0.05;
+
+/// Where a man stands on a narrow way and which way he goes along it: how
+/// far in from its doors and how high, and whether he goes up it (+1),
+/// down it (-1) or along it level (0), and further in (+1) or out (-1).
+#[derive(Clone, Copy)]
+struct Onward {
+    along: f32,
+    h: f32,
+    up: f32,
+    out: f32,
+}
+
+impl Onward {
+    /// A man standing `o_along` in and `o_h` high is further on along the
+    /// way this man goes: higher going up, lower going down, on a level
+    /// stretch further in or out as he goes.
+    #[inline]
+    fn ahead(&self, o_along: f32, o_h: f32) -> bool {
+        if self.up != 0.0 && (o_h - self.h).abs() > RISE_SEEN {
+            (o_h - self.h) * self.up > 0.0
+        } else {
+            (o_along - self.along) * self.out > 0.0
+        }
+    }
 }
 
 /// Whether two things whose ground heights differ by `dy` stand on
@@ -239,6 +337,9 @@ impl Levels {
 /// whether he is a living enemy.
 struct Near<'a> {
     o: &'a crate::spatial::SortedUnit,
+    /// How far in along a narrow way he stands, read only when the
+    /// scanning man stands on one (`narrow_way`).
+    along: Option<(f32, bool, f32)>,
     o_vel: Vec2,
     d: Vec2,
     d2: f32,
@@ -247,9 +348,38 @@ struct Near<'a> {
     enemy: bool,
 }
 
+/// The scan's scratch lists, kept over a chunk's men (`tick_impl`): the
+/// ranks of his candidates within the cut, the bodies within the pair's
+/// rest and the bodies overlapping his (`scan`).
+#[derive(Default)]
+pub(super) struct ScanLists {
+    cands: Vec<u32>,
+    touching: Vec<Touching>,
+    overlapping: Vec<Overlapping>,
+}
+
+/// A body within the pair's rest: his rank, and the pair's inverse rest
+/// and overlap distance.
+#[derive(Clone, Copy)]
+struct Touching {
+    rank: u32,
+    inv_sep: f32,
+    hard: f32,
+}
+
+/// A body overlapping his: his rank, how far he is and its inverse, and
+/// the pair's overlap distance.
+#[derive(Clone, Copy)]
+struct Overlapping {
+    rank: u32,
+    len: f32,
+    inv_len: f32,
+    hard: f32,
+}
+
 /// The candidates of his scan within the cut, by rank, in the walk's
 /// order.
-#[inline]
+#[inline(always)]
 fn gather_candidates(
     grid: &crate::spatial::SpatialGrid,
     p: Vec2,
@@ -266,20 +396,13 @@ fn gather_candidates(
     // candidates in a press are such men (the cells span more than the
     // circle); a foe beyond `foe_cut` fails every foe test. The box stays
     // `scan_r`'s, which the look around him reads again (`look_around`).
-    cands.clear();
-    cands.reserve(grid.box_len(p, scan_r));
     let cut = crate::spatial::KeepCut {
         team_bit: my_team_bit,
         me: i as u32,
         same_cut2: SEP_RADIUS * SEP_RADIUS,
         foe_cut2: foe_cut * foe_cut,
     };
-    // SAFETY: `box_len` counts every man of the box the walk visits, and
-    // the list has room for all of them; the first `n_kept` are written.
-    unsafe {
-        let n_kept = grid.kept_in_box(p, scan_r, &cut, cands.as_mut_ptr());
-        cands.set_len(n_kept);
-    }
+    grid.kept_in_box(p, scan_r, &cut, cands);
 }
 
 /// The contact between bodies (`scan`): every neighbour within the pair's
@@ -289,7 +412,7 @@ fn gather_candidates(
 /// overlaps give the velocity and his share by weight of the shared speed.
 /// Under the friction contact the shared speed is taken body by body: what
 /// he gives up of the closing speed he shares with each overlapping body
-/// (`touch`).
+/// (`overlap`).
 struct Contact<'a> {
     pairs: &'a [PairWidth; WIDTH_LEVELS],
     masses: &'a [(f32, f32); crate::unit_types::NUM_KINDS],
@@ -322,7 +445,7 @@ struct Contact<'a> {
 impl<'a> Contact<'a> {
     /// His side of every pair: his width level, his share of his body, his
     /// wall stance and his brace levels.
-    #[inline]
+    #[inline(always)]
     fn new(
         f: &Field<'a>,
         s: &Soldier,
@@ -419,74 +542,79 @@ impl<'a> Contact<'a> {
         }
     }
 
-    /// A neighbour within the pair's rest, `len` from him: his push, and
-    /// with the bodies overlapping, the correction and the overlap's
+    /// A neighbour within the pair's rest, `1 / inv_len` from him, by `w`
+    /// within it: his push.
+    #[inline(always)]
+    fn push(&mut self, n: &Near, inv_len: f32, w: f32) {
+        // Mass-weighted: heavies shove lights aside.
+        let (mw, _) = self.masses[crate::spatial::meta_kind(n.o.meta)];
+        self.push += n.d * (w * mw * inv_len);
+    }
+
+    /// A neighbour whose body overlaps his, `len` from him, under the
+    /// pair's overlap distance `hard`: the correction and the overlap's
     /// velocity and share.
     #[inline(always)]
-    fn touch(&mut self, n: &Near, len: f32, inv_len: f32, w: f32, hard: f32) {
+    fn overlap(&mut self, n: &Near, len: f32, inv_len: f32, hard: f32) {
         let o = n.o;
         let d = n.d;
         let cross = !n.same;
-        // Mass-weighted: heavies shove lights aside.
         let (mw, share) = self.masses[crate::spatial::meta_kind(o.meta)];
-        if len < hard {
-            // Overlap is resolved POSITIONALLY only. A hard force boost
-            // here as well made packed crowds oscillate at the
-            // acceleration cap, two solvers fighting over the same
-            // overlap, every frame.
-            let back = (hard - len) * CORR_GAIN * mw;
-            // The friction contact sets him apart by the braced
-            // weights; what the contact speed reads below stays by
-            // the plain ones.
-            let set = match self.braces {
-                Some(braces) => {
-                    // `moving` is read only for a walking foe
-                    // (`brace_level`).
-                    let o_brace = brace_level(
-                        crate::spatial::meta_pose(o.meta),
-                        (o.meta & crate::spatial::META_STOOD) != 0,
-                        n.o_dying,
-                        self.fall_on,
-                        cross,
-                        || self.moving[crate::spatial::meta_group(o.meta)],
-                    );
-                    let my_brace = if cross { self.my_brace_cross } else { self.my_brace_same };
-                    braced_set(hard - len, braces[crate::spatial::meta_kind(o.meta)][my_brace][o_brace], mw)
-                }
-                None => back,
-            };
-            self.corr += d * (set * inv_len);
-            if let Some(tr) = self.tr.as_deref_mut() {
-                // `d` points from the body to him: a body ahead of his facing
-                // lies along it, one behind against it.
-                if (-d).dot(tr.face) > 0.0 {
-                    tr.corr_ahead += d * (set * inv_len);
-                    tr.n_ahead += 1;
-                    tr.deep_ahead = tr.deep_ahead.max(hard - len);
-                } else {
-                    tr.corr_behind += d * (set * inv_len);
-                    tr.n_behind += 1;
-                    tr.deep_behind = tr.deep_behind.max(hard - len);
-                }
+        // Overlap is resolved POSITIONALLY only. A hard force boost
+        // here as well made packed crowds oscillate at the
+        // acceleration cap, two solvers fighting over the same
+        // overlap, every frame.
+        let back = (hard - len) * CORR_GAIN * mw;
+        // The friction contact sets him apart by the braced
+        // weights; what the contact speed reads below stays by
+        // the plain ones.
+        let set = match self.braces {
+            Some(braces) => {
+                // `moving` is read only for a walking foe
+                // (`brace_level`).
+                let o_brace = brace_level(
+                    crate::spatial::meta_pose(o.meta),
+                    (o.meta & crate::spatial::META_STOOD) != 0,
+                    n.o_dying,
+                    self.fall_on,
+                    cross,
+                    || self.moving[crate::spatial::meta_group(o.meta)],
+                );
+                let my_brace = if cross { self.my_brace_cross } else { self.my_brace_same };
+                braced_set(hard - len, braces[crate::spatial::meta_kind(o.meta)][my_brace][o_brace], mw)
             }
-            self.overlap_vel += n.o_vel * back;
-            self.overlap_share += share * back;
-            self.overlap += back;
-            // The shared speed under the friction contact: the two close on
-            // each other along the line between them. When they close faster
-            // than `share_hit` they share all of it by weight, each giving
-            // up his part away from the other, and nothing when slower. With
-            // `share_hit` at 0 every touch that closes shares.
-            if self.share_on {
-                let line = d * inv_len;
-                let closing = (n.o_vel - self.my_vel).dot(line);
-                if closing > self.share_hit {
-                    self.trade += line * (closing * share);
-                    self.closing += 1;
-                }
+            None => back,
+        };
+        self.corr += d * (set * inv_len);
+        if let Some(tr) = self.tr.as_deref_mut() {
+            // `d` points from the body to him: a body ahead of his facing
+            // lies along it, one behind against it.
+            if (-d).dot(tr.face) > 0.0 {
+                tr.corr_ahead += d * (set * inv_len);
+                tr.n_ahead += 1;
+                tr.deep_ahead = tr.deep_ahead.max(hard - len);
+            } else {
+                tr.corr_behind += d * (set * inv_len);
+                tr.n_behind += 1;
+                tr.deep_behind = tr.deep_behind.max(hard - len);
             }
         }
-        self.push += d * (w * mw * inv_len);
+        self.overlap_vel += n.o_vel * back;
+        self.overlap_share += share * back;
+        self.overlap += back;
+        // The shared speed under the friction contact: the two close on
+        // each other along the line between them. When they close faster
+        // than `share_hit` they share all of it by weight, each giving
+        // up his part away from the other, and nothing when slower. With
+        // `share_hit` at 0 every touch that closes shares.
+        if self.share_on {
+            let line = d * inv_len;
+            let closing = (n.o_vel - self.my_vel).dot(line);
+            if closing > self.share_hit {
+                self.trade += line * (closing * share);
+                self.closing += 1;
+            }
+        }
     }
 
     /// The push and the correction, and the overlap's velocity and share as
@@ -505,7 +633,7 @@ impl<'a> Contact<'a> {
             st.scan.overlap_share = self.overlap_share / self.overlap;
         }
         // The mean over the bodies whose closing speed he shares this
-        // tick (`touch`), so the count of bodies does not multiply it.
+        // tick (`overlap`), so the count of bodies does not multiply it.
         if self.closing > 0 {
             st.scan.trade = self.trade / self.closing as f32;
         }
@@ -526,11 +654,14 @@ struct Crowd {
     crowd_still: f32,
     ahead: f32,
     press4: [f32; 4],
+    /// On a narrow way in a drum (town_layout.rs `mark_narrow`): where he
+    /// stands on it and which way he goes.
+    narrow: Option<Onward>,
 }
 
 impl Crowd {
     #[inline]
-    fn new(st: &Step, wish_dir: Vec2, friction: bool) -> Self {
+    fn new<const W: bool>(f: &Field, i: usize, st: &Step, wish_dir: Vec2, friction: bool) -> Self {
         // The still men ahead are read only for the friction contact's brake,
         // and only by a man who wishes to go somewhere.
         let still_on = still_brake() && st.desired.length_squared() >= 1e-12;
@@ -547,24 +678,31 @@ impl Crowd {
             crowd_still: 0.0,
             ahead: 0.0,
             press4: [0.0; 4],
+            narrow: if still_on && W { narrow_way(f, i, st.p, wish_dir) } else { None },
         }
     }
 
-    /// A neighbour within the pair's rest, `len` from him.
+    /// A neighbour whose body overlaps his, `len` from him, under the
+    /// pair's overlap distance `hard`.
     #[inline(always)]
-    fn count(&mut self, n: &Near, len: f32, inv_len: f32, w: f32, hard: f32) {
-        let d = n.d;
-        let wish_dir = self.wish_dir;
-        if len < hard && self.sides_on {
+    fn press(&mut self, n: &Near, len: f32, inv_len: f32, hard: f32) {
+        if self.sides_on {
             // The crowd walk: how deep this body is in his, on the
             // sides of him it lies on (`d` points from it to him).
             let depth = ((hard - len) * self.inv_depth).min(1.0);
-            let shares = press_shares(d * inv_len, wish_dir);
+            let shares = press_shares(n.d * inv_len, self.wish_dir);
             let press4 = &mut self.press4;
             for q in 0..4 {
                 press4[q] = press4[q].max(depth * shares[q]);
             }
         }
+    }
+
+    /// A neighbour within the pair's rest, `len` from him, by `w` within it.
+    #[inline(always)]
+    fn count<const W: bool>(&mut self, n: &Near, len: f32, w: f32) {
+        let d = n.d;
+        let wish_dir = self.wish_dir;
         self.ahead += w * (d.dot(wish_dir) < -0.5 * len) as u32 as f32;
         // Jam density: COMPRESSED pairs only — a neighbor resting AT his
         // pair's rest distance contests nothing, so a formed man's
@@ -575,7 +713,18 @@ impl Crowd {
         // his wish (`d` points from the neighbour to him), by how little
         // he moved along it last tick.
         if self.still_on {
-            let on = (d.dot(wish_dir) < 0.0) as u32 as f32;
+            // On a narrow way the men ahead of him are the men on it
+            // further along his way: one beside him a step behind, who
+            // came onto it after him, is not in his way, and he is in that
+            // man's. Only a map with the wall has narrow ways.
+            let ahead = match self.narrow.filter(|_| W) {
+                Some(me) => match n.along {
+                    Some((o, _, h)) => me.ahead(o, h),
+                    None => d.dot(wish_dir) < 0.0,
+                },
+                None => d.dot(wish_dir) < 0.0,
+            };
+            let on = ahead as u32 as f32;
             self.crowd_still += w * on * still_weight(n.o_vel, wish_dir);
         }
     }
@@ -816,7 +965,7 @@ struct Obstacles<'a> {
 }
 
 impl<'a> Obstacles<'a> {
-    #[inline]
+    #[inline(always)]
     fn new(
         f: &Field<'a>,
         s: &Soldier,
@@ -907,7 +1056,7 @@ impl<'a> Obstacles<'a> {
 }
 
 /// Whether he reads the comrades ahead for the choice of opening this tick.
-#[inline]
+#[inline(always)]
 fn reads_openings(f: &Field, s: &Soldier, st: &Step) -> bool {
     let Field { orders, engaged, anchors, home, passing, .. } = *f;
     let i = s.i;
@@ -946,9 +1095,13 @@ fn mark_foe_in_reach(s: &mut Soldier, dying: bool, best_idx: u32) {
 }
 
 /// The enemy he remembers (`remembered_foe`), read when he has nobody in
-/// reach or is a formed man of a fighting regiment.
+/// reach or is a formed man of a fighting regiment. One who stands on
+/// another floor of a drum tower than his own, with no way on the floors
+/// between them that he could walk to him straight (fight.rs `acquire`'s
+/// look), he forgets: he neither goes to him nor stands facing him through
+/// the floor.
 #[inline]
-fn recall_foe(f: &Field, st: &mut Step, i: usize, best_idx: u32, prev_target: u32) {
+fn recall_foe<const W: bool>(f: &Field, s: &mut Soldier, st: &mut Step, i: usize, best_idx: u32, prev_target: u32) {
     // The enemy he remembers, if still in sight: he tracks him while he has
     // no enemy in reach, and seeing him is what makes a man still in
     // formation react. A man fighting someone in reach out of formation needs
@@ -959,6 +1112,22 @@ fn recall_foe(f: &Field, st: &mut Step, i: usize, best_idx: u32, prev_target: u3
     // rather than in `look_around` so that his stance below knows whether
     // he is on his way to his place (`on_his_way`).
     let memo = prev_target as usize;
+    if W
+        && memo < f.pos_prev.len()
+        && f.team[memo] != f.team[i]
+        && Levels::new(f, i).apart(f, prev_target)
+        && let Some(nav) = f.paths.nav
+    {
+        let q = f.pos_prev[memo];
+        let in_drum = |x: Vec2| nav.towers().iter().any(|t| t.holds(x));
+        if in_drum(st.p) || in_drum(q.xz()) {
+            let feet = f.pos_prev[i].y - crate::unit_types::half_height(f.kind[i] as usize);
+            let o_feet = q.y - crate::unit_types::half_height(f.kind[memo] as usize);
+            if !nav.walk_line_on(st.p, feet, q.xz(), Some(o_feet)) {
+                *s.target = u32::MAX;
+            }
+        }
+    }
     let (memo_d2, memo_valid) = if (best_idx == u32::MAX && !st.dying && !st.routed)
         || (st.fight.in_melee && !st.fight.committed)
     {
@@ -1008,7 +1177,7 @@ fn ramp_stance(f: &Field, s: &mut Soldier, st: &Step, friction: bool, fall_on: b
 }
 
 /// An archer's knife, out or away for the next tick.
-#[inline]
+#[inline(always)]
 fn draw_knife(f: &Field, s: &mut Soldier, st: &Step, best_idx: u32) {
     let i = s.i;
     let gi = st.gi;

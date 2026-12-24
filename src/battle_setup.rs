@@ -88,6 +88,19 @@ pub struct Placement {
     /// a unit that waits for the player's orders.
     #[serde(default)]
     pub script: Option<Scripted>,
+    /// Its spots on the wall's walk, for a unit standing there: it comes
+    /// back to the same spots.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub walk: Option<SavedWalk>,
+}
+
+/// A unit's spots on the walk in a setup file (formation.rs `WalkSpots`):
+/// each spot's point, in the order taken, and the lane's measure of the
+/// middle of the spots' file 0.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+pub struct SavedWalk {
+    pub file_u0: f32,
+    pub spots: Vec<[f32; 2]>,
 }
 
 /// A scripted order: when it is given, and what it is.
@@ -124,6 +137,12 @@ pub enum Then {
     Attack { unit: usize },
     /// Drop the order and hold where the block stands.
     Halt,
+    /// A right-click at (x, z), as the mouse gives it (orders.rs
+    /// `click_order`): on the wall, the walk's free spots about the click.
+    Click { x: f32, z: f32 },
+    /// A right-drag from (x, z) to (to_x, to_z), as the mouse gives it
+    /// (orders.rs `line_order`): on the wall, the walk's places over it.
+    Drag { x: f32, z: f32, to_x: f32, to_z: f32 },
 }
 
 impl BattleSetup {
@@ -136,9 +155,11 @@ impl BattleSetup {
             at_ease_attack: config.at_ease_attack,
             engage_near: config.engage_near,
             open_sides: from_env().is_some_and(|s| s.open_sides),
+            // The field units: a tower's garrison is the battle's own.
             units: groups
                 .list
                 .iter()
+                .filter(|g| g.garrison.is_none())
                 .map(|g| Placement {
                     team: g.team,
                     kind: g.kind,
@@ -152,6 +173,9 @@ impl BattleSetup {
                     fire_at_will: g.fire_at_will,
                     skirmish: g.skirmish,
                     script: None,
+                    walk: crate::formation::walk_of(g)
+                        .filter(|w| w.at == g.anchor)
+                        .map(|w| SavedWalk { file_u0: w.file_u0, spots: w.points().map(|p| [p.x, p.y]).collect() }),
                 })
                 .collect(),
             orders: Vec::new(),
@@ -220,8 +244,13 @@ impl BattleSetup {
             gd.fire_at_will = p.fire_at_will;
             gd.skirmish = p.skirmish;
             let anchor = Vec2::new(p.x, p.z);
-            if (gd.anchor, gd.facing, gd.files, gd.shape, gd.spacing)
-                != (anchor, p.facing, p.files, p.shape, p.spacing)
+            gd.walk = p.walk.as_ref().map(|w| {
+                let offs = w.spots.iter().map(|q| Vec2::new(q[0], q[1]) - anchor).collect();
+                crate::formation::WalkSpots::new(anchor, offs, w.file_u0, p.spacing, gd.kind)
+            });
+            if gd.walk.is_some()
+                || (gd.anchor, gd.facing, gd.files, gd.shape, gd.spacing)
+                    != (anchor, p.facing, p.files, p.shape, p.spacing)
             {
                 gd.anchor = anchor;
                 gd.facing = p.facing;
@@ -370,6 +399,7 @@ fn demo_setup() -> BattleSetup {
             fire_at_will: true,
             skirmish: false,
             script,
+            walk: None,
         });
     };
     let counter = Some(Scripted { when: When::EnemyWithin(DEMO_COUNTER_WITHIN), then: Then::Charge });
@@ -468,7 +498,7 @@ impl SetupScript {
 /// Give each scripted order once its cue comes, on the battle clock: it
 /// starts when the deployment ends and stops while the game is paused. A
 /// unit that has died or broken drops its order.
-pub(crate) fn run_setup_script(clock: Res<BattleClock>, mut script: ResMut<SetupScript>, mut groups: ResMut<Groups>) {
+pub(crate) fn run_setup_script(clock: Res<BattleClock>, mut script: ResMut<SetupScript>, mut groups: ResMut<Groups>, terrain: Option<Res<crate::terrain::Terrain>>) {
     if script.pending.is_empty() {
         return;
     }
@@ -526,6 +556,25 @@ pub(crate) fn run_setup_script(clock: Res<BattleClock>, mut script: ResMut<Setup
                 crate::orders::attack_regiments(&mut groups, &[g], target as u32);
                 crate::orders::log_order(now, g, &groups.list[g], &format!("attack g{target}"));
             }
+            Then::Click { x, z } => {
+                let Some(terrain) = terrain.as_deref() else { continue };
+                if crate::orders::click_order(&mut groups, terrain, &[g], Vec2::new(x, z)) {
+                    crate::orders::log_order(now, g, &groups.list[g], &format!("click at ({x:.1}, {z:.1})"));
+                } else {
+                    let why = crate::orders::no_room_why(&groups, terrain, &[g], Vec2::new(x, z), Vec2::new(x, z));
+                    crate::orders::log_no_room(now, &[g], &format!("click at ({x:.1}, {z:.1})"), &why);
+                }
+            }
+            Then::Drag { x, z, to_x, to_z } => {
+                let Some(terrain) = terrain.as_deref() else { continue };
+                if crate::orders::line_order(&mut groups, terrain, &[g], Vec2::new(x, z), Vec2::new(to_x, to_z)) {
+                    let gd = &groups.list[g];
+                    crate::orders::log_order(now, g, gd, &format!("drag from ({x:.1}, {z:.1}) to ({to_x:.1}, {to_z:.1}) files {}", gd.files));
+                } else {
+                    let why = crate::orders::no_room_why(&groups, terrain, &[g], Vec2::new(x, z), Vec2::new(to_x, to_z));
+                    crate::orders::log_no_room(now, &[g], &format!("drag from ({x:.1}, {z:.1}) to ({to_x:.1}, {to_z:.1})"), &why);
+                }
+            }
             Then::Halt => {
                 let gd = &mut groups.list[g];
                 crate::orders::halt_regiment(gd);
@@ -559,7 +608,7 @@ pub struct BattleSetupPlugin;
 impl Plugin for BattleSetupPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<SetupScript>()
-            .add_systems(FixedUpdate, run_setup_script.in_set(ScriptSet::Setup));
+            .add_systems(FixedUpdate, run_setup_script.after(crate::terrain::auto_test_craters).in_set(ScriptSet::Setup));
     }
 }
 

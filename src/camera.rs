@@ -366,6 +366,24 @@ pub fn apply_camera_transform(
     cam.lift += (need.max(0.0) - cam.lift) * blend;
     eye.y += cam.lift;
     *transform = Transform::from_translation(eye).looking_at(cam.focus, Vec3::Y);
+    // FL_CAM_EYE=x,y,z with FL_CAM_AT=x,y,z: the eye at that world point
+    // looking at the other, for images inside a tower or under a roof,
+    // where the orbit's eye is kept over the stone.
+    if let Some((eye, at)) = free_pose() {
+        *transform = Transform::from_translation(eye).looking_at(at, Vec3::Y);
+    }
+}
+
+/// FL_CAM_EYE and FL_CAM_AT as world points, when both are set. Read once.
+fn free_pose() -> Option<(Vec3, Vec3)> {
+    static P: std::sync::OnceLock<Option<(Vec3, Vec3)>> = std::sync::OnceLock::new();
+    *P.get_or_init(|| {
+        let point = |name: &str| {
+            let v: Vec<f32> = std::env::var(name).ok()?.split(',').map(|c| c.trim().parse().ok()).collect::<Option<_>>()?;
+            (v.len() == 3).then(|| Vec3::new(v[0], v[1], v[2]))
+        };
+        Some((point("FL_CAM_EYE")?, point("FL_CAM_AT")?))
+    })
 }
 
 /// A camera path on disk: one line per sample, `t x z yaw pitch dist`,

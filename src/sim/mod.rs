@@ -494,25 +494,29 @@ fn integrate_chunks(job: &mut TickJob, terrain: &Terrain) {
     let engage_near = job.engage_near;
     let TickJob {
         pos_in, speed, team, kind, group, home, vel_in, yaw_in, yaw_prev_in, target_in, swing_in, swing_t_in,
-        flash_in, death_t_in, ammo_in, out_form_in, sight_in, chain_in, way_in, pose_in, stuck_in, aim_in,
-        imposed_in, stood_in, run_in_in, quarry_in, pos_out, vel, yaw, yaw_prev, target, swing, swing_t, flash, death_t,
-        ammo, out_form, sight, chain, way, pose, stuck, aim, imposed, stood, run_in, quarry, orders, run_goal, anchors,
+        flash_in, death_t_in, ammo_in, out_form_in, sight_in, chain_in, way_in, pose_in, stuck_in, aim_in, place,
+        imposed_in, stood_in, bay_in, run_in_in, quarry_in, pos_out, vel, yaw, yaw_prev, target, swing, swing_t, flash, death_t,
+        ammo, out_form, sight, chain, way, pose, stuck, aim, imposed, stood, bay, run_in, quarry, orders, run_goal, anchors,
         reg_broken, press, moving, passing, stance, focus, engaged, contact, fight_point, fight_line,
-        melee_ticks, hold, wall_archers, threat, form_face, wall, charging, fat_speed, fat_nocharge, shoot_at, blocks,
-        target_members, search_blocks, sidearm, clear_members, dead, at_edge, grid, events, arrow_spawns,
+        melee_ticks, hold, wall_archers, assault, threat, form_face, wall, charging, fat_speed, fat_nocharge, shoot_at, blocks,
+        target_members, search_blocks, other_blocks, sidearm, clear_members, dead, at_edge, grid, events, arrow_spawns,
         way_asks, routes, nav, ..
     } = job;
     let team = &team[..];
     let death_t_in = &death_t_in[..];
+    let drum_men = soldier::drum_men(grid, nav.as_deref(), assault, pos_in, team, kind);
     let field = soldier::Field {
         grid: &*grid,
         terrain,
+        walled: terrain.fine().is_some(),
         pos_prev: &pos_in[..],
         speed: &speed[..],
         team,
         kind: &kind[..],
         group: &group[..],
         home: &home[..],
+        place: &place[..],
+        bay: &bay_in[..],
         yaw_snap: &yaw_in[..],
         orders: &orders[..],
         run_goal: &run_goal[..],
@@ -530,6 +534,8 @@ fn integrate_chunks(job: &mut TickJob, terrain: &Terrain) {
         melee_ticks: &melee_ticks[..],
         hold: &hold[..],
         wall_archers: &wall_archers[..],
+        assault: &assault[..],
+        drum_men: &drum_men,
         threat: &threat[..],
         form_face: &form_face[..],
         wall: &wall[..],
@@ -540,6 +546,7 @@ fn integrate_chunks(job: &mut TickJob, terrain: &Terrain) {
         target_members: &target_members[..],
         clear_members: &clear_members[..],
         search_blocks: &search_blocks[..],
+        other_blocks: &other_blocks[..],
         sidearm: &sidearm[..],
         death_snap: death_t_in,
         out_form: &out_form_in[..],
@@ -569,6 +576,7 @@ fn integrate_chunks(job: &mut TickJob, terrain: &Terrain) {
         aim: &aim_in[..],
         imposed: &imposed_in[..],
         stood: &stood_in[..],
+        bay: &bay_in[..],
         run_in: &run_in_in[..],
     };
     let ins = &ins;
@@ -602,12 +610,13 @@ fn integrate_chunks(job: &mut TickJob, terrain: &Terrain) {
             .zip(aim.chunks_mut(CHUNK))
             .zip(imposed.chunks_mut(CHUNK))
             .zip(stood.chunks_mut(CHUNK))
+            .zip(bay.chunks_mut(CHUNK))
             .zip(run_in.chunks_mut(CHUNK))
             .enumerate()
         {
-            let ((((((((((((((((((((((pos, vel), yaw), yaw_prev), target), swing), swing_t), flash),
+            let (((((((((((((((((((((((pos, vel), yaw), yaw_prev), target), swing), swing_t), flash),
                 death_t), events), ammo), (arrows, asks)), out_form), sight), way), chain), pose), quarry), stuck), aim),
-                imposed), stood), run_in) = chunk;
+                imposed), stood), bay), run_in) = chunk;
             let start = ci * CHUNK;
             scope.spawn(async move {
                 let mut rows = soldier::Rows {
@@ -632,6 +641,7 @@ fn integrate_chunks(job: &mut TickJob, terrain: &Terrain) {
                     aim,
                     imposed,
                     stood,
+                    bay,
                     run_in,
                 };
                 ins.copy_into(&mut rows);
@@ -673,6 +683,7 @@ struct RowsIn<'a> {
     aim: &'a [Vec2],
     imposed: &'a [Vec2],
     stood: &'a [bool],
+    bay: &'a [Vec2],
     run_in: &'a [bool],
 }
 
@@ -701,6 +712,7 @@ impl RowsIn<'_> {
         rows.aim.copy_from_slice(&self.aim[start..end]);
         rows.imposed.copy_from_slice(&self.imposed[start..end]);
         rows.stood.copy_from_slice(&self.stood[start..end]);
+        rows.bay.copy_from_slice(&self.bay[start..end]);
         rows.run_in.copy_from_slice(&self.run_in[start..end]);
     }
 }
@@ -863,7 +875,7 @@ fn install_job(job: &mut TickJob, u: &mut Units) {
         swing_t <- swing_t, flash <- flash, death_t <- death_t, ammo <- ammo,
         out_form <- out_form, sight <- sight, way <- way, chain <- chain,
         pose <- pose, quarry <- quarry, stuck <- stuck, aim <- aim,
-        imposed <- imposed, stood <- stood, run_in <- run_in
+        imposed <- imposed, stood <- stood, bay <- bay, run_in <- run_in
     );
 }
 

@@ -53,11 +53,39 @@ const NEAR_GOAL: f32 = 400.0;
 /// ground he can stand on and walk to the goal from straight, to end the
 /// way at (m).
 const MAN_GOAL_NEAR: f32 = 6.0;
+/// How far outside a drum's rim a man going through it who sees none of
+/// its way's points still reads the way on its floors to its door (m):
+/// the corners beside a door, under three metres of it.
+const DOOR_NEAR: f32 = 3.0;
+/// How near a drum's roof height a man's feet stand on the roof's own
+/// floor, not on the stair's top treads under its rim (m): the top tread
+/// is a quarter of a metre down.
+const ROOF_FLOOR: f32 = 0.1;
 /// Cells one man's way may close before the search gives up: ten ticks
 /// of `PLAN_BUDGET` (sim/route.rs), a way round about a 600 m wall.
 pub const MAN_CELLS: u32 = 40_000;
 
+/// The most steps from one cell: its eight neighbours and two ways
+/// through drums (`DrumLink`).
+const NB: usize = 10;
+/// The step class of a way through a drum: it costs its length.
+const THROUGH: u8 = 4;
+
+/// A way through a drum as the grid crosses it: the cells at its two
+/// doors, its length, and its points from the first door to the other.
+#[derive(Clone)]
+struct DrumLink {
+    ends: [u32; 2],
+    len: f32,
+    points: std::sync::Arc<[Vec2]>,
+}
+
 /// The grid. See the module docs.
+/// How much higher than the walk's floor a stair's tread must be for a
+/// man on it to know he stands on the stair (m): the first tread's rise is
+/// a third of a metre.
+const TREAD_SEEN: f32 = 0.1;
+
 pub struct NavGrid {
     /// The map it was built from: another map means a new grid, not a
     /// refresh, even at the same size.
@@ -78,6 +106,9 @@ pub struct NavGrid {
     pub has_water: bool,
     /// Heights the grid was built from, to find what a crater changed.
     heights: Vec<f32>,
+    /// The drawn ground the wall's pieces stand on, per vertex, where the
+    /// fine ground is (`Terrain::ground_at`); empty elsewhere.
+    ground: Vec<f32>,
     /// The cost tables built so far, one per regiment width (see
     /// `Costs`). Emptied whenever the grid changes.
     costs: std::sync::Mutex<Vec<std::sync::Arc<Costs>>>,
@@ -89,6 +120,13 @@ pub struct NavGrid {
     /// metres on foot to the edge it flees to, team 0's (-z) first;
     /// infinite where no walk reaches it.
     flee: [Vec<f32>; 2],
+    /// The drums' discs on the ground (centre, radius): the grid's own
+    /// cells inside one are not walked, a drum is crossed by its way.
+    drums: Vec<(Vec2, f32)>,
+    /// The ways through the drums (town_layout.rs `DrumWay`), and per door
+    /// cell the ways it begins.
+    links: Vec<DrumLink>,
+    link_at: std::collections::HashMap<u32, Vec<u16>>,
 }
 
 impl Clone for NavGrid {
@@ -106,9 +144,13 @@ impl Clone for NavGrid {
             main_region: self.main_region,
             has_water: self.has_water,
             heights: self.heights.clone(),
+            ground: self.ground.clone(),
             costs: Default::default(),
             fine: self.fine.clone(),
             flee: self.flee.clone(),
+            drums: self.drums.clone(),
+            links: self.links.clone(),
+            link_at: self.link_at.clone(),
         }
     }
 }
@@ -138,6 +180,12 @@ pub struct PlanRequest {
     /// walk straight to the goal or nowhere, and gives up after `MAN_CELLS`
     /// cells.
     pub man: bool,
+    /// The floor the goal's men stand on, where the goal is a point of
+    /// an enemy regiment on a map with the wall (orders.rs `goal_floor`):
+    /// the goal is reached on that level only, and out of reach it falls
+    /// back to the nearest reachable ground on that level. None: the
+    /// goal's own cell at any height.
+    pub floor: Option<f32>,
 }
 
 /// The planner's answer.
@@ -185,10 +233,27 @@ impl NavGrid {
             main_region: 0,
             has_water: false,
             heights: terrain.heights().to_vec(),
+            ground: if terrain.fine().is_some() { terrain.ground_heights().to_vec() } else { Vec::new() },
             costs: Default::default(),
             fine: terrain.fine().cloned(),
             flee: [Vec::new(), Vec::new()],
+            drums: Vec::new(),
+            links: Vec::new(),
+            link_at: Default::default(),
         };
+        if terrain.kind.has_wall() {
+            grid.drums = crate::town_layout::drum_discs_on(terrain.kind);
+        }
+        if let Some(fine) = terrain.fine() {
+            for w in fine.ways() {
+                let points: Vec<Vec2> = w.points.iter().map(|p| p.xz()).collect();
+                let (Some(a), Some(b)) = (grid.cell_at(points[0]), grid.cell_at(*points.last().expect("a way has ends"))) else { continue };
+                let k = grid.links.len() as u16;
+                grid.links.push(DrumLink { ends: [a as u32, b as u32], len: w.length(), points: points.into() });
+                grid.link_at.entry(a as u32).or_default().push(k);
+                grid.link_at.entry(b as u32).or_default().push(k);
+            }
+        }
         grid.fill_cells(terrain, 0, 0, nx - 1, nz - 1);
         grid.has_water = grid.wet.iter().any(|&w| w);
         grid.clearance_window(0, 0, nx - 1, nz - 1, 0, 0, nx - 1, nz - 1);
@@ -225,6 +290,9 @@ impl NavGrid {
             return false;
         }
         self.heights.copy_from_slice(h);
+        if !self.ground.is_empty() {
+            self.ground.copy_from_slice(terrain.ground_heights());
+        }
         // The blocked rule reads 4-neighbours and the slope one metre
         // away: two cells of margin.
         let (x0, z0) = (x0.saturating_sub(2), z0.saturating_sub(2));
@@ -262,7 +330,7 @@ impl NavGrid {
                     heap.push(Node { f: 0.0, i: i as u32 });
                 }
             }
-            let mut nb = [(0u32, 0.0f32, 0u8); 8];
+            let mut nb = [(0u32, 0.0f32, 0u8); NB];
             while let Some(Node { f, i }) = heap.pop() {
                 let i = i as usize;
                 if f > d[i] {
@@ -318,7 +386,7 @@ impl NavGrid {
         if !d[i].is_finite() {
             return None;
         }
-        let mut nb = [(0u32, 0.0f32, 0u8); 8];
+        let mut nb = [(0u32, 0.0f32, 0u8); NB];
         let k = self.neighbours(i, &mut nb);
         let best = nb[..k].iter().map(|n| n.0 as usize).filter(|&j| d[j] < d[i]).min_by(|&a, &b| d[a].total_cmp(&d[b]));
         let to = match best {
@@ -339,7 +407,12 @@ impl NavGrid {
                 let i = z * self.nx + x;
                 let p = self.pos(i);
                 let inside = p.x >= lo.x && p.x <= hi.x && p.y >= lo.y && p.y <= hi.y;
-                self.walk[i] = inside && !terrain.vertex_blocked_at(p.x, p.y);
+                // Inside a drum the grid's cells are not walked: its way is
+                // (`DrumLink`). A way's door cell is walked whatever the
+                // 2 m square round it meets.
+                let in_drum = self.drums.iter().any(|&(c, r)| p.distance(c) < r - 0.01);
+                let door = self.link_at.contains_key(&(i as u32));
+                self.walk[i] = inside && (door || (!in_drum && !terrain.vertex_blocked_at(p.x, p.y)));
                 let slope = terrain.slope_at(p.x, p.y);
                 let wade = terrain.wade_mult(p.x, p.y);
                 self.wet[i] = wade < 1.0;
@@ -419,7 +492,7 @@ impl NavGrid {
             self.region[s] = next;
             stack.push(s as u32);
             while let Some(i) = stack.pop() {
-                let mut nb = [(0u32, 0.0f32, 0u8); 8];
+                let mut nb = [(0u32, 0.0f32, 0u8); NB];
                 let k = self.neighbours(i as usize, &mut nb);
                 for &(j, _, _) in &nb[..k] {
                     if self.region[j as usize] == u32::MAX {
@@ -444,7 +517,7 @@ impl NavGrid {
     /// diagonal, 3 along the other. A diagonal step needs both cells beside
     /// it open: the planner never cuts a corner a block of men cannot.
     #[inline]
-    fn neighbours(&self, i: usize, out: &mut [(u32, f32, u8); 8]) -> usize {
+    fn neighbours(&self, i: usize, out: &mut [(u32, f32, u8); NB]) -> usize {
         let x = (i % self.nx) as i32;
         let z = (i / self.nx) as i32;
         let open = |x: i32, z: i32| {
@@ -471,7 +544,433 @@ impl NavGrid {
                 k += 1;
             }
         }
+        // The ways through the drums from a door cell to the other door.
+        if let Some(ways) = self.link_at.get(&(i as u32)) {
+            for &w in ways.iter().take(NB - k) {
+                let l = &self.links[w as usize];
+                let to = if l.ends[0] == i as u32 { l.ends[1] } else { l.ends[0] };
+                if self.walk[to as usize] {
+                    out[k] = (to, l.len, THROUGH);
+                    k += 1;
+                }
+            }
+        }
         k
+    }
+
+    /// The way through a drum from cell `a` to cell `b`, its points from
+    /// `a`'s door to `b`'s, None where no way joins them.
+    fn link_points(&self, a: u32, b: u32) -> Option<Vec<Vec2>> {
+        let l = self.link_at.get(&a)?.iter().map(|&w| &self.links[w as usize]).find(|l| l.ends.contains(&b))?;
+        let mut pts = l.points.to_vec();
+        if l.ends[0] != a {
+            pts.reverse();
+        }
+        Some(pts)
+    }
+
+    /// For a man at `p` whose feet are at `feet` going to `to`, where the
+    /// straight line between them crosses a drum that has a way: the
+    /// farthest point of the way, from the door nearer him to the door
+    /// nearer `to`, that he walks to straight the whole way, ending on the
+    /// drum's walk-level floor the way lies on. Where no
+    /// such way leads him and he stands on a drum's walk-level floor with
+    /// `to` outside the drum, the way out of its hall by the door nearer
+    /// `to` (`hall_exit`). None where neither leads him: no drum's way lies
+    /// between them or none of its points is in his reach, or `to` is not
+    /// on the wall's walk (a drum's way leads along the walk, and a place
+    /// below the wall that a straight line passes the drum on the way to
+    /// is not reached through it), and he stands in no drum's hall.
+    pub fn through_drum(&self, p: Vec2, feet: f32, to: Vec2) -> Option<Vec2> {
+        self.through_drum_way(p, feet, to).or_else(|| self.hall_exit(p, feet, to))
+    }
+
+    /// For a man at `p` whose feet are at `feet` on a drum's walk-level
+    /// floor, going to `to` outside the drum: the point he walks to on the
+    /// way out of its hall by the door nearer `to`. The drum's own ways on
+    /// that floor all start at that door: its stair's legs through the hall
+    /// to the stair's foot, before its first tread, and the way to each of
+    /// its loops. Along the one he stands nearest that leads him anywhere,
+    /// of its points he walks to straight (`walk_line_on`), the one nearest
+    /// the door along it. With none in his reach, the first step of the way
+    /// on the drum's floors to the door. None outside the drums, off their
+    /// walk-level floors, and for `to` inside the drum.
+    pub fn hall_exit(&self, p: Vec2, feet: f32, to: Vec2) -> Option<Vec2> {
+        let t = self.towers().iter().find(|t| t.holds(p))?;
+        if t.holds(to) || !crate::town_fill::steps(feet, t.walk) {
+            return None;
+        }
+        let d = t.door_near(to);
+        // The stair's legs on the hall's own floor, before the first tread.
+        let hall: Vec<Vec3> = t.stairs[d].iter().take_while(|q| q.y < t.walk + 0.05).copied().collect();
+        let mut ways: Vec<&[Vec3]> = vec![&hall];
+        ways.extend(t.loop_ways.iter().map(|w| &w[d][..]));
+        ways.sort_by(|a, b| Self::place_on(a, p, feet).1.total_cmp(&Self::place_on(b, p, feet).1));
+        if let Some(q) = ways.iter().find_map(|w| self.along(w, p, feet, false)) {
+            return Some(q);
+        }
+        let r = crate::sim::soldier::ready_body() * 0.5;
+        let mut way = self.fine.as_ref()?.way_to(Vec3::new(p.x, feet, p.y), t.doors[d], r * 0.5)?;
+        way.next().map(|q| q.xz())
+    }
+
+    /// `through_drum` by a drum's way from door to door alone; a man
+    /// outside the drum within `DOOR_NEAR` of its rim who sees none of the
+    /// way's points takes the way on the drum's floors to its door nearer
+    /// him.
+    fn through_drum_way(&self, p: Vec2, feet: f32, to: Vec2) -> Option<Vec2> {
+        if !crate::town_layout::walk_lane(0.0).contains(to) {
+            return None;
+        }
+        // Where along the line it comes nearest a drum's centre, if it
+        // passes through the drum.
+        let crosses = |c: Vec2, r: f32| {
+            let ab = to - p;
+            let t = ((c - p).dot(ab) / ab.length_squared().max(1e-6)).clamp(0.0, 1.0);
+            ((p + ab * t).distance(c) < r).then_some(t)
+        };
+        // The first drum on his way, the one he meets first along the line.
+        let (_, l, (c, rad)) = self
+            .links
+            .iter()
+            .filter_map(|l| {
+                let mid = l.points[l.points.len() / 2];
+                self.drums.iter().filter(|&&(c, r)| mid.distance(c) < r).find_map(|&(c, r)| crosses(c, r).map(|t| (t, l, (c, r))))
+            })
+            .min_by(|a, b| a.0.total_cmp(&b.0))?;
+        let (first, last) = (l.points[0], *l.points.last().expect("a way has ends"));
+        let toward_last = to.distance_squared(last) + p.distance_squared(first) < to.distance_squared(first) + p.distance_squared(last);
+        let order: Vec<Vec2> = if toward_last { l.points.iter().rev().copied().collect() } else { l.points.to_vec() };
+        // The way's points lie on the drum's walk-level floor: a point is
+        // in his reach where the whole line to it is walked and ends there.
+        let floor = self.towers().iter().find(|t| t.holds(c)).map(|t| t.walk);
+        if let Some(q) = order.iter().copied().find(|&q| self.walk_line_floors(p, q, Some((feet, floor)), f32::INFINITY)) {
+            // Inside the drum, a point behind his place on the way would
+            // take him back to the door he came in by: he heads on, by the
+            // way on its floors to the next point ahead.
+            let inside = self.drums.iter().any(|&(c, r)| p.distance(c) < r && l.points[l.points.len() / 2].distance(c) < r);
+            // The way from the door nearer him to the other, and his place on it.
+            let w: Vec<Vec3> = order.iter().rev().map(|q| Vec3::new(q.x, feet, q.y)).collect();
+            let (leg, _) = Self::place_on(&w, p, feet);
+            let at = w.iter().position(|o| o.xz() == q).expect("found on the way");
+            if inside && at <= leg {
+                // The way on the drum's floors from where he stands to the
+                // next point ahead, round the stair's casing if he stands in
+                // it, and its first point.
+                let next = w[leg + 1];
+                let r = crate::sim::soldier::ready_body() * 0.5;
+                if let Some(step) = self.fine.as_ref().and_then(|f| f.way_to(Vec3::new(p.x, feet, p.y), next, r * 0.5)?.next()) {
+                    return Some(step.xz());
+                }
+            }
+            return Some(q);
+        }
+        // None in his sight from outside the drum, close by it (pushed into
+        // the corner beside its door): the way on the drum's floors to the
+        // door nearer him, its first step.
+        let door = *order.last().expect("a way has ends");
+        if p.distance(c) >= rad && p.distance(c) < rad + DOOR_NEAR {
+            let r = crate::sim::soldier::ready_body() * 0.5;
+            let mut way = self.fine.as_ref()?.way_to(Vec3::new(p.x, feet, p.y), Vec3::new(door.x, feet, door.y), r * 0.5)?;
+            return way.next().map(|q| q.xz());
+        }
+        None
+    }
+
+    /// For a man at `p` whose feet are at `feet` inside a drum, the point
+    /// of its way he walks to toward `toward`: of the way's points he
+    /// walks to straight (`walk_line_on`), the one nearest the way's door
+    /// nearer `toward`, counted along the way. None outside the drums, or
+    /// with no point of the way in his reach.
+    pub fn drum_way_point(&self, p: Vec2, feet: f32, toward: Vec2) -> Option<Vec2> {
+        let l = self.links.iter().find(|l| {
+            let mid = l.points[l.points.len() / 2];
+            self.drums.iter().any(|&(c, r)| p.distance(c) < r && mid.distance(c) < r)
+        })?;
+        let (first, last) = (l.points[0], *l.points.last().expect("a way has ends"));
+        let forward = toward.distance_squared(last) < toward.distance_squared(first);
+        let order: Vec<Vec2> = if forward { l.points.iter().rev().copied().collect() } else { l.points.to_vec() };
+        if let Some(q) = order.iter().copied().find(|&q| self.walk_line_on(p, feet, q, None)) {
+            return Some(q);
+        }
+        // None in his reach (he stands in a corner off the way, in the
+        // stair's foot): the way on the drum's floors from where he stands
+        // to the way's middle, and its first point.
+        let fine = self.fine.as_ref()?;
+        let mid = l.points[l.points.len() / 2];
+        let to = Vec3::new(mid.x, feet, mid.y);
+        let r = crate::sim::soldier::ready_body() * 0.5;
+        let mut way = fine.way_to(Vec3::new(p.x, feet, p.y), to, r * 0.5)?;
+        way.next().map(|q| q.xz())
+    }
+
+    /// The drums with a way, as men climb them (town_layout.rs
+    /// `DrumTower`): none off the wall maps.
+    pub fn towers(&self) -> &[crate::town_layout::DrumTower] {
+        self.fine.as_ref().map_or(&[], |f| f.towers())
+    }
+
+    /// Where a man at `p` whose feet are at `feet` stands on the line
+    /// `line` (points with their floors' heights): the leg nearest him,
+    /// his height counted, and how far from it.
+    fn place_on(line: &[Vec3], p: Vec2, feet: f32) -> (usize, f32) {
+        let me = Vec3::new(p.x, feet, p.y);
+        let mut best = (0, f32::MAX);
+        for (j, w) in line.windows(2).enumerate() {
+            let ab = w[1] - w[0];
+            let t = ((me - w[0]).dot(ab) / ab.length_squared().max(1e-6)).clamp(0.0, 1.0);
+            let d = me.distance_squared(w[0] + ab * t);
+            if d < best.1 {
+                best = (j, d);
+            }
+        }
+        (best.0, best.1.sqrt())
+    }
+
+    /// For a man at `p` whose feet are at `feet` on the line `line`: the
+    /// point of it he walks to straight on his own floor, to the point's
+    /// floor (`walk_line_on`), the farthest toward its end (`forward`) or
+    /// its start first, then the nearest behind his place on it. None
+    /// where he walks to no point of it.
+    fn along(&self, line: &[Vec3], p: Vec2, feet: f32, forward: bool) -> Option<Vec2> {
+        if line.len() < 2 {
+            return None;
+        }
+        let (leg, _) = Self::place_on(line, p, feet);
+        let sees = |q: &Vec3| self.walk_line_on(p, feet, q.xz(), Some(q.y));
+        let n = line.len();
+        let order: Vec<usize> = if forward { (leg + 1..n).rev().chain((0..=leg).rev()).collect() } else { (0..=leg).chain(leg + 1..n).collect() };
+        let j = order.into_iter().find(|&j| sees(&line[j]))?;
+        // The point he stands at leads him nowhere: he heads on for the
+        // next, and his body slides along the stone on his way to it.
+        let next = if forward { j + 1 } else { j.wrapping_sub(1) };
+        if line[j].xz().distance_squared(p) < 0.25 && next < n {
+            return Some(line[next].xz());
+        }
+        Some(line[j].xz())
+    }
+
+    /// For a man at `p` whose feet are at `feet` walking the way `way` to
+    /// the place at its end: the point a body ahead along it of the spot of
+    /// it nearest him, so a man pushed off it walks back onto it, never
+    /// across to it; where his body does not walk to that point straight
+    /// (`walk_line_on`), the first step of the way on the drum's floors to
+    /// it; and whether he keeps his pace (short of the way's end).
+    fn follow_way(&self, way: &[Vec3], p: Vec2, feet: f32) -> (Vec2, bool) {
+        let end = *way.last().expect("a way has its end");
+        let (leg, _) = Self::place_on(way, p, feet);
+        let mut aim = None;
+        if leg + 1 < way.len() {
+            let (a, b) = (way[leg], way[leg + 1]);
+            let ab = b - a;
+            let s = ((Vec3::new(p.x, feet, p.y) - a).dot(ab) / ab.length_squared().max(1e-6)).clamp(0.0, 1.0);
+            let mut left = crate::sim::soldier::ready_body();
+            let mut from = a + ab * s;
+            for &q in &way[leg + 1..] {
+                let d = from.distance(q);
+                if d > left {
+                    aim = Some(from + (q - from) * (left / d));
+                    break;
+                }
+                left -= d;
+                from = q;
+            }
+        }
+        let (aim, through) = match aim {
+            Some(aim) => (aim, true),
+            None => (end, end.xz().distance_squared(p) > 0.09),
+        };
+        if !self.walk_line_on(p, feet, aim.xz(), Some(aim.y)) {
+            let r = crate::sim::soldier::ready_body() * 0.5;
+            if let Some(q) = self.fine.as_ref().and_then(|f| f.way_to(Vec3::new(p.x, feet, p.y), aim, r * 0.5)?.next()) {
+                return (q.xz(), true);
+            }
+        }
+        (aim.xz(), through)
+    }
+
+    /// `along` forward, and where he walks straight to no point of the
+    /// line (he stands in a corner of the drum's floor off it, as in the
+    /// pocket under a stair's upper treads): the first step of the way on
+    /// the drum's floors (`FineGround::way_to`) to the line's farthest point on
+    /// his own floor.
+    fn along_or_way(&self, line: &[Vec3], p: Vec2, feet: f32) -> Option<Vec2> {
+        if let Some(q) = self.along(line, p, feet, true) {
+            return Some(q);
+        }
+        let to = line.iter().rev().find(|q| crate::town_fill::steps(q.y, feet))?;
+        let r = crate::sim::soldier::ready_body() * 0.5;
+        let mut way = self.fine.as_ref()?.way_to(Vec3::new(p.x, feet, p.y), *to, r * 0.5)?;
+        way.next().map(|q| q.xz())
+    }
+
+    /// The stair of the drum `t` a man at `p` with his feet at `feet`
+    /// stands nearer: the two run from each door to the same head.
+    fn stair_near(t: &crate::town_layout::DrumTower, p: Vec2, feet: f32) -> &[Vec3] {
+        let d = |s: &[Vec3]| Self::place_on(s, p, feet).1;
+        if d(&t.stairs[1]) < d(&t.stairs[0]) { &t.stairs[1] } else { &t.stairs[0] }
+    }
+
+    /// Where a man at `p` whose feet are at `feet` walks in a drum tower,
+    /// with `place` the place he holds there (NaN for none) and `slot` where
+    /// his regiment's slots put him otherwise; and whether he keeps his
+    /// pace. None where the towers ask nothing of him.
+    ///
+    /// - With a place on a drum's roof: on that roof, along the roof's way
+    ///   from the stair's head to his place, a body ahead of the spot of it
+    ///   nearest him; in the drum or by its doors, up the stair from
+    ///   the door nearer him, the farthest point of it he walks to, or with
+    ///   none in his reach the way on the floors to its foot.
+    /// - With a place at a drum's loop: in its drum, along the way to it
+    ///   from the door nearer him, a body ahead of the spot of it nearest
+    ///   him; outside, straight to it where he walks there on his floor,
+    ///   else along that way.
+    /// - Standing on a drum's upper floor or its stair's treads with his
+    ///   place or slot elsewhere:
+    ///   down the stair toward the door nearer his place or slot, the
+    ///   farthest point toward it he walks to; failing that, on the roof's
+    ///   own floor the way on it round the stair's opening to its head,
+    ///   elsewhere the stair's nearest point.
+    ///
+    /// He knows the drum he is in and the place he holds.
+    pub fn tower_target(&self, p: Vec2, feet: f32, place: Vec3, slot: Vec2) -> Option<(Vec2, bool)> {
+        use crate::town_fill::{over_a_step, steps};
+        let towers = self.towers();
+        if towers.is_empty() {
+            return None;
+        }
+        let here = towers.iter().position(|t| t.holds(p));
+        // A place at a loop, on the walk-level floor: in the drum along the
+        // way to it from the door nearer him; outside straight to it where
+        // he walks there, else along that way; from an upper floor of its
+        // drum, down the stair first.
+        if place.x.is_finite()
+            && let Some(k) = towers.iter().position(|t| t.holds(place.xz()))
+            && steps(place.y, towers[k].walk)
+            && !(here == Some(k) && over_a_step(feet, towers[k].walk))
+        {
+            let t = &towers[k];
+            let j = t.loop_at(place.xz());
+            if here == Some(k)
+                && let Some(j) = j
+            {
+                return Some(self.follow_way(&t.loop_ways[j][t.door_near(p)], p, feet));
+            }
+            if self.walk_line_on(p, feet, place.xz(), Some(place.y)) {
+                return Some((place.xz(), false));
+            }
+            if p.distance(t.centre) < t.radius + 3.0 {
+                return self.along_or_way(&t.loop_ways[j?][t.door_near(p)], p, feet).map(|q| (q, true));
+            }
+            return None;
+        }
+        if place.x.is_finite()
+            && let Some(k) = towers.iter().position(|t| t.holds(place.xz()))
+            && steps(place.y, towers[k].roof)
+        {
+            let t = &towers[k];
+            // On the roof he walks his post's way from the stair's head
+            // (`DrumTower::roof_way`): no roof place stands on the way to
+            // another (town_layout.rs `lay_roof`), a straight line across
+            // the roof to his post could take him past the men at theirs,
+            // and at a gate drum over the stair's opening.
+            let on_roof = here == Some(k) && steps(feet, t.roof);
+            if on_roof {
+                let Some(way) = t.roof_way(place.xz()).filter(|w| !w.is_empty()) else {
+                    return Some((place.xz(), place.xz().distance_squared(p) > 0.09));
+                };
+                return Some(self.follow_way(way, p, feet));
+            }
+            if here == Some(k) || p.distance(t.centre) < t.radius + 3.0 {
+                return self.along_or_way(Self::stair_near(t, p, feet), p, feet).map(|q| (q, true));
+            }
+            return None;
+        }
+        let k = here?;
+        let t = &towers[k];
+        // With no place in a drum and his slot on this one, his slot is
+        // where he stands on its floors: the drum asks nothing of him.
+        if !self.on_upper(p, feet) || (!place.x.is_finite() && t.holds(slot)) {
+            return None;
+        }
+        let to = if place.x.is_finite() { place.xz() } else { slot };
+        // On the roof out of sight of the stair's head: back along the way
+        // to the roof place nearest him, which leads from the head.
+        let head = t.head();
+        if steps(feet, t.roof)
+            && !self.walk_line_on(p, feet, head.xz(), Some(head.y))
+            && let Some(j) = (0..t.roof_places.len()).min_by(|&a, &b| {
+                t.roof_places[a].at.xz().distance_squared(p).total_cmp(&t.roof_places[b].at.xz().distance_squared(p))
+            })
+            && let Some(q) = self.along(&t.roof_ways[j], p, feet, false)
+        {
+            return Some((q, true));
+        }
+        let stair = &t.stairs[t.door_near(to)];
+        if let Some(q) = self.along(stair, p, feet, false) {
+            return Some((q, true));
+        }
+        // On the roof's own floor with no point of the stair in his walk
+        // (beside the stair's opening, the stair's points across it and
+        // under its rim): the next step of the way on the roof's floor
+        // round the opening to the stair's head, the first of its points
+        // not under him.
+        if (feet - t.roof).abs() < ROOF_FLOOR
+            && let Some(fine) = self.fine.as_ref()
+        {
+            let r = crate::sim::soldier::ready_body() * 0.5;
+            let me = Vec3::new(p.x, feet, p.y);
+            let way = fine.way_to(me, head, r).or_else(|| fine.way_to(me, head, r * 0.5));
+            if let Some(q) = way.and_then(|mut w| w.find(|q| q.xz().distance_squared(p) > 0.25 * r * r)) {
+                return Some((q.xz(), true));
+            }
+        }
+        let (leg, _) = Self::place_on(stair, p, feet);
+        Some((stair[leg].xz(), true))
+    }
+
+    /// Whether a man at `p` whose feet are at `feet` stands above a drum's
+    /// walk-level floor: a step or more over it (town_layout.rs
+    /// `over_a_step`), or on a tread of its stair (a narrow floor,
+    /// town_layout.rs `mark_narrow`, higher than the walk's), where a man
+    /// pushed off the walk's floor finds himself.
+    pub fn on_upper(&self, p: Vec2, feet: f32) -> bool {
+        let Some(t) = self.towers().iter().find(|t| t.holds(p)) else { return false };
+        crate::town_fill::over_a_step(feet, t.walk)
+            || self.fine.as_ref().and_then(|f| f.along_at(p.x, p.y, feet)).is_some_and(|(_, narrow, h)| narrow && h > t.walk + TREAD_SEEN)
+    }
+
+    /// For a man at `p` whose feet are at `feet` on a drum's stair: the
+    /// point he walks to along it, up toward its head (`up`) or down toward
+    /// the door nearer him. None off the drums.
+    pub fn stair_step(&self, p: Vec2, feet: f32, up: bool) -> Option<Vec2> {
+        let t = self.towers().iter().find(|t| t.holds(p))?;
+        let stair = Self::stair_near(t, p, feet);
+        Some(self.along(stair, p, feet, up).unwrap_or_else(|| stair[Self::place_on(stair, p, feet).0].xz()))
+    }
+
+    /// For a regiment centred at `p` in a drum with a way, the mouth of the
+    /// way's door nearer `goal`: where it comes out of the drum. None
+    /// outside the drums with a way.
+    pub fn drum_exit(&self, p: Vec2, goal: Vec2) -> Option<Vec2> {
+        let l = self.links.iter().find(|l| {
+            let mid = l.points[l.points.len() / 2];
+            self.drums.iter().any(|&(c, r)| p.distance(c) < r && mid.distance(c) < r)
+        })?;
+        let (a, b) = (l.points[0], *l.points.last().expect("a way has ends"));
+        Some(if a.distance_squared(goal) <= b.distance_squared(goal) { a } else { b })
+    }
+
+    /// A man at `p` whose feet are at `feet` on a drum's upper floor, in
+    /// flight: the point he walks to down the stair nearer him (as
+    /// `tower_target`). None off the drums' upper floors.
+    pub fn tower_down(&self, p: Vec2, feet: f32) -> Option<Vec2> {
+        let t = self.towers().iter().find(|t| t.holds(p))?;
+        if !crate::town_fill::over_a_step(feet, t.walk) {
+            return None;
+        }
+        let stair = Self::stair_near(t, p, feet);
+        Some(self.along(stair, p, feet, false).unwrap_or_else(|| stair[Self::place_on(stair, p, feet).0].xz()))
     }
 
     #[inline]
@@ -489,6 +988,26 @@ impl NavGrid {
         Some(g.y as usize * self.nx + g.x as usize)
     }
 
+    /// The height a man stands at on the fine ground at `p` off a drum's
+    /// floors: the drawn ground there (bilinear, as `Terrain::ground_at`)
+    /// and what the pieces add over it (`FineGround::raise`). Zero off the
+    /// wall maps.
+    #[inline]
+    fn fine_height(&self, fine: &crate::town_layout::FineGround, p: Vec2) -> f32 {
+        if self.ground.is_empty() {
+            return 0.0;
+        }
+        let g = (p - self.origin) / CELL;
+        let gx = g.x.clamp(0.0, (self.nx - 2) as f32);
+        let gz = g.y.clamp(0.0, (self.nz - 2) as f32);
+        let (x0, z0) = (gx as usize, gz as usize);
+        let (fx, fz) = (gx - x0 as f32, gz - z0 as f32);
+        let h = |x: usize, z: usize| self.ground[z * self.nx + x];
+        let a = h(x0, z0) + (h(x0 + 1, z0) - h(x0, z0)) * fx;
+        let b = h(x0, z0 + 1) + (h(x0 + 1, z0 + 1) - h(x0, z0 + 1)) * fx;
+        a + (b - a) * fz + fine.raise(p.x, p.y).unwrap_or(0.0)
+    }
+
     /// The clearance at `p` (m), zero off the field.
     #[inline]
     pub fn clearance_at(&self, p: Vec2) -> f32 {
@@ -503,31 +1022,129 @@ impl NavGrid {
     /// and its clearance instead (town_layout.rs `FineGround::line_step`),
     /// the ground his body stands on.
     pub fn walk_line(&self, a: Vec2, b: Vec2) -> bool {
+        self.walk_line_floors(a, b, None, SIGHT)
+    }
+
+    /// `walk_line` over the whole line to `b`, however far.
+    pub fn walk_line_whole(&self, a: Vec2, b: Vec2) -> bool {
+        self.walk_line_floors(a, b, None, f32::INFINITY)
+    }
+
+    /// `walk_line` for a man whose feet are at `feet`: over a drum's floor
+    /// cells the line keeps to his floor, a step up or down at a time
+    /// (town_fill.rs `pick`), stepping by that floor's clearance, and with
+    /// `floor_b` given it must end within a step of that floor. His height
+    /// is carried over the rest of the fine ground too (the walk, a
+    /// stair's flight, the ground beside them), so the floor he enters a
+    /// drum on, or comes off one onto, is the one his feet reach. Elsewhere
+    /// as `walk_line`.
+    pub fn walk_line_on(&self, a: Vec2, feet: f32, b: Vec2, floor_b: Option<f32>) -> bool {
+        self.walk_line_floors(a, b, Some((feet, floor_b)), SIGHT)
+    }
+
+    /// `walk_line_on` over the whole line to `b`, however far: whether his
+    /// body walks straight all the way there on his floor, never only as
+    /// far as he looks, and ends on `b`'s floor. A straight way chosen by
+    /// the first `SIGHT` of the line is chosen at one spot and lost a step
+    /// on, where the end of his look reaches what shuts the line. A route's
+    /// point in a drum with a way lies on the way, on the drum's walk-level
+    /// floor (the grid crosses a drum only by its way); elsewhere a point
+    /// has one floor.
+    pub fn walk_line_whole_on(&self, a: Vec2, feet: f32, b: Vec2) -> bool {
+        self.walk_line_whole_end(a, feet, b).is_some()
+    }
+
+    /// `walk_line_whole_on`, giving the height of the ground his feet
+    /// stand on at `b` where he walks there: the floor of the fine ground
+    /// he ends on (a drum's floor, the walk, a stair, the ground beside
+    /// them), else the grid's ground at `b`.
+    pub fn walk_line_whole_end(&self, a: Vec2, feet: f32, b: Vec2) -> Option<f32> {
+        let floor = self.towers().iter().find(|t| t.holds(b)).map(|t| t.walk);
+        self.walk_line_end(a, b, Some((feet, floor)), f32::INFINITY)
+    }
+
+    fn walk_line_floors(&self, a: Vec2, b: Vec2, floors: Option<(f32, Option<f32>)>, reach: f32) -> bool {
+        self.walk_line_end(a, b, floors, reach).is_some()
+    }
+
+    /// `walk_line_floors`, giving the height of the ground the line ends
+    /// on where it is walked: with `floors` given and the end on the fine
+    /// ground, the floor his feet reach there; off the fine ground, the
+    /// grid's ground there. None where the line is not walked.
+    fn walk_line_end(&self, a: Vec2, b: Vec2, mut floors: Option<(f32, Option<f32>)>, reach: f32) -> Option<f32> {
         let d = b - a;
         let len = d.length();
         let dir = if len > 1e-4 { d / len } else { Vec2::ZERO };
-        let len = len.min(SIGHT);
+        let len = len.min(reach);
         // A point is within half a cell's diagonal of its vertex, and an
         // unwalkable cell reaches as far from its own: the free radius
         // around a point is its vertex's clearance less a full diagonal.
         let slack = CELL * std::f32::consts::SQRT_2;
+        // On a drum's floors the line is one his body walks: it keeps as
+        // far from the model's stone as his body needs, or as he stands
+        // now where that is less.
+        let mut need = crate::sim::soldier::ready_body() * 0.5;
+        let mut first = true;
+        // The last read was on a drum's floor: off the drums, unblocked
+        // fine cells side by side stand within a step of each other (a
+        // cliff between two blocks both, town_layout.rs), so his height is
+        // tested only where the line comes off a drum's floor.
+        let mut on_drum = false;
+        // His height has been read on the fine ground before this read.
+        let mut carried = false;
         let mut t = 0.0f32;
         loop {
             let q = a + dir * t.min(len);
-            if let Some(step) = self.fine.as_ref().and_then(|f| f.line_step(q)) {
-                let Some(step) = step else { return false };
+            if let Some((feet, floor_b)) = floors.as_mut()
+                && let Some(here) = self.fine.as_ref().and_then(|f| f.floors(q.x, q.y))
+            {
+                let g = crate::town_fill::pick(here, *feet).filter(|g| g.open())?;
+                // His body steps down a step at most, as it steps up
+                // (town_layout.rs `falls`): a floor more than a step under
+                // the last one read, past the rim of a stair's opening or a
+                // roof's edge, is no floor the walk reaches.
+                if carried && crate::town_fill::over_a_step(*feet, g.h) {
+                    return None;
+                }
+                if std::mem::replace(&mut first, false) {
+                    need = need.min(g.sdf);
+                }
+                if g.sdf < need - 0.02 {
+                    return None;
+                }
+                *feet = g.h;
+                (on_drum, carried) = (true, true);
                 if t >= len {
-                    return true;
+                    return floor_b.is_none_or(|h| crate::town_fill::steps(h, g.h)).then_some(g.h);
+                }
+                t += (g.clear - crate::town_layout::FINE * std::f32::consts::SQRT_2).max(crate::town_layout::FINE * 0.25);
+                continue;
+            }
+            if let Some(fine) = self.fine.as_deref()
+                && let Some(step) = fine.line_step(q)
+            {
+                let step = step?;
+                if let Some((feet, _)) = floors.as_mut() {
+                    let h = self.fine_height(fine, q);
+                    if std::mem::replace(&mut on_drum, false) && !crate::town_fill::steps(*feet, h) {
+                        return None;
+                    }
+                    *feet = h;
+                    carried = true;
+                }
+                if t >= len {
+                    return Some(floors.map_or(0.0, |(feet, _)| feet));
                 }
                 t += step;
                 continue;
             }
-            let Some(i) = self.cell_at(q) else { return false };
+            let i = self.cell_at(q)?;
             if !self.walk[i] {
-                return false;
+                return None;
             }
+            on_drum = false;
             if t >= len {
-                return true;
+                return Some(self.heights[i]);
             }
             t += (self.clear[i] - slack).max(CELL * 0.25);
         }
@@ -552,7 +1169,7 @@ impl NavGrid {
                 heap.push(Node { f: 0.0, i: i as u32 });
             }
         }
-        let mut nb = [(0u32, 0.0f32, 0u8); 8];
+        let mut nb = [(0u32, 0.0f32, 0u8); NB];
         while let Some(Node { f: d, i }) = heap.pop() {
             let i = i as usize;
             if best.get(&i).is_some_and(|&b| d > b) {
@@ -571,6 +1188,79 @@ impl NavGrid {
             }
         }
         None
+    }
+
+    /// The ground about `c`: the walkable cells a man walks to from `c`'s
+    /// cell by the grid's steps (a drum's way from door to door included)
+    /// without leaving the circle of radius `r` about that cell, in index
+    /// order. Ground across a wall from `c`, or at the foot of the walk
+    /// `c` lies on, is walked to only round the wall's end or by a stair:
+    /// it is in here only where that way lies inside the circle. Empty
+    /// where `c`'s cell is not walkable. About (r / CELL)^2 * 3 cells.
+    pub fn ground_about(&self, c: Vec2, r: f32) -> Vec<u32> {
+        let Some(start) = self.cell_at(c).filter(|&i| self.walk[i]) else { return Vec::new() };
+        let centre = |i: usize| self.pos(i);
+        let mid = centre(start);
+        let mut found = vec![start as u32];
+        let mut seen: std::collections::HashSet<u32> = std::collections::HashSet::from([start as u32]);
+        let mut nb = [(0u32, 0.0f32, 0u8); NB];
+        let mut at = 0;
+        while at < found.len() {
+            let k = self.neighbours(found[at] as usize, &mut nb);
+            at += 1;
+            for &(j, _, _) in &nb[..k] {
+                if centre(j as usize).distance_squared(mid) <= r * r && seen.insert(j) {
+                    found.push(j);
+                }
+            }
+        }
+        found.sort_unstable();
+        found
+    }
+
+    /// The cell `ground_about` starts from for a point `c`, if the grid
+    /// holds it.
+    pub fn ground_cell(&self, c: Vec2) -> Option<u32> {
+        self.cell_at(c).map(|i| i as u32)
+    }
+
+    /// `p` stands on the `ground` a `ground_about` found: one of the four
+    /// cells round it is of that ground. A place within a cell of stone
+    /// has stone's cells among the four, and the ground's on its open side.
+    pub fn on_ground(&self, ground: &[u32], p: Vec2) -> bool {
+        let g = (p - self.origin) / CELL;
+        let (x0, z0) = (g.x.floor(), g.y.floor());
+        [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)].iter().any(|&(dx, dz)| {
+            let (x, z) = (x0 + dx, z0 + dz);
+            x >= 0.0
+                && z >= 0.0
+                && x < self.nx as f32
+                && z < self.nz as f32
+                && ground.binary_search(&((z as usize * self.nx + x as usize) as u32)).is_ok()
+        })
+    }
+
+    /// A man at `p` whose feet are at `feet` steps onto the `ground` a
+    /// `ground_about` found: one of its cells within two cells of him is a
+    /// straight walk for him on his floor. The grid closes every cell whose
+    /// own point lies in stone or in a drum's disc, so a place the fine
+    /// ground lets a man stand on beside a drum's base or a stair has no
+    /// open cell round it (`on_ground`); the ground it belongs to is the
+    /// one he steps onto from it. At most 25 lookups, and a short line
+    /// read for each cell of the ground among them.
+    pub fn steps_onto(&self, ground: &[u32], p: Vec2, feet: f32) -> bool {
+        let Some(i) = self.cell_at(p) else { return false };
+        let (x, z) = ((i % self.nx) as i32, (i / self.nx) as i32);
+        (-2..=2).any(|dz| {
+            (-2..=2).any(|dx| {
+                let (cx, cz) = (x + dx, z + dz);
+                if cx < 0 || cz < 0 || cx as usize >= self.nx || cz as usize >= self.nz {
+                    return false;
+                }
+                let j = cz as usize * self.nx + cx as usize;
+                ground.binary_search(&(j as u32)).is_ok() && self.walk_line_whole_on(p, feet, self.pos(j))
+            })
+        })
     }
 
     /// Every point of the line from `a` to `b` stands at least `w` from
@@ -605,6 +1295,16 @@ impl NavGrid {
             let q = a.lerp(b, k as f32 / steps as f32);
             self.cell_at(q).is_none_or(|i| !self.wet[i])
         })
+    }
+
+    /// The grid's ground at `p` is on `floor` (`PlanRequest::floor`):
+    /// within a standing man's height of it. True with no floor or off the
+    /// field.
+    pub fn on_floor(&self, p: Vec2, floor: Option<f32>) -> bool {
+        match (floor, self.cell_at(p)) {
+            (Some(f), Some(i)) => (self.heights[i] - f).abs() < crate::unit_types::tallest(),
+            _ => true,
+        }
     }
 
     /// The straight way from `a` to `b` needs no route: a block of half
@@ -923,10 +1623,14 @@ impl NavGrid {
             return search;
         };
         let region = self.region[start];
+        // A cell on the goal's floor (`PlanRequest::floor`): its ground
+        // within a standing man's height of it. A cell at the foot of the
+        // wall is no way to men on its walk above.
+        let level = |i: usize| self.on_floor(self.pos(i), req.floor);
         let goal_cell = if req.man {
             self.nearest_where(req.goal, MAN_GOAL_NEAR, |i| self.region[i] == region && self.walk_line(self.pos(i), req.goal))
         } else {
-            self.cell_at(req.goal).filter(|&i| self.region[i] == region)
+            self.cell_at(req.goal).filter(|&i| self.region[i] == region && level(i))
         };
         let (target, reached) = match goal_cell {
             Some(i) => (i, true),
@@ -941,11 +1645,16 @@ impl NavGrid {
                 // the nearest reachable ground at all, within `NEAR_GOAL`
                 // (a ring search costs by the square of its radius); none
                 // in reach makes a route of one point, the start.
-                let roomy = self.nearest_where(req.goal, NEAR_GOAL, |i| {
-                    self.region[i] == region && self.clear[i] >= need
-                });
-                let any = || self.nearest_where(req.goal, NEAR_GOAL, |i| self.region[i] == region);
-                match roomy.or_else(any) {
+                // On the goal's floor first (`level`); where no reachable
+                // ground on it is near, as for a goal with no floor.
+                let roomy = |on: bool| {
+                    self.nearest_where(req.goal, NEAR_GOAL, |i| {
+                        self.region[i] == region && self.clear[i] >= need && (!on || level(i))
+                    })
+                };
+                let any = |on: bool| self.nearest_where(req.goal, NEAR_GOAL, |i| self.region[i] == region && (!on || level(i)));
+                let found = if req.floor.is_some() { roomy(true).or_else(|| any(true)) } else { None };
+                match found.or_else(|| roomy(false)).or_else(|| any(false)) {
                     Some(i) => (i, false),
                     None => (start, false),
                 }
@@ -970,7 +1679,7 @@ impl NavGrid {
         if !search.done {
             let goal_p = self.pos(search.target);
             let h = |i: usize| octile(self.pos(i), goal_p);
-            let mut nb = [(0u32, 0.0f32, 0u8); 8];
+            let mut nb = [(0u32, 0.0f32, 0u8); NB];
             let mut spent = 0u32;
             loop {
                 if spent >= budget {
@@ -995,12 +1704,15 @@ impl NavGrid {
                 }
                 let k = self.neighbours(i as usize, &mut nb);
                 for &(j, len, class) in &nb[..k] {
-                    let class = class as usize;
-                    let gj = gi
-                        + len
+                    let gj = if class == THROUGH {
+                        gi + len
+                    } else {
+                        let class = class as usize;
+                        gi + len
                             * 0.5
                             * (self.step_cost(search.costs.as_deref(), i as usize, class)
-                                + self.step_cost(search.costs.as_deref(), j as usize, class));
+                                + self.step_cost(search.costs.as_deref(), j as usize, class))
+                    };
                     match search.seen.get_mut(&j) {
                         Some(sj) if sj.closed => continue,
                         Some(sj) if gj >= sj.g => continue,
@@ -1049,10 +1761,21 @@ impl NavGrid {
         let kept = self.pull_straight(&path, &g_of, search.need, search.costs.as_deref(), req.man);
         // A man's way runs from cell to cell, on ground he stands on at
         // both ends; a regiment's route from its centre to its goal.
-        out.points.push(if req.man { self.pos(search.start) } else { req.start });
-        if kept.len() > 2 {
-            for &k in &kept[1..kept.len() - 1] {
-                out.points.push(self.pos(path[k]));
+        // A regiment standing in a drum (on its roof, its stair or in its
+        // hall) has no ground of the grid's there: its route starts on the
+        // grid's cell it was searched from.
+        let in_drum = self.drums.iter().any(|&(c, r)| req.start.distance(c) < r);
+        out.points.push(if req.man || in_drum { self.pos(search.start) } else { req.start });
+        for n in 0..kept.len() - 1 {
+            // A way through a drum between two kept cells: its points.
+            let (a, b) = (path[kept[n]], path[kept[n + 1]]);
+            if kept[n + 1] == kept[n] + 1
+                && let Some(pts) = self.link_points(a as u32, b as u32)
+            {
+                out.points.extend_from_slice(&pts[1..pts.len() - 1]);
+            }
+            if n + 1 < kept.len() - 1 {
+                out.points.push(self.pos(b));
             }
         }
         out.points.push(if search.reached && !req.man { req.goal } else { self.pos(search.target) });
@@ -1074,7 +1797,10 @@ impl NavGrid {
     /// farthest later cell reachable by a straight segment that is
     /// walkable, keeps the clearance the grid path had between them (up to
     /// the regiment's half width) and costs no more than that stretch; for
-    /// one man (`man`), also a segment he walks straight (`walk_line`).
+    /// one man (`man`), and on the fine ground for a regiment too, also a
+    /// segment a man walks straight the whole way (`walk_line_whole`): the
+    /// rails, kerbs and cliffs of the wall's pieces lie inside the grid's
+    /// walkable cells, and a regiment's men walk its legs.
     fn pull_straight(
         &self,
         path: &[usize],
@@ -1094,7 +1820,7 @@ impl NavGrid {
                 let want = min_clear.min(need);
                 let budget = (g_of(path[j]) - g_of(path[i])) * SMOOTH_SLACK + 0.1;
                 let (a, b) = (self.pos(path[i]), self.pos(path[j]));
-                if self.segment_fits(a, b, want, costs, budget) && (!man || self.walk_line(a, b)) {
+                if self.segment_fits(a, b, want, costs, budget) && (!(man || self.fine.is_some()) || self.walk_line_whole(a, b)) {
                     best = j;
                 } else if j > best + 12 {
                     break;
@@ -1315,7 +2041,7 @@ mod tests {
     }
 
     fn req(start: Vec2, goal: Vec2) -> PlanRequest {
-        PlanRequest { g: 0, serial: 0, start, goal, half_w: 14.3, man: false }
+        PlanRequest { g: 0, serial: 0, start, goal, half_w: 14.3, man: false, floor: None }
     }
 
     /// Every segment of a route is walkable for a man.
@@ -1383,15 +2109,37 @@ mod tests {
         assert!(g.clearance_at(cross) >= 12.0, "wide: crossed at {cross}");
     }
 
+    /// A regiment attacking men who stand on the walk on both sides of a
+    /// drum, their centroid in the drum: the route from the plain outside
+    /// ends on the walk beside the drum, not on the ground at the drum's
+    /// outer foot nearer the centroid. With no floor it ends at that foot.
+    #[test]
+    fn a_goal_on_the_walk_is_reached_on_the_walk() {
+        use crate::town_layout::{TOWERS_X, WALK, WALL_Z};
+        let terrain = build_terrain(MapKind::WallDebug);
+        let g = NavGrid::build(&terrain).expect("Wall Debug has a grid");
+        let start = Vec2::new(TOWERS_X[2], 60.0);
+        let goal = Vec2::new(TOWERS_X[2], WALL_Z);
+        let walk = terrain.ground_at(goal.x + 12.0, WALL_Z) + WALK;
+        let on = g.plan(&PlanRequest { floor: Some(walk), ..req(start, goal) });
+        let end = *on.points.last().expect("a route");
+        assert!(g.on_floor(end, Some(walk)), "the route ends at {end}, off the walk");
+        assert!((end.y - WALL_Z).abs() < 4.0, "the route ends at {end}, off the wall");
+        let off = g.plan(&req(start, goal));
+        let foot = *off.points.last().expect("a route");
+        assert!(!g.on_floor(foot, Some(walk)), "with no floor the route ends at {foot}, on the walk");
+    }
+
     /// The maps with the wall: the plain, the plaza, the plateau behind the
     /// wall and the wall walk are one region (the town's streets too, on
-    /// the walled town), the walk reached through the stairs; the drum
-    /// roofs and the house roofs are cut off; the gate is closed, so the
-    /// way from the plain to the plaza goes around an open end of the wall.
-    /// The lanes are as wide as the module docs of town_layout.rs work out:
-    /// 6 m on the walk, through a tower and over the gatehouse's bridge,
-    /// 2 m up a stair. Wall Debug has no houses, so its house roof check
-    /// has nothing to check.
+    /// the walled town), the walk reached through the stairs, the towers
+    /// and the gatehouse's drums crossed by their ways from door to door;
+    /// the drum roofs and the house roofs are cut off; the gate is closed,
+    /// so the way from the plain to the plaza goes around an open end of
+    /// the wall. The lanes are as wide as the module docs of town_layout.rs
+    /// work out: 6 m on the walk and over the gatehouse's bridge, 2 m up a
+    /// stair. Wall Debug has no houses, so its house roof check has nothing
+    /// to check.
     #[test]
     fn the_walled_town_walk_is_reached_by_its_stairs_and_its_gate_is_closed() {
         use crate::town_layout::{pieces, spots, Kind, STAIRS_X, TOWERS_X, WALL_Z};
@@ -1410,11 +2158,23 @@ mod tests {
             ] {
                 assert_eq!(region(p), main, "{kind:?}: {name} at {p} is cut off");
             }
+            // The bridge is reached through the gate drums by their ways
+            // read from the model: a man's way along the walk from west of
+            // the gatehouse to east of it crosses it, with points inside
+            // both drums.
+            let along = PlanRequest { g: 0, serial: 0, start: Vec2::new(-30.0, WALL_Z), goal: Vec2::new(30.0, WALL_Z), half_w: CELL, man: true, floor: None };
+            let plan = g.plan(&along);
+            assert!(plan.reached, "{kind:?}: the way along the walk over the bridge");
+            for cx in [-10.0, 10.0] {
+                assert!(plan.points.iter().any(|q| q.distance(Vec2::new(cx, WALL_Z)) < 6.0), "{kind:?}: through the drum at {cx}");
+            }
             for i in 0..STAIRS_X.len() {
                 assert_eq!(region(spots::stair_mid(i)), main, "{kind:?}: stair {i} is cut off");
             }
             for &x in &TOWERS_X {
-                assert_eq!(region(Vec2::new(x, WALL_Z)), main, "{kind:?}: the passage of the tower at {x}");
+                // Inside a tower the grid's own cells are not walked: its
+                // way door to door is.
+                assert_eq!(region(Vec2::new(x, WALL_Z + 4.0)), None, "{kind:?}: inside the tower at {x}");
                 assert_ne!(region(Vec2::new(x, WALL_Z + 6.0)), main, "{kind:?}: the roof of the tower at {x}");
             }
             for p in pieces(kind).iter().filter(|p| matches!(p.kind, Kind::House(_))) {
@@ -1433,19 +2193,16 @@ mod tests {
             };
             let w = WALL_Z;
             assert_eq!(lane(130.0, w - 4.0, w + 4.0), 3, "{kind:?}: the walk");
-            assert_eq!(lane(TOWERS_X[2], w - 4.0, w + 4.0), 3, "{kind:?}: the tower passage");
             assert_eq!(lane(0.0, w - 4.0, w + 4.0), 3, "{kind:?}: the bridge");
             // The stair's treads: its width less a cell for the rail and a
             // cell for the wall's face, over the cell pitch.
             let stair_w = crate::town_layout::STAIR_W;
             let treads = (stair_w / CELL) as usize - 1;
             assert_eq!(lane(STAIRS_X[2] + 6.0, w - 4.0 - stair_w, w - 4.0), treads, "{kind:?}: the stair");
-            // The end towers' passages open onto air: closed, and the ground
-            // under their mouths too.
+            // The end towers' doors open onto air: closed.
             for (x, side) in [(TOWERS_X[0], -1.0), (TOWERS_X[3], 1.0)] {
                 assert_ne!(region(Vec2::new(x + side * 8.0, w)), main, "{kind:?}: the mouth of the tower at {x}");
-                assert_ne!(region(Vec2::new(x + side * 10.0, w)), main, "{kind:?}: the ground under the mouth at {x}");
-                assert_eq!(region(Vec2::new(x + side * 6.0, w)), main, "{kind:?}: the passage of the tower at {x}");
+                assert_eq!(region(Vec2::new(x - side * 10.0, w)), main, "{kind:?}: the walk at the inner door of the tower at {x}");
             }
             // The ground at the wall's inner and outer faces is open, and the
             // way from a stair's platform onto the walk is two columns wide.
@@ -1531,5 +2288,59 @@ mod tests {
         };
         assert_eq!(a.points, c.points);
         assert!(ticks > 5, "{ticks} ticks");
+    }
+
+    /// On every drum of both wall maps, a lone man of the garrison walked
+    /// from every reserve place to every post on the roof (garrison.rs
+    /// `places`) by `tower_target`, a quarter metre a step toward the point
+    /// it gives him and his feet carried by `Terrain::floor_at`, reaches the
+    /// post and keeps his feet on the roof all the way: he never steps
+    /// over the stair's opening.
+    #[test]
+    fn a_reserve_man_walks_the_roof_to_every_post() {
+        const STEP: f32 = 0.25;
+        const STEPS: usize = 400;
+        let mut failed: Vec<String> = Vec::new();
+        let mut runs = 0;
+        for map in [MapKind::WallDebug, MapKind::WalledTown] {
+            let terrain = build_terrain(map);
+            let nav = NavGrid::build(&terrain).expect("a wall map has a grid");
+            for (d, t) in nav.towers().iter().enumerate() {
+                let (posts, reserve) = crate::garrison::places(t);
+                for &from in &reserve {
+                    for &post in posts.iter().filter(|q| crate::town_fill::steps(q.y, t.roof)) {
+                        runs += 1;
+                        let (mut q, mut feet) = (from.xz(), from.y);
+                        let mut end = Err(format!("still walking at {q}"));
+                        for _ in 0..STEPS {
+                            if q.distance(post.xz()) < 0.3 {
+                                end = Ok(());
+                                break;
+                            }
+                            let Some((at, _)) = nav.tower_target(q, feet, post, post.xz()) else {
+                                end = Err(format!("no target at {q}"));
+                                break;
+                            };
+                            let next = q + (at - q).clamp_length_max(STEP);
+                            if next == q {
+                                end = Err(format!("held at {q}, aiming at {at}"));
+                                break;
+                            }
+                            q = next;
+                            feet = terrain.floor_at(q.x, q.y, feet);
+                            if !crate::town_fill::steps(feet, t.roof) {
+                                end = Err(format!("off the roof at {q}, feet {feet}"));
+                                break;
+                            }
+                        }
+                        if let Err(e) = end {
+                            failed.push(format!("{map:?} drum {d} at {}: from {from} to {post}: {e}", t.centre));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(runs > 500, "only {runs} runs");
+        assert!(failed.is_empty(), "{} of {runs} runs fail:\n{}", failed.len(), failed.join("\n"));
     }
 }

@@ -85,9 +85,8 @@ pub struct PlanJob {
 const ATTACK_RECHECK: u32 = 15;
 /// Where a man whose way to his slot is blocked looks for a point of his
 /// route he can walk to: this far ahead of his place on it, the farthest
-/// first, then this far back. Each is one line check (nav.rs `SIGHT`
-/// bounds it), so a man's tick costs at most these plus his route's
-/// waypoints.
+/// first, then this far back. Each is one line check, so a man's read
+/// costs at most these plus his route's waypoints.
 const FOLLOW_AHEAD: [f32; 5] = [48.0, 24.0, 12.0, 6.0, 3.0];
 const FOLLOW_BACK: [f32; 2] = [6.0, 20.0];
 /// Searches for cut-off men's ways one tick job carries at most, beside
@@ -122,6 +121,10 @@ pub struct RouteView {
     /// The ways planned for its cut-off men back to the route, each from a
     /// cell near where one stood to the frame; None when there are none.
     pub ways: Option<Arc<[Arc<[Vec2]>]>>,
+    /// The ground the frame stands on as far as the block reaches
+    /// (`NavGrid::ground_about` the frame, `Routes::fill_grounds`): a slot
+    /// on it is a place of the frame. None before it is filled.
+    pub ground: Option<Arc<[u32]>>,
 }
 
 /// The kernel's part of the routes: per regiment, its route if any, and
@@ -164,9 +167,19 @@ struct Ways {
     asked: Vec<Vec2>,
 }
 
+/// The ground a regiment's frame stands on, and what it was found for:
+/// the frame's cell and the block's reach (`Routes::fill_grounds`).
+#[derive(Clone)]
+struct FrameGround {
+    cell: Option<u32>,
+    reach: u32,
+    cells: Arc<[u32]>,
+}
+
 #[derive(Clone, Default)]
 struct RegRoute {
-    /// The order this entry was made for: a different one is new.
+    /// The order this entry was made for (`walks_to`): a different one is
+    /// new.
     order: Option<Order>,
     /// The goal the current plan was made to.
     planned_goal: Vec2,
@@ -190,6 +203,8 @@ pub struct Routes {
     /// finish.
     incoming: Vec<Plan>,
     unfinished: Vec<PlanJob>,
+    /// Per regiment, the ground its frame stands on (`fill_grounds`).
+    grounds: Vec<Option<FrameGround>>,
     serial: u32,
     generation: u64,
     built: bool,
@@ -276,10 +291,12 @@ impl Routes {
                     t0.elapsed().as_secs_f32() * 1000.0
                 );
             }
-            // Routes made on the old ground are planned again.
+            // Routes made on the old ground are planned again, and the
+            // ground about each frame is found again.
             for r in self.per.iter_mut() {
                 r.order = None;
             }
+            self.grounds.clear();
         }
         fresh
     }
@@ -309,9 +326,39 @@ impl Routes {
                 k: route.k as u32,
                 last_leg: route.k + 1 >= route.points.len(),
                 ways,
+                ground: None,
             });
         }
         *nav = self.nav.clone();
+    }
+
+    /// Give each regiment's route view the ground its frame stands on
+    /// (`RouteView::ground`): about the frame `frames[g]`, or the anchor of
+    /// a regiment that holds, out to the block's half diagonal and a cell.
+    /// Kept per regiment and found again only when the frame comes to
+    /// another cell, the block's reach changes or the grid changes.
+    pub(crate) fn fill_grounds(&mut self, views: &mut [Option<RouteView>], frames: &[Option<Vec2>], groups: &Groups) {
+        let Some(nav) = self.nav.clone() else { return };
+        self.grounds.resize(views.len(), None);
+        for (g, view) in views.iter_mut().enumerate() {
+            let Some(view) = view else {
+                self.grounds[g] = None;
+                continue;
+            };
+            let gd = &groups.list[g];
+            let frame = frames[g].unwrap_or(gd.anchor);
+            let reach = half_width_max(gd) + crate::terrain::CELL;
+            let (cell, reach_bits) = (nav.ground_cell(frame), reach.to_bits());
+            let cells = match &self.grounds[g] {
+                Some(kept) if kept.cell == cell && kept.reach == reach_bits => kept.cells.clone(),
+                _ => {
+                    let cells: Arc<[u32]> = nav.ground_about(frame, reach).into();
+                    self.grounds[g] = Some(FrameGround { cell, reach: reach_bits, cells: cells.clone() });
+                    cells
+                }
+            };
+            view.ground = Some(cells);
+        }
     }
 
     /// Take the plans a tick job made, the searches it did not finish and
@@ -353,6 +400,7 @@ impl Routes {
                 k: r.k as u32,
                 last_leg: r.k + 1 >= r.points.len(),
                 ways: self.ways.get(g).filter(|w| same_route(w, Some(r))).and_then(|w| w.view.clone()),
+                ground: None,
             }),
             _ => None,
         }
@@ -549,6 +597,7 @@ fn take_asks(routes: &mut Routes) {
             goal: ask.goal,
             half_w: crate::terrain::CELL,
             man: true,
+            floor: None,
         });
     }
 }
@@ -579,8 +628,21 @@ fn adopt_way(routes: &mut Routes, plan: Plan) {
     w.view = Some(w.list.clone().into());
 }
 
+/// The order regiment `gd` walks by: its order, or none while it stands
+/// off its target, holds before an enemy block or holds a contact frame
+/// (`standoff`, `skirmish_hold`, `contact`). Those keep their attack order
+/// but go nowhere: their
+/// frame stays at the anchor and their men stand at their places round it
+/// (sim/job.rs `resolve_orders`), so a way to the order's goal is not
+/// theirs to walk.
+fn walks_to(gd: &GroupData) -> Option<Order> {
+    if gd.standoff || gd.skirmish_hold.is_some() || gd.contact { None } else { gd.order }
+}
+
 /// A new order, an arrival or a moving attack target: the route kept,
-/// dropped, asked for, or asked for again.
+/// dropped, asked for, or asked for again. A regiment that stands to
+/// shoot has arrived where it stands (`walks_to`), and once it marches on
+/// its order is new again.
 #[inline]
 fn notice_order(
     routes: &mut Routes,
@@ -591,9 +653,10 @@ fn notice_order(
     tick: u32,
 ) {
     let gd = &groups.list[g];
-    if gd.order != routes.per[g].order {
-        routes.per[g].order = gd.order;
-        if gd.order.is_none() {
+    let order = walks_to(gd);
+    if order != routes.per[g].order {
+        routes.per[g].order = order;
+        if order.is_none() {
             // Arrived: the route stays while the regiment holds at its
             // end.
             let kept = match &routes.per[g].state {
@@ -622,7 +685,14 @@ fn notice_order(
                     }
                     _ => "it had no route".to_string(),
                 };
-                info!("[route] tick {tick} regiment {g}: order ended, it holds at ({:.1}, {:.1}); {what}", a.x, a.y);
+                let why = if gd.order.is_none() {
+                    "order ended"
+                } else if gd.contact {
+                    "it holds in contact"
+                } else {
+                    "it stands to shoot"
+                };
+                info!("[route] tick {tick} regiment {g}: {why}, it holds at ({:.1}, {:.1}); {what}", a.x, a.y);
             }
             // Coming round obstacles has mixed up the ranks: the men
             // take the nearest places in them. Done here, between the
@@ -630,8 +700,11 @@ fn notice_order(
             // slots whether the tick is pipelined or inline.
             // Not while its men are still filing onto a lane: their
             // places are handed out as they arrive (formation.rs
-            // `fill_lane_slots`).
+            // `fill_lane_slots`). A regiment that stands to shoot deals
+            // its own slots as it halts (sim/job.rs `stand_off`,
+            // `pin_frame_at_head`).
             if kept.is_some()
+                && gd.order.is_none()
                 && groups.list[g].count > 0
                 && !groups.list[g].state.is_broken()
                 && groups.list[g].lane_fill.is_none()
@@ -639,16 +712,37 @@ fn notice_order(
                 crate::formation::assign_slots(units, g as u32, &mut groups.list[g]);
             }
             routes.per[g].state = kept.map_or(State::None, State::Ready);
+            // Arrived within the arrival distance of a point it cannot walk
+            // to straight (its place on a walk above it, past a drum): it
+            // holds there by a route, as it would have gone by one.
+            let gd = &groups.list[g];
+            if matches!(routes.per[g].state, State::None) && gd.count > 0 && !gd.state.is_broken() {
+                let (start, goal) = (gd.centroid, crate::formation::hold_point(gd));
+                let w = half_width(gd, goal - start);
+                if !nav.straight_ok(start, goal, w) {
+                    request(routes, nav, g, start, goal, w, None);
+                }
+            }
             return;
         }
         match groups.goal(g) {
             Some(goal) if gd.count > 0 => {
                 let start = gd.centroid;
                 let w = half_width(gd, goal - start);
-                if nav.straight_ok(start, goal, w) {
+                // The way is straight only when it is so from the block's
+                // centre and from its man farthest from the goal: a centre
+                // out on open ground says nothing of men still in a drum's
+                // hall or on its roof behind it.
+                let far = (0..units.len())
+                    .filter(|&i| units.group[i] == g as u32 && units.death_t[i] == 0)
+                    .map(|i| units.pos[i].xz())
+                    .max_by(|a, b| a.distance_squared(goal).total_cmp(&b.distance_squared(goal)))
+                    .unwrap_or(start);
+                let floor = goal_floor(groups, nav, g);
+                if nav.straight_ok(start, goal, w) && nav.straight_ok(far, goal, w) && nav.on_floor(goal, floor) {
                     routes.per[g].state = State::None;
                 } else {
-                    request(routes, g, start, goal, w);
+                    request(routes, nav, g, start, goal, w, floor);
                 }
             }
             _ => routes.per[g].state = State::None,
@@ -657,20 +751,21 @@ fn notice_order(
     }
     // An attack order whose target has gone behind something, or has
     // moved off the end of its route.
-    if let Some(Order::Attack(_)) = gd.order
+    if let Some(Order::Attack(_)) = order
         && (tick + g as u32).is_multiple_of(ATTACK_RECHECK)
         && let Some(goal) = groups.goal(g)
     {
         let start = gd.centroid;
         let w = half_width(gd, goal - start);
         let r = &routes.per[g];
+        let floor = goal_floor(groups, nav, g);
         let replan = match r.state {
-            State::None => !nav.straight_ok(start, goal, w),
+            State::None => !nav.straight_ok(start, goal, w) || !nav.on_floor(goal, floor),
             State::Ready(_) => goal.distance(r.planned_goal) > w.max(crate::terrain::CELL * 4.0),
             State::Pending { .. } => false,
         };
         if replan {
-            request(routes, g, start, goal, w);
+            request(routes, nav, g, start, goal, w, floor);
         }
     }
 }
@@ -680,7 +775,11 @@ fn notice_order(
 #[inline]
 fn advance_frame(routes: &mut Routes, groups: &Groups, nav: &crate::nav::NavGrid, g: usize, tick: u32) {
     let gd = &groups.list[g];
-    let Some(goal) = groups.goal(g) else {
+    // A holding regiment whose route ends where it holds goes on along
+    // it to its end, the point it holds.
+    let holds_at_end = matches!(&routes.per[g].state, State::Ready(r) if r.points[r.points.len() - 1].distance(crate::formation::hold_point(gd)) < 1.0);
+    let goal = groups.goal(g).or_else(|| holds_at_end.then(|| crate::formation::hold_point(gd)));
+    let Some(goal) = goal else {
         if let State::Ready(r) = &routes.per[g].state
             && r.points[r.points.len() - 1].distance(crate::formation::hold_point(gd)) >= 1.0
         {
@@ -782,12 +881,23 @@ pub(crate) fn frame_test(nav: &NavGrid, gd: &GroupData, points: &[Vec2], k: usiz
     Some(FrameTest { here, next, dist: gd.centroid.distance(here), w, clear: nav.straight_ok(gd.centroid, next, w) })
 }
 
+/// The floor regiment `g`'s goal is reached on (`Groups::goal_floor`),
+/// on a map with the wall; None on the other maps, which have one floor
+/// a block walks.
+fn goal_floor(groups: &Groups, nav: &NavGrid, g: usize) -> Option<f32> {
+    if nav.kind.has_wall() { groups.goal_floor(g) } else { None }
+}
+
 /// Queue a plan for regiment `g`, superseding any it waits for.
-fn request(routes: &mut Routes, g: usize, start: Vec2, goal: Vec2, half_w: f32) {
+fn request(routes: &mut Routes, nav: &NavGrid, g: usize, start: Vec2, goal: Vec2, half_w: f32, floor: Option<f32>) {
+    // A regiment standing in a drum comes out of it by its door nearer the
+    // goal (its men come down the stair and through the hall to it,
+    // nav.rs `tower_target`): the route starts there.
+    let start = nav.drum_exit(start, goal).unwrap_or(start);
     routes.serial = routes.serial.wrapping_add(1);
     let serial = routes.serial;
     routes.queue.retain(|q| q.g as usize != g);
-    routes.queue.push_back(PlanRequest { g: g as u32, serial, start, goal, half_w, man: false });
+    routes.queue.push_back(PlanRequest { g: g as u32, serial, start, goal, half_w, man: false, floor });
     let r = &mut routes.per[g];
     let old = match std::mem::take(&mut r.state) {
         State::Ready(route) => Some(route),
@@ -899,9 +1009,8 @@ pub(crate) struct ManTarget {
 /// Where a man of a regiment on a route walks this tick (`ManTarget`).
 ///
 /// `frame` is his regiment's frame point (its current waypoint, or the
-/// goal on the last leg), `slot` his own slot around it and `kept` the
-/// point he chose at his last read. With his straight way to his slot open
-/// as far as he sees, he walks to it.
+/// goal on the last leg) and `slot` his own slot around it. With his
+/// straight way to his slot open, he walks to it.
 /// Otherwise he follows the route: from his place on it (the nearest
 /// point of its legs up to the frame), the farthest of a few points ahead
 /// he can walk to straight. Failing any, a point behind his place he can
@@ -911,29 +1020,55 @@ pub(crate) struct ManTarget {
 /// around what stands in front of him meanwhile, to the side his place on
 /// the route lies, where the ground along the step is open.
 ///
-/// A man on such a way (`kept` is one of its points) leaves it only for a
-/// slot or a point of the route he sees the whole way to, within
-/// `nav::SIGHT`: a line open only as far as he looks is no way back from
-/// outside a wall, and walking it would take him back to where he was cut
-/// off.
+/// Every point is one he walks to straight the whole way, on his own
+/// floor (`NavGrid::walk_line_whole_on`): a line read only as far as he
+/// looks gives a point at one spot and takes it away a step on, where the
+/// end of his look reaches what shuts the line. A point he walks to stays
+/// in his reach from every spot along the line to it, so his choice only
+/// moves on along the route or his way.
 #[inline]
 pub(crate) fn man_target(
     nav: &NavGrid,
     route: &RouteView,
     frame: Vec2,
     p: Vec2,
+    feet: f32,
     slot: Vec2,
-    kept: Option<Vec2>,
     i: usize,
 ) -> ManTarget {
     let go = |at: Vec2, through: bool| ManTarget { at, through, ask: false };
-    let on_way = kept.is_some_and(|q| route.ways.as_deref().is_some_and(|ways| ways.iter().any(|w| w.contains(&q))));
-    let sees = |q: Vec2| nav.walk_line(p, q) && (!on_way || p.distance_squared(q) <= crate::nav::SIGHT * crate::nav::SIGHT);
-    if sees(slot) {
-        return go(slot, !route.last_leg);
-    }
+    // He reads the line at his own feet, on his own floor. A point he
+    // walks to straight is one the whole line to is open to, the same
+    // answer from every spot along it.
+    let sees = |q: Vec2| nav.walk_line_whole_on(p, feet, q);
     let k = (route.k as usize).min(route.points.len() - 1);
     let point = |j: usize| if j == k { frame } else { route.points[j] };
+    // His slot is the frame's point moved by his place in the block, read
+    // off no ground: beside a wall it may lie across it from the frame, or
+    // at the wall's foot under a frame on its walk. He leaves the route for
+    // it only where it is a place of the frame: on the ground the frame
+    // stands on as far as the block reaches (`RouteView::ground`), or a
+    // step from that ground on the floor his feet reach at the slot (a
+    // place beside a drum's base or a stair, where the grid's cells are
+    // closed), or, from the slot on that floor, with the frame a straight
+    // walk or along the walk past a drum by the drum's way (a place on a
+    // drum's floor, which the grid holds no cell of).
+    let of_the_frame = |slot_feet: f32| {
+        route.ground.as_deref().is_some_and(|ground| nav.on_ground(ground, slot) || nav.steps_onto(ground, slot, slot_feet))
+            || nav.walk_line_whole_on(slot, slot_feet, frame)
+            || nav.through_drum(slot, slot_feet, frame).is_some()
+    };
+    if let Some(slot_feet) = nav.walk_line_whole_end(p, feet, slot)
+        && of_the_frame(slot_feet)
+    {
+        return go(slot, !route.last_leg);
+    }
+    // A drum between him and his slot, its way's points in his reach: he
+    // walks the way through it (a lane's places stand on both sides of a
+    // drum, and a man's slot past one is reached through it).
+    if let Some(q) = nav.through_drum(p, feet, slot) {
+        return go(q, true);
+    }
     // His place on the route.
     let (mut leg, mut at, mut best) = (0, point(0), f32::MAX);
     for j in 0..k {
@@ -984,9 +1119,14 @@ pub(crate) fn man_target(
             return go(point(j), true);
         }
     }
-    // Nothing on the route in reach: he is cut off from it. A way planned
-    // for his regiment's cut-off men that he can walk onto leads him back.
-    if let Some(q) = route.ways.as_deref().and_then(|ways| own_way(nav, ways, p)) {
+    // Nothing on the route in reach: he is cut off from it. Inside a drum
+    // the drum's own way leads him out by the door nearer his route's
+    // frame; elsewhere a way planned for his regiment's cut-off men that
+    // he can walk onto leads him back.
+    if let Some(q) = nav.drum_way_point(p, feet, frame) {
+        return go(q, true);
+    }
+    if let Some(q) = route.ways.as_deref().and_then(|ways| own_way(nav, ways, p, feet)) {
         return go(q, true);
     }
     // None in sight: he asks for one, and steps round what is in front of
@@ -1021,14 +1161,15 @@ pub(crate) fn man_target(
     ask(end)
 }
 
-/// The point a cut-off man at `p` walks to on his regiment's cut-off men's
-/// `ways`: of the points he can walk to straight, the one with the least
-/// way left after it to its end. A way's end he stands at (within
+/// The point a cut-off man at `p` whose feet are at `feet` walks to on his
+/// regiment's cut-off men's `ways`: of the points he walks to straight the
+/// whole way on his floor (`NavGrid::walk_line_whole_on`), the one with
+/// the least way left after it to its end. A way's end he stands at (within
 /// `END_NEAR`) leads him nowhere more: the route has moved on since it was
 /// planned. A line check per point, from each way's end back, stopping
 /// where a way has more left than the best found.
 #[inline]
-fn own_way(nav: &NavGrid, ways: &[Arc<[Vec2]>], p: Vec2) -> Option<Vec2> {
+fn own_way(nav: &NavGrid, ways: &[Arc<[Vec2]>], p: Vec2, feet: f32) -> Option<Vec2> {
     const END_NEAR: f32 = 2.0;
     let mut best: Option<(f32, Vec2)> = None;
     for way in ways {
@@ -1042,7 +1183,7 @@ fn own_way(nav: &NavGrid, ways: &[Arc<[Vec2]>], p: Vec2) -> Option<Vec2> {
             if best.is_some_and(|(b, _)| left >= b) {
                 break;
             }
-            if nav.walk_line(p, way[j]) {
+            if nav.walk_line_whole_on(p, feet, way[j]) {
                 best = Some((left, way[j]));
                 break;
             }
@@ -1141,6 +1282,26 @@ mod tests {
         assert!(nav.is_some());
     }
 
+    /// A regiment walks by its order except while it stands off its
+    /// target, holds before an enemy block or holds a contact frame: then
+    /// it walks nowhere, its route is not its way, and the order is new to
+    /// its route again once it marches on.
+    #[test]
+    fn a_regiment_in_contact_walks_by_no_order() {
+        let mut gd = GroupData::new(0, crate::unit_types::KIND_HEAVY, Vec2::ZERO, 200);
+        gd.order = Some(Order::Attack(3));
+        assert!(walks_to(&gd) == Some(Order::Attack(3)));
+        gd.contact = true;
+        assert!(walks_to(&gd).is_none());
+        gd.contact = false;
+        assert!(walks_to(&gd) == Some(Order::Attack(3)));
+        gd.standoff = true;
+        assert!(walks_to(&gd).is_none());
+        gd.standoff = false;
+        gd.skirmish_hold = Some(5);
+        assert!(walks_to(&gd).is_none());
+    }
+
     /// The frame moves on by its men once a fifth of the living are past
     /// the waypoint it waits at, and only on a count taken at that waypoint.
     #[test]
@@ -1172,7 +1333,7 @@ mod tests {
     /// centre there, and the frame at its last point.
     fn route_inside() -> RouteView {
         let points = [Vec2::new(88.0, -141.0), Vec2::new(84.0, -152.0), Vec2::new(46.0, -152.0), Vec2::new(44.0, -150.0)];
-        RouteView { points: points.as_slice().into(), k: 3, last_leg: true, ways: None }
+        RouteView { points: points.as_slice().into(), k: 3, last_leg: true, ways: None, ground: None }
     }
 
     /// A man at the wall's outer face, his regiment's route all inside the
@@ -1189,9 +1350,9 @@ mod tests {
         let mut route = route_inside();
         let frame = route.points[3];
         let p = Vec2::new(16.0, -125.4);
-        let cut = man_target(&nav, &route, frame, p, frame, None, 0);
+        let cut = man_target(&nav, &route, frame, p, terrain.height_at(p.x, p.y), frame, 0);
         assert!(cut.ask, "the man at {p} sees the route: aims at {}", cut.at);
-        let req = PlanRequest { g: 0, serial: 0, start: p, goal: frame, half_w: crate::terrain::CELL, man: true };
+        let req = PlanRequest { g: 0, serial: 0, start: p, goal: frame, half_w: crate::terrain::CELL, man: true, floor: None };
         let plan = nav.plan(&req);
         assert!(plan.reached && plan.points.len() >= 2, "no way: {:?}", plan.points);
         assert!(plan.cells <= crate::nav::MAN_CELLS);
@@ -1207,14 +1368,12 @@ mod tests {
         let end = *plan.points.last().unwrap();
         assert!(route.points.iter().any(|&q| nav.walk_line(end, q)), "the way's end {end} sees no point of the route");
         route.ways = Some(vec![Arc::<[Vec2]>::from(plan.points.clone())].into());
-        let first = man_target(&nav, &route, frame, p, frame, None, 0);
+        let first = man_target(&nav, &route, frame, p, terrain.height_at(p.x, p.y), frame, 0);
         assert!(!first.ask && nav.walk_line(p, first.at), "his first target {} is not in his reach", first.at);
         let mut q = p;
-        let mut kept = Some(first.at);
         let mut on_route = false;
         for _ in 0..800 {
-            let aim = man_target(&nav, &route, frame, q, frame, kept, 0);
-            kept = Some(aim.at);
+            let aim = man_target(&nav, &route, frame, q, terrain.height_at(q.x, q.y), frame, 0);
             assert!(!aim.ask, "he asks again at {q}");
             if route.points.contains(&aim.at) {
                 on_route = true;
@@ -1227,6 +1386,126 @@ mod tests {
         assert!(on_route, "he walked to {q} and never reached the route");
     }
 
+    /// A route round the wall's east end, in by the town and up to the
+    /// walk beside the east gate tower, its frame at the last point `end`.
+    fn route_round_the_east_end(nav: &NavGrid, end: Vec2) -> RouteView {
+        let points = [Vec2::new(190.0, -110.0), Vec2::new(190.0, -150.0), Vec2::new(60.0, -150.0), end];
+        on_its_ground(nav, RouteView { points: points.as_slice().into(), k: 3, last_leg: true, ways: None, ground: None })
+    }
+
+    /// `route` with the ground its last point stands on, as far as a
+    /// 500-man block reaches (34 files by 15 ranks: 26 m and a cell).
+    fn on_its_ground(nav: &NavGrid, mut route: RouteView) -> RouteView {
+        let frame = route.points[route.points.len() - 1];
+        route.ground = Some(nav.ground_about(frame, 28.0).into());
+        route
+    }
+
+    /// A man on the plain outside the wall whose slot lies at the wall's
+    /// outer foot, under a frame on the walk above it or across the wall
+    /// from a frame in the town, walks straight to that slot's spot but
+    /// does not leave his route for it: it is no place of the frame.
+    #[test]
+    fn a_slot_spilled_over_the_wall_is_not_walked_to() {
+        use crate::town_layout::{WALL_HALF, WALL_Z};
+        let terrain = crate::terrain::build_terrain(crate::terrain::MapKind::WallDebug);
+        let nav = NavGrid::build(&terrain).expect("Wall Debug has a grid");
+        let p = Vec2::new(120.0, WALL_Z + WALL_HALF + 7.0);
+        let feet = terrain.height_at(p.x, p.y);
+        let slot = Vec2::new(17.0, WALL_Z + WALL_HALF + 4.0);
+        assert!(nav.walk_line_whole_on(p, feet, slot), "the man at {p} does not walk straight to {slot}");
+        for frame in [Vec2::new(17.0, WALL_Z), Vec2::new(17.0, WALL_Z - WALL_HALF - 4.0)] {
+            let route = route_round_the_east_end(&nav, frame);
+            let aim = man_target(&nav, &route, frame, p, feet, slot, 0);
+            assert!(aim.at != slot, "with the frame at {frame} he walks to the spilled slot {slot}");
+            assert!(aim.through, "with the frame at {frame} he stands at {}", aim.at);
+        }
+        // A slot on the plain beside a frame on the plain is still his.
+        let frame = Vec2::new(17.0, WALL_Z + WALL_HALF + 14.0);
+        let route = on_its_ground(&nav, RouteView { points: [p, frame].as_slice().into(), k: 1, last_leg: true, ways: None, ground: None });
+        let aim = man_target(&nav, &route, frame, p, feet, slot, 0);
+        assert!(aim.at == slot && !aim.through, "he does not walk to his slot {slot} beside the frame {frame}: {}", aim.at);
+    }
+
+    /// A regiment in the town is sent to the wall's inner foot, where a
+    /// stair's flight runs along the wall. A slot at the foot past the
+    /// flight from the frame is no straight walk from the frame, but it
+    /// is on the frame's ground, a few steps round the flight: a man who
+    /// walks straight to such a slot still does.
+    #[test]
+    fn a_slot_past_a_stair_at_the_inner_foot_is_walked_to() {
+        let terrain = crate::terrain::build_terrain(crate::terrain::MapKind::WallDebug);
+        let nav = NavGrid::build(&terrain).expect("Wall Debug has a grid");
+        let (start, frame) = (Vec2::new(141.0, -158.0), Vec2::new(133.5, -136.7));
+        let route = on_its_ground(&nav, RouteView { points: [start, frame].as_slice().into(), k: 1, last_leg: true, ways: None, ground: None });
+        let mut past = 0;
+        for x in (110..=157).map(|x| x as f32) {
+            for z in [-136.0, -137.0, -138.0, -140.0] {
+                let slot = Vec2::new(x, z);
+                let p = Vec2::new(x, -157.0);
+                let ground = terrain.height_at(p.x, p.y);
+                let Some(slot_feet) = nav.walk_line_whole_end(p, ground, slot) else { continue };
+                let on_the_ground = (slot_feet - terrain.height_at(slot.x, slot.y)).abs() < 0.5;
+                if !on_the_ground || nav.walk_line_whole_on(slot, slot_feet, frame) {
+                    continue;
+                }
+                past += 1;
+                let aim = man_target(&nav, &route, frame, p, ground, slot, 0);
+                assert!(aim.at == slot, "the man at {p} walks to {} and not to his slot {slot} at the wall's foot", aim.at);
+            }
+        }
+        assert!(past >= 5, "only {past} slots at the inner foot are no straight walk from the frame");
+    }
+
+    /// A man on the wall's walk east of a drum, his slot on the walk beside
+    /// him, still walks straight to it with the frame past the drum or at
+    /// the drum's centre: the frame lies along the walk by the drum's way.
+    #[test]
+    fn a_slot_on_the_walk_past_a_drum_from_the_frame_is_walked_to() {
+        use crate::town_layout::{TOWERS_X, WALL_Z};
+        let terrain = crate::terrain::build_terrain(crate::terrain::MapKind::WallDebug);
+        let nav = NavGrid::build(&terrain).expect("Wall Debug has a grid");
+        let walk = nav.towers()[0].walk;
+        let x = TOWERS_X[2];
+        let (p, slot) = (Vec2::new(x + 30.0, WALL_Z), Vec2::new(x + 20.0, WALL_Z));
+        assert!(nav.walk_line_whole_on(p, walk, slot));
+        for frame in [Vec2::new(x - 20.0, WALL_Z), Vec2::new(x, WALL_Z)] {
+            let route = on_its_ground(&nav, RouteView { points: [p, frame].as_slice().into(), k: 1, last_leg: true, ways: None, ground: None });
+            let aim = man_target(&nav, &route, frame, p, walk, slot, 0);
+            assert!(aim.at == slot, "with the frame at {frame} he walks to {} and not to his slot {slot}", aim.at);
+        }
+    }
+
+    /// A spot on the ground at the outer foot of a drum is not led to a
+    /// frame on the walk by the drum's way: the way lies on the walk's
+    /// level, a floor above it.
+    #[test]
+    fn a_slot_at_a_drums_outer_foot_is_not_on_its_way() {
+        use crate::town_layout::{TOWERS_X, WALL_HALF, WALL_Z};
+        let terrain = crate::terrain::build_terrain(crate::terrain::MapKind::WallDebug);
+        let nav = NavGrid::build(&terrain).expect("Wall Debug has a grid");
+        let p = Vec2::new(120.0, WALL_Z + WALL_HALF + 14.0);
+        let feet = terrain.height_at(p.x, p.y);
+        let mut tried = 0;
+        for x in [TOWERS_X[2], 10.0] {
+            for dx in [-6.0, -3.0, 0.0, 3.0, 6.0] {
+                for out in [5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0] {
+                    let slot = Vec2::new(x + dx, WALL_Z + out);
+                    let Some(slot_feet) = nav.walk_line_whole_end(p, feet, slot) else { continue };
+                    assert!((slot_feet - feet).abs() < 1.0, "the spot {slot} outside the wall is at height {slot_feet}, the plain at {feet}");
+                    tried += 1;
+                    for frame in [Vec2::new(x - 8.0, WALL_Z), Vec2::new(x, WALL_Z), Vec2::new(x + 8.0, WALL_Z)] {
+                        assert!(nav.through_drum(slot, slot_feet, frame).is_none(), "the drum's way leads from {slot} on the ground to {frame}");
+                        let route = route_round_the_east_end(&nav, frame);
+                        let aim = man_target(&nav, &route, frame, p, feet, slot, 0);
+                        assert!(aim.at != slot, "with the frame at {frame} he walks to {slot} at the drum's foot");
+                    }
+                }
+            }
+        }
+        assert!(tried >= 20, "only {tried} spots at the drums' feet are a straight walk from {p}");
+    }
+
     /// A man who can walk straight to a point of his regiment's route
     /// follows it, with no way of his own and no ask.
     #[test]
@@ -1236,8 +1515,194 @@ mod tests {
         let route = route_inside();
         let frame = route.points[3];
         let p = Vec2::new(70.0, -160.0);
-        let aim = man_target(&nav, &route, frame, p, frame, None, 0);
+        let aim = man_target(&nav, &route, frame, p, terrain.height_at(p.x, p.y), frame, 0);
         assert!(!aim.ask, "the man at {p} asks for a way");
         assert!(nav.walk_line(p, aim.at));
+    }
+
+    /// A lone man at `p` stepped a quarter metre at a time toward the point
+    /// `man_target` gives him on the route `points` to `place`, with a way
+    /// of his own planned where he asks for one, his feet carried by
+    /// `Terrain::floor_at`: Ok once he stands at `place`, else how he
+    /// failed (back at a spot he left, held, or still walking). He starts
+    /// on the floor nearest `start_h` over the drawn ground: the ground
+    /// (0) or the walk (`WALK`), on a drum's floor its own at that height.
+    fn walk_lone(nav: &NavGrid, terrain: &Terrain, points: &[Vec2], place: Vec2, p: Vec2, start_h: f32) -> Result<(), String> {
+        const STEP: f32 = 0.25;
+        const STEPS: usize = 4000;
+        // A spot counts as one he left once this many steps lie between.
+        const LEFT: usize = 20;
+        let k = points.len() - 1;
+        let mut route = RouteView { points: points.into(), k: k as u32, last_leg: true, ways: None, ground: None };
+        let mut q = p;
+        let mut feet = terrain.floor_at(p.x, p.y, terrain.ground_at(p.x, p.y) + start_h);
+        let mut seen: std::collections::HashMap<(i32, i32), Vec<(usize, Vec2)>> = std::collections::HashMap::new();
+        for n in 0..STEPS {
+            if q.distance(place) < 0.5 {
+                return Ok(());
+            }
+            let key = ((q.x * 10.0).floor() as i32, (q.y * 10.0).floor() as i32);
+            let back = (-1..=1).flat_map(|a| (-1..=1).map(move |b| (key.0 + a, key.1 + b))).find_map(|cell| {
+                seen.get(&cell)?.iter().find(|(m, o)| n - m >= LEFT && o.distance(q) < 0.1).map(|&(m, _)| m)
+            });
+            if let Some(m) = back {
+                return Err(format!("back at {q} after {} steps", n - m));
+            }
+            seen.entry(key).or_default().push((n, q));
+            let mut aim = man_target(nav, &route, place, q, feet, place, 0);
+            if aim.ask {
+                let way = nav.plan(&PlanRequest { g: 0, serial: 0, start: q, goal: place, half_w: crate::terrain::CELL, man: true, floor: None });
+                if way.reached && way.points.len() >= 2 {
+                    let mut ways: Vec<Arc<[Vec2]>> = route.ways.as_deref().map(|w| w.to_vec()).unwrap_or_default();
+                    ways.push(way.points.as_slice().into());
+                    route.ways = Some(ways.into());
+                    aim = man_target(nav, &route, place, q, feet, place, 0);
+                }
+            }
+            let next = q + (aim.at - q).clamp_length_max(STEP);
+            if next == q || !nav.walk_line(q, next) {
+                return Err(format!("held at {q}, aiming at {}", aim.at));
+            }
+            q = next;
+            feet = terrain.floor_at(q.x, q.y, feet);
+        }
+        Err(format!("still walking at {q}"))
+    }
+
+    /// Every start a man stands clear on, from the grid of `zs` and every
+    /// `dx` metres within 40 m of each of the regiment `centres` (and the
+    /// `extra` starts), walked by `walk_lone` from `start_h` to each of
+    /// `places` on the route planned from the centre: how many runs, and
+    /// each failed one.
+    fn lone_sweep(map: crate::terrain::MapKind, centres: &[Vec2], places: &[Vec2], zs: &[f32], dx: f32, extra: &[(Vec2, Vec2, Vec2)], start_h: f32) -> (usize, Vec<String>) {
+        let terrain = crate::terrain::build_terrain(map);
+        let nav = NavGrid::build(&terrain).expect("a wall map has a grid");
+        let mut jobs: Vec<(Vec2, Vec2, Vec2)> = Vec::new();
+        for &c in centres {
+            for &place in places {
+                for &z in zs {
+                    let mut x = c.x - 40.0;
+                    while x <= c.x + 40.0 {
+                        jobs.push((Vec2::new(x, z), c, place));
+                        x += dx;
+                    }
+                }
+            }
+        }
+        jobs.extend_from_slice(extra);
+        let mut plans: std::collections::HashMap<(u32, u32, u32, u32), Plan> = std::collections::HashMap::new();
+        let (mut runs, mut failed) = (0, Vec::new());
+        for (p, c, place) in jobs {
+            if nav.clearance_at(p) < 1.0 {
+                continue;
+            }
+            let plan = plans.entry((c.x.to_bits(), c.y.to_bits(), place.x.to_bits(), place.y.to_bits())).or_insert_with(|| {
+                nav.plan(&PlanRequest { g: 0, serial: 0, start: c, goal: place, half_w: 4.0, man: false, floor: None })
+            });
+            if !plan.reached || plan.points.len() < 2 {
+                failed.push(format!("no route from {c} to {place}"));
+                continue;
+            }
+            runs += 1;
+            if let Err(e) = walk_lone(&nav, &terrain, &plan.points, place, p, start_h) {
+                failed.push(format!("from {p} (route from {c}) to {place}: {e}"));
+            }
+        }
+        (runs, failed)
+    }
+
+    /// A lone man on Wall Debug's town side, his regiment ordered onto the
+    /// walk, stepped toward the point `man_target` gives him (`walk_lone`),
+    /// never comes back to a spot he left and reaches his place on the
+    /// walk, up a stair; also with the route planned along the walk from a
+    /// regiment standing on it. Every start a man stands clear on, from a
+    /// grid about five regiment centres, to nine places along the walk,
+    /// and extra starts: the gate's inner foot, drum 10's east door and
+    /// others.
+    #[test]
+    fn a_lone_man_on_the_town_side_never_walks_a_cycle_and_reaches_the_walk() {
+        use crate::town_layout::WALL_Z;
+        let places: Vec<Vec2> = [-135.0, -100.0, -60.0, -25.0, 25.0, 60.0, 70.0, 100.0, 135.0].iter().map(|&x| Vec2::new(x, WALL_Z)).collect();
+        // Regiments in the town, and regiments on the walk ordered on along it
+        // a second time while some of their men are still below.
+        let centres = [
+            Vec2::new(-120.0, -160.0),
+            Vec2::new(-40.0, -160.0),
+            Vec2::new(40.0, -160.0),
+            Vec2::new(120.0, -160.0),
+            Vec2::new(66.0, -150.0),
+            Vec2::new(70.0, WALL_Z),
+            Vec2::new(-100.0, WALL_Z),
+            Vec2::new(17.0, WALL_Z),
+        ];
+        let zs = [-137.0, -139.0, -142.0, -146.0, -148.5, -153.0, -160.0, -170.0];
+        let (walk, west, mid) = (Vec2::new(-100.0, WALL_Z), Vec2::new(-120.0, -160.0), Vec2::new(17.0, WALL_Z));
+        let at = |x: f32| Vec2::new(x, WALL_Z);
+        let mut extra = vec![(Vec2::new(63.0, -148.5), Vec2::new(66.0, -150.0), at(60.0)), (Vec2::new(12.0, -170.0), mid, at(100.0))];
+        for (x, z, place) in [
+            (-91.0, -148.5, 25.0),
+            (-84.0, -148.5, 25.0),
+            (-112.0, -153.0, 25.0),
+            (-63.0, -170.0, 25.0),
+            (-119.0, -142.0, 100.0),
+        ] {
+            extra.push((Vec2::new(x, z), walk, at(place)));
+        }
+        for x in [-140.0, -133.0, -126.0, -119.0, -112.0, -70.0, -63.0] {
+            extra.push((Vec2::new(x, -137.0), walk, at(70.0)));
+        }
+        for (x, z) in [
+            (-105.0, -137.0),
+            (-98.0, -137.0),
+            (-91.0, -137.0),
+            (-70.0, -139.0),
+            (-63.0, -139.0),
+            (-140.0, -142.0),
+            (-133.0, -142.0),
+            (-126.0, -142.0),
+            (-112.0, -142.0),
+            (-98.0, -142.0),
+            (-91.0, -142.0),
+            (-84.0, -142.0),
+            (-77.0, -142.0),
+            (-140.0, -146.0),
+            (-133.0, -146.0),
+        ] {
+            extra.push((Vec2::new(x, z), walk, at(135.0)));
+        }
+        extra.push((Vec2::new(-120.0, -160.0), west, at(135.0)));
+        let (runs, failed) = lone_sweep(crate::terrain::MapKind::WallDebug, &centres, &places, &zs, 14.0, &extra, 0.0);
+        assert!(runs > 2000, "only {runs} starts");
+        assert!(failed.is_empty(), "{} of {runs} runs fail:\n{}", failed.len(), failed.join("\n"));
+    }
+
+    /// `a_lone_man_on_the_town_side_never_walks_a_cycle_and_reaches_the_walk`
+    /// on the Walled Town, among its houses, on a coarser grid.
+    #[test]
+    fn a_lone_man_in_the_walled_town_never_walks_a_cycle_and_reaches_the_walk() {
+        use crate::town_layout::WALL_Z;
+        let places: Vec<Vec2> = [-135.0, -60.0, 25.0, 70.0, 135.0].iter().map(|&x| Vec2::new(x, WALL_Z)).collect();
+        let centres = [Vec2::new(-120.0, -148.0), Vec2::new(0.0, -150.0), Vec2::new(110.0, -148.0), Vec2::new(-100.0, WALL_Z), Vec2::new(70.0, WALL_Z)];
+        let zs = [-137.0, -142.0, -148.5, -156.0, -170.0, -190.0];
+        let (runs, failed) = lone_sweep(crate::terrain::MapKind::WalledTown, &centres, &places, &zs, 13.0, &[], 0.0);
+        assert!(runs > 300, "only {runs} starts");
+        assert!(failed.is_empty(), "{} of {runs} runs fail:\n{}", failed.len(), failed.join("\n"));
+    }
+
+    /// A lone man on the walk, his regiment ordered down to the town side,
+    /// never comes back to a spot he left and reaches his place below, down
+    /// a stair, on Wall Debug and on the Walled Town.
+    #[test]
+    fn a_lone_man_on_the_walk_never_walks_a_cycle_and_reaches_the_town_side() {
+        use crate::town_layout::WALL_Z;
+        use crate::terrain::MapKind;
+        let centres = [Vec2::new(-100.0, WALL_Z), Vec2::new(0.0, WALL_Z), Vec2::new(100.0, WALL_Z)];
+        let zs = [WALL_Z - 2.0, WALL_Z, WALL_Z + 2.0];
+        for (map, below) in [(MapKind::WallDebug, -150.0), (MapKind::WalledTown, -148.0)] {
+            let places: Vec<Vec2> = [-120.0, -40.0, 40.0, 120.0].iter().map(|&x| Vec2::new(x, below)).collect();
+            let (runs, failed) = lone_sweep(map, &centres, &places, &zs, 6.0, &[], crate::town_layout::WALK);
+            assert!(runs > 150, "{map:?}: only {runs} starts");
+            assert!(failed.is_empty(), "{map:?}: {} of {runs} runs fail:\n{}", failed.len(), failed.join("\n"));
+        }
     }
 }

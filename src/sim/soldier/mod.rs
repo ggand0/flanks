@@ -17,6 +17,8 @@ mod passing;
 mod steer;
 mod trace;
 
+pub(crate) use motion::{drum_men, DrumMen};
+
 use body::*;
 use contact::*;
 use fight::*;
@@ -30,7 +32,7 @@ pub(crate) use body::{
     POSE_READY, SEP_RADIUS, STANCE_EASE, STANCE_FIGHT, STANCE_READY,
 };
 pub(crate) use contact::{levels_apart, KNIFE_EDGE};
-pub(crate) use fight::{GOING_SPEED, STEP_BACK_TICKS};
+pub(crate) use fight::{take_tries, GOING_SPEED, STEP_BACK_TICKS};
 pub(crate) use motion::{ADVANCE_PACE, HOLD_DEADZONE, STEP_PACE, STEP_STOP};
 pub(crate) use passing::{squeezing, stuck_count, stuck_trying, RING_AIMS, STUCK_LEFT};
 pub(crate) use steer::{shove_speed, LEG_ACCEL, STAND_GRIP, STEP_FACE_SPEED};
@@ -68,6 +70,9 @@ pub(crate) const SIGHT_KNIFE: u16 = 1 << 15;
 pub(crate) struct Field<'a> {
     pub grid: &'a SpatialGrid,
     pub terrain: &'a Terrain,
+    /// The map has the wall's pieces (`Terrain::fine`): only there does a
+    /// soldier read the towers, the floors and the battlement's gaps.
+    pub walled: bool,
     /// Positions at the tick's start.
     pub pos_prev: &'a [Vec3],
     pub speed: &'a [f32],
@@ -75,6 +80,11 @@ pub(crate) struct Field<'a> {
     pub kind: &'a [u8],
     pub group: &'a [u32],
     pub home: &'a [Vec2],
+    /// Per man, the place in a drum tower he holds (units.rs `place`).
+    pub place: &'a [Vec3],
+    /// Per man, the spot at a battlement's gap he stands at or steps to
+    /// (units.rs `bay`), at the tick's start.
+    pub bay: &'a [Vec2],
     /// Facings at the tick's start, only when a spearwall stands on the field.
     pub yaw_snap: &'a [f32],
     // Per regiment.
@@ -102,6 +112,13 @@ pub(crate) struct Field<'a> {
     /// Per regiment: an archer regiment standing on the wall (sim/job.rs
     /// `wall_archers`): its men with their bows take no far target.
     pub wall_archers: &'a [bool],
+    /// Per regiment: the drum the regiment it attacks holds, `u16::MAX`
+    /// for none (sim/job.rs `assault`).
+    pub assault: &'a [u16],
+    /// Per drum, the living men in it on its hall's floor and on its
+    /// roof's, read once a tick (motion.rs `drum_men`); empty for a drum
+    /// no regiment attacks.
+    pub drum_men: &'a [DrumMen],
     pub threat: &'a [Vec2],
     pub form_face: &'a [Vec2],
     pub wall: &'a [u8],
@@ -118,6 +135,9 @@ pub(crate) struct Field<'a> {
     pub clear_members: &'a [Vec<u32>],
     /// Per archer regiment: the blocks its men search in, nearest first.
     pub search_blocks: &'a [Vec<u32>],
+    /// Per archer regiment: the other blocks its men may shoot at, with
+    /// their drift (sim/job.rs `TickJob::other_blocks`).
+    pub other_blocks: &'a [Vec<(u32, Vec2)>],
     /// Per regiment: why its men take their knives out (archers only).
     pub sidearm: &'a [crate::sim::job::Sidearm],
     /// The death column at the tick's start: another man's life, read
@@ -169,6 +189,9 @@ pub(crate) struct Soldier<'a> {
     pub imposed: &'a mut Vec2,
     /// He stood last tick (`steer`); read by the scan, then written anew.
     pub stood: &'a mut bool,
+    /// The spot at a battlement's gap he stands at or steps to (units.rs
+    /// `bay`).
+    pub bay: &'a mut Vec2,
     /// He is still running in from his regiment's charge
     /// (`keep_running_in`); read at the tick's start (`begin`), then written
     /// anew after the scan.
@@ -198,6 +221,7 @@ pub(crate) struct Rows<'a> {
     pub aim: &'a mut [Vec2],
     pub imposed: &'a mut [Vec2],
     pub stood: &'a mut [bool],
+    pub bay: &'a mut [Vec2],
     pub run_in: &'a mut [bool],
 }
 
@@ -482,10 +506,21 @@ impl Walk {
     };
 }
 
-/// Run every soldier of a chunk through his tick.
+/// Run every soldier of a chunk through his tick: the tick built for a map
+/// with the wall where `Field::walled` holds, else the one built for a
+/// map without it, which reads no tower, floor or gap.
 pub(crate) fn tick_chunk(f: &Field, rows: Rows, out: &mut ChunkOut) {
-    // The scan's scratch: the ranks of a man's candidates within its cut.
-    let mut cands: Vec<u32> = Vec::new();
+    if f.walled { tick_impl::<true>(f, rows, out) } else { tick_impl::<false>(f, rows, out) }
+}
+
+/// `tick_chunk` with `W` the map's `Field::walled`, known when the tick is
+/// built, so that a map without the wall runs none of its tests. Each of
+/// the two is a function of its own.
+#[inline(never)]
+fn tick_impl<const W: bool>(f: &Field, rows: Rows, out: &mut ChunkOut) {
+    debug_assert_eq!(W, f.walled);
+    // The scan's scratch lists.
+    let mut lists = ScanLists::default();
     for j in 0..rows.pos.len() {
         let mut s = Soldier {
             i: rows.start + j,
@@ -509,29 +544,30 @@ pub(crate) fn tick_chunk(f: &Field, rows: Rows, out: &mut ChunkOut) {
             aim: &mut rows.aim[j],
             imposed: &mut rows.imposed[j],
             stood: &mut rows.stood[j],
+            bay: &mut rows.bay[j],
             run_in: &mut rows.run_in[j],
         };
         let tr = trace::open(f, &s);
         let mut st = begin(f, &mut s);
         st.tr = tr;
-        drive(f, &mut s, &mut st, out.asks);
-        scan(f, &mut s, &mut st, out, &mut cands);
+        drive::<W>(f, &mut s, &mut st, out.asks);
+        scan::<W>(f, &mut s, &mut st, out, &mut lists);
         keep_running_in(f, &mut s, &mut st);
         look_around(f, &mut s, &mut st);
         choose_opening(f, &mut s, &mut st);
         hold_the_frame(f, &mut st);
         acquire(f, &mut s, &mut st);
         decide_to_join(f, &mut s, &mut st);
-        swing(f, &mut s, &mut st, out);
+        swing::<W>(f, &mut s, &mut st, out);
         yield_to_crowd(&mut st);
         keep_arm_length(&mut st);
         step_into_opening(&mut st);
         try_a_side(f, &mut s, &mut st);
         close_in(f, &mut s, &mut st);
         steer(f, &mut s, &mut st);
-        slide(f, s.i, &mut st);
-        face(f, &mut s, &mut st);
-        integrate(f, &mut s, &mut st);
+        slide::<W>(f, s.i, &mut st);
+        face::<W>(f, &mut s, &mut st);
+        integrate::<W>(f, &mut s, &mut st);
         trace::close(f, &s, &mut st);
     }
 }
@@ -539,7 +575,7 @@ pub(crate) fn tick_chunk(f: &Field, rows: Rows, out: &mut ChunkOut) {
 /// The tick's bookkeeping before any decision: who he is, whether he is
 /// dying or broken, the hit flash and the death countdown, and his part
 /// in his regiment's melee.
-#[inline]
+#[inline(always)]
 fn begin(f: &Field, s: &mut Soldier) -> Step {
     let Field { pos_prev, kind, group, broken, fight_point, hold, moving, melee_ticks, .. } = *f;
     let i = s.i;

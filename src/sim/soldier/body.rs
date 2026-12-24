@@ -23,8 +23,9 @@ pub(crate) fn body_distance() -> f32 {
 /// pushing into still soldiers when they are at his width with arms and
 /// shield (BRAKE_NEAR, 0.9 m). A ready body wider than that would stand
 /// inside every neighbour at the fighting line, and every turn or death
-/// there would throw the soldiers around it. The wall clearance and the
-/// places on a walk keep reading `body_distance`.
+/// there would throw the soldiers around it. The clearance a body keeps
+/// off stone (terrain.rs `body_radius`) and the places on a walk read it
+/// too.
 #[inline]
 pub(crate) fn ready_body() -> f32 {
     static D: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
@@ -425,7 +426,7 @@ pub(super) fn run_in_on() -> bool {
 }
 /// The shared speed under the friction contact: two soldiers whose bodies
 /// overlap and who close faster than `share_hit` share their closing speed
-/// by weight, along the line between the two bodies (`Contact::touch`), so
+/// by weight, along the line between the two bodies (`Contact::overlap`), so
 /// a runner and the soldier he hits move on together. On under `--physics
 /// hybrid`, the default (cli.rs), and off under `--physics friction`;
 /// FL_SHARE=0 or 1 sets it under either of the two.
@@ -439,7 +440,7 @@ pub(super) fn friction_share() -> bool {
 }
 /// Two overlapping bodies share their whole closing speed when they close
 /// faster than this, m/s, and nothing when they close slower
-/// (`Contact::touch`): a touch at a walking pace is left to the setting
+/// (`Contact::overlap`): a touch at a walking pace is left to the setting
 /// apart alone, as with the shared speed off, and a runner's hit is
 /// shared.
 const SHARE_HIT: f32 = 3.0;
@@ -505,11 +506,14 @@ pub(super) fn face_keep() -> bool {
     static S: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *S.get_or_init(|| crate::util::env_or("FL_FACE_KEEP", 1u32) != 0)
 }
-/// A soldier in his rank walking to his place who is stopped (his own speed
-/// under a step's pace, STEP_PACE) behind a comrade that has left his rank
-/// and stands there leaves his rank too and walks on to the fight, the way
-/// his regiment faces (`look_around`, `decide_to_join`, `join_way`).
-/// FL_JOIN_TOUCH=0 turns it off; only with the still brake.
+/// A soldier in his rank walking to his place, which lies the way his
+/// regiment faces, who is stopped (his own speed under a step's pace,
+/// STEP_PACE) behind a comrade that has left his rank and stands there
+/// leaves his rank too and walks on to the fight, the way his regiment
+/// faces; with no melee on his regiment's clock he stays out only while a
+/// comrade out of his rank stands ahead of him that way (`look_around`,
+/// `decide_to_join`, `join_way`). FL_JOIN_TOUCH=0 turns it off; only with
+/// the still brake.
 #[inline]
 pub(super) fn join_touch() -> bool {
     static S: std::sync::OnceLock<bool> = std::sync::OnceLock::new();

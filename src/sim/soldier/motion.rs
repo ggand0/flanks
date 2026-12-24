@@ -82,8 +82,8 @@ const ROUT_FLEE_FRAC: f32 = 0.9;
 /// contact's brake a man out of formation with nobody in his reach walks
 /// to the fight instead (`joins_as_walker`, `join_goal`).
 #[inline]
-pub(super) fn drive(f: &Field, s: &mut Soldier, st: &mut Step, asks: &mut Vec<crate::sim::route::WayAsk>) {
-    let Field { terrain, speed, home, orders, anchors, .. } = *f;
+pub(super) fn drive<const W: bool>(f: &Field, s: &mut Soldier, st: &mut Step, asks: &mut Vec<crate::sim::route::WayAsk>) {
+    let Field { terrain, speed, home, orders, anchors, pos_prev, kind, .. } = *f;
     let i = s.i;
     let p = st.p;
     let gi = st.gi;
@@ -98,7 +98,7 @@ pub(super) fn drive(f: &Field, s: &mut Soldier, st: &mut Step, asks: &mut Vec<cr
     // collision is.
     let mut desired = Vec2::ZERO;
     if !dying && routed {
-        desired = flee(f, i, p);
+        desired = flee::<W>(f, i, p);
     } else if !dying {
         // Still running in after his regiment's crash has ended
         // (`keep_running_in`): his place is where the crash had it, in the
@@ -108,7 +108,46 @@ pub(super) fn drive(f: &Field, s: &mut Soldier, st: &mut Step, asks: &mut Vec<cr
         let goal = run_goal.or(orders[gi]).unwrap_or(anchors[gi]) + home[i];
         st.walk.place_dist = goal.distance(p);
         let place = goal;
-        let (goal, through) = follow_route(f, s, st, goal, asks);
+        // His feet, read only on a map with the wall, where his floor and
+        // a drum's nooks are read at them.
+        let feet = if W { pos_prev[i].y - crate::unit_types::half_height(kind[i] as usize) } else { 0.0 };
+        // An archer at a battlement's gap beside his place, or stepping to
+        // it (fight.rs `archer_pick`): his walk there is a step, straight
+        // along the battlement, and he stands once he stands at the gap.
+        // With no wall nobody takes a gap's spot (fight.rs `bay_for` reads
+        // the wall's gaps), so every man's is NaN.
+        let bay = if W {
+            keep_bay(f, s, st);
+            *s.bay
+        } else {
+            Vec2::NAN
+        };
+        // Stepping back from it (`BACK`) he walks to his place as any man
+        // does, and has it once he stands there off the gap.
+        let back = bay.x == f32::INFINITY;
+        if bay.x.is_finite() {
+            let to = bay - p;
+            st.walk.place_dist = to.length();
+            st.walk.parked = at_bay(f, i, p, bay);
+            if !st.walk.parked && st.walk.place_dist > 1e-3 {
+                let slope = slope_under::<W>(f, p, feet);
+                st.desired = to * (STEP_PACE / (1.0 + 3.0 * slope * slope) / st.walk.place_dist);
+            }
+            return;
+        }
+        // Squeezed where his body has less room than it needs (the crowd
+        // or his own speed carried him into a nook of a drum's stone), he
+        // is not on his way to his place yet: he steps toward more room
+        // until his body fits there, then walks on as before.
+        if W
+            && let Some(out) = room_out(terrain, p, feet)
+        {
+            st.walk.rounding = true;
+            st.walk.parked = false;
+            st.desired = out * STEP_PACE;
+            return;
+        }
+        let (goal, through) = follow_route::<W>(f, s, st, goal, asks);
         st.walk.rounding = goal != place;
         let to_goal = run_on_ahead(goal - p, place - p, f.form_face[gi], run_goal.is_some());
         let dist = to_goal.length();
@@ -118,11 +157,20 @@ pub(super) fn drive(f: &Field, s: &mut Soldier, st: &mut Step, asks: &mut Vec<cr
         let stepping = s.vel.xz().length_squared()
             > (0.5 * STEP_PACE) * (0.5 * STEP_PACE);
         let deadzone = if stepping { STEP_STOP } else { HOLD_DEADZONE };
-        st.walk.parked = holding && dist < deadzone;
+        // Parked at his place, never at a point he walks through on his
+        // way to it.
+        st.walk.parked = holding && !through && dist < deadzone;
+        if back {
+            let off_gap = terrain.fine().is_none_or(|fine| fine.gap_at(p, feet).is_none());
+            st.walk.parked &= off_gap;
+            if st.walk.parked || (!holding && off_gap) {
+                *s.bay = Vec2::NAN;
+            }
+        }
         if !st.walk.parked {
             // Slope penalty: steep ground is slow ground. Wading the river is
             // slow too (the bridge deck is dry: full speed).
-            let slope = terrain.slope_at(p.x, p.y);
+            let slope = slope_under::<W>(f, p, feet);
             let slope_mult = 1.0 / (1.0 + 3.0 * slope * slope);
             let (gain, arrive) = if holding {
                 (0.6, 10.0)
@@ -184,6 +232,28 @@ pub(super) fn drive(f: &Field, s: &mut Soldier, st: &mut Step, asks: &mut Vec<cr
             st.desired = wish;
         }
     }
+}
+
+/// The slope under a man at `p` whose feet are at `feet`: on a map with
+/// the wall his own floor's (`Terrain::slope_on`), elsewhere the ground's,
+/// with `feet` not read.
+#[inline]
+fn slope_under<const W: bool>(f: &Field, p: Vec2, feet: f32) -> f32 {
+    if W { f.terrain.slope_on(p.x, p.y, feet) } else { f.terrain.slope_at(p.x, p.y) }
+}
+
+/// For a man at `p` whose feet are at `feet` on a drum's floor with less
+/// room there than his body needs (`Terrain::room_on`): the way his room
+/// grows on his own floor (`Terrain::room_way`). None where his body fits,
+/// off the drums' floors, or with no way to more room.
+#[inline]
+fn room_out(terrain: &crate::terrain::Terrain, p: Vec2, feet: f32) -> Option<Vec2> {
+    let room = terrain.room_on(p.x, p.y, feet)?;
+    if room >= terrain.body_radius() - crate::terrain::ROOM_EPS {
+        return None;
+    }
+    let up = terrain.room_way(p.x, p.y, feet);
+    (up != Vec2::ZERO).then_some(up)
 }
 
 /// A soldier still running in after his regiment's crash has ended
@@ -311,8 +381,8 @@ pub(super) fn keep_arm_length(st: &mut Step) {
 
 /// A broken man's flight (`drive`): his wish toward his own map edge.
 #[inline(never)]
-fn flee(f: &Field, i: usize, p: Vec2) -> Vec2 {
-    let Field { terrain, speed, team, paths, .. } = *f;
+fn flee<const W: bool>(f: &Field, i: usize, p: Vec2) -> Vec2 {
+    let Field { terrain, speed, team, paths, pos_prev, kind, .. } = *f;
     // Broken: flee toward the own map edge with a per-unit lateral
     // scatter — slightly SLOWER than formed pursuers (0.9x): fleeing at
     // exactly max speed made pursuit a zero-kill treadmill (gap frozen
@@ -325,10 +395,18 @@ fn flee(f: &Field, i: usize, p: Vec2) -> Vec2 {
     // down a stair and round the wall where stone stands in the way. His
     // scatter turns that way to the same side as on open ground, where
     // it is `(lat, flee_z)`.
+    let feet = if W { pos_prev[i].y - crate::unit_types::half_height(kind[i] as usize) } else { 0.0 };
+    // On a drum's upper floor he first comes down its stair.
+    if W
+        && let Some(q) = paths.nav.and_then(|nav| nav.tower_down(p, feet))
+    {
+        let slope = slope_under::<W>(f, p, feet);
+        return (q - p).normalize_or_zero() * speed[i] * ROUT_FLEE_FRAC / (1.0 + 3.0 * slope * slope);
+    }
     let ahead = paths.nav.and_then(|nav| nav.flee_dir(team[i], p)).unwrap_or(Vec2::new(0.0, flee_z));
     let side = Vec2::new(ahead.y, -ahead.x) * flee_z;
     let dir = (ahead + side * lat).normalize_or_zero();
-    let slope = terrain.slope_at(p.x, p.y);
+    let slope = slope_under::<W>(f, p, feet);
     dir
         * speed[i]
         * ROUT_FLEE_FRAC
@@ -339,15 +417,24 @@ fn flee(f: &Field, i: usize, p: Vec2) -> Vec2 {
 /// The goal of his walk to his place (`drive`), the route's point when
 /// his regiment has a route, and whether he walks through it. Cut off
 /// from the route with no way of his own in sight, he asks for one
-/// (`asks`, sim/route.rs `WayAsk`).
+/// (`asks`, sim/route.rs `WayAsk`). The drum towers come first: an
+/// assault on one (`assault_step`), a place in one or an upper floor
+/// (`tower_step`).
 #[inline]
-fn follow_route(f: &Field, s: &mut Soldier, st: &Step, goal: Vec2, asks: &mut Vec<crate::sim::route::WayAsk>) -> (Vec2, bool) {
+fn follow_route<const W: bool>(f: &Field, s: &mut Soldier, st: &Step, goal: Vec2, asks: &mut Vec<crate::sim::route::WayAsk>) -> (Vec2, bool) {
     let Field { paths, .. } = *f;
+    if W
+        && let Some(nav) = paths.nav
+        && let Some(aim) = assault_step(f, s, st, nav, goal).or_else(|| tower_step(f, s, st, nav, goal))
+    {
+        return aim;
+    }
     // On a route, a man whose straight way to his slot is blocked
     // follows the route instead (sim/route.rs); short of the last leg
     // he keeps his pace.
     match (paths.routes.get(st.gi).and_then(Option::as_ref), paths.nav) {
         (Some(route), Some(nav)) => on_route(f, s, st, goal, asks, route, nav),
+        (None, Some(nav)) if W && !nav.towers().is_empty() => by_drum(f, s, st, goal, nav),
         _ => {
             *s.way = Vec2::NAN;
             (goal, false)
@@ -380,7 +467,8 @@ fn on_route(
     let kept = !way.x.is_nan();
     let at_way = kept && way.x.is_finite() && p.distance_squared(way) < 4.0;
     if !kept || at_way || (i as u32).wrapping_add(f.tick).is_multiple_of(LOOK_TICKS) {
-        let aim = crate::sim::route::man_target(nav, route, frame, p, goal, way.is_finite().then_some(way), i);
+        let feet = f.pos_prev[i].y - crate::unit_types::half_height(f.kind[i] as usize);
+        let aim = crate::sim::route::man_target(nav, route, frame, p, feet, goal, i);
         if aim.ask {
             asks.push(crate::sim::route::WayAsk { g: gi as u32, p, goal: frame });
         }
@@ -393,6 +481,404 @@ fn on_route(
         (goal, through) = (way, true);
     }
     (goal, through)
+}
+
+/// `follow_route` for a man whose regiment has no route on a map with
+/// drum towers: with a drum between him and his slot he goes through it
+/// by its way, as a routed man goes, never straight into its hall's
+/// stone. Read every LOOK_TICKS or on reaching the point he chose.
+#[inline(never)]
+fn by_drum(f: &Field, s: &mut Soldier, st: &Step, goal: Vec2, nav: &crate::nav::NavGrid) -> (Vec2, bool) {
+    let i = s.i;
+    let p = st.p;
+    let way = *s.way;
+    let kept = way.x.is_finite();
+    if kept && p.distance_squared(way) >= 1.0 && !(i as u32).wrapping_add(f.tick).is_multiple_of(LOOK_TICKS) {
+        return (way, true);
+    }
+    let feet = f.pos_prev[i].y - crate::unit_types::half_height(f.kind[i] as usize);
+    match nav.through_drum(p, feet, goal).filter(|_| !nav.walk_line_on(p, feet, goal, None)) {
+        Some(q) => {
+            *s.way = q;
+            (q, true)
+        }
+        None => {
+            *s.way = Vec2::NAN;
+            (goal, false)
+        }
+    }
+}
+
+/// His walk in a drum tower (nav.rs `tower_target`): to the place he holds
+/// there, up the stair to it, or down the stair from an upper floor when
+/// his place is elsewhere. None where the towers ask nothing of him: he
+/// holds no place in one and stands on none of their upper floors. Read
+/// as his route is (`follow_route`): every LOOK_TICKS, on reaching the
+/// point he chose, or with none, and walked between reads.
+#[inline]
+fn tower_step(f: &Field, s: &mut Soldier, st: &Step, nav: &crate::nav::NavGrid, slot: Vec2) -> Option<(Vec2, bool)> {
+    let i = s.i;
+    let p = st.p;
+    let place = f.place[i];
+    let feet = f.pos_prev[i].y - crate::unit_types::half_height(f.kind[i] as usize);
+    if !place.x.is_finite() && !nav.on_upper(p, feet) {
+        return None;
+    }
+    let way = *s.way;
+    let kept = way.x.is_finite();
+    // A spot he waits on is kept as his way while he waits there.
+    let waiting = kept && nav.towers().iter().any(|t| t.wait_spots.iter().any(|q| q.xz().distance_squared(way) < 1e-4));
+    let (at, through) = if kept && !waiting && p.distance_squared(way) >= 1.0 && !(i as u32).wrapping_add(f.tick).is_multiple_of(LOOK_TICKS) {
+        (way, true)
+    } else {
+        let (at, through) = nav.tower_target(p, feet, place, slot)?;
+        *s.way = if through { at } else { Vec2::INFINITY };
+        (at, through)
+    };
+    let going = if waiting { way } else { at };
+    let (q, th) = give_way(f, i, p, feet, nav, at, through, going);
+    if q != at {
+        *s.way = q;
+    }
+    Some((q, th))
+}
+
+/// A living man in a drum on its hall's floor or its roof's, as the
+/// drum's attackers read him (`assault_step`): his team, where he stands,
+/// his feet and whether on the roof.
+#[derive(Clone, Copy)]
+struct DrumMan {
+    team: u8,
+    at: Vec2,
+    feet: f32,
+    roof: bool,
+}
+
+/// The living men in a drum on its hall's floor and on its roof's
+/// (`DrumMan`), in the spatial grid's order, and per team how many stand
+/// on each.
+#[derive(Clone, Default)]
+pub(crate) struct DrumMen {
+    men: Vec<DrumMan>,
+    /// Per team: its men on the roof and in the hall.
+    teams: Vec<(u8, u32, u32)>,
+}
+
+impl DrumMen {
+    /// How many men not of `team` stand on the roof and in the hall.
+    fn foes(&self, team: u8) -> (u32, u32) {
+        self.teams.iter().filter(|c| c.0 != team).fold((0, 0), |a, c| (a.0 + c.1, a.1 + c.2))
+    }
+
+    /// The men not of `team` on the roof (`roof`) or in the hall, in the
+    /// grid's order, each with his distance squared from `p`.
+    fn foes_on(&self, team: u8, roof: bool, p: Vec2) -> Vec<DrumFoe> {
+        self.men.iter().filter(|m| m.team != team && m.roof == roof).map(|m| (m.at.distance_squared(p), m.at, m.feet)).collect()
+    }
+}
+
+/// Per drum, its living men on its hall's floor and on its roof's
+/// (`DrumMen`), for every drum a regiment attacks (`assault`); the others'
+/// empty. Read once a tick: every attacker of a drum reads the same men.
+pub(crate) fn drum_men(
+    grid: &crate::spatial::SpatialGrid,
+    nav: Option<&crate::nav::NavGrid>,
+    assault: &[u16],
+    pos_prev: &[Vec3],
+    team: &[u8],
+    kind: &[u8],
+) -> Vec<DrumMen> {
+    use crate::town_fill::steps;
+    let Some(nav) = nav else { return Vec::new() };
+    let towers = nav.towers();
+    let mut out: Vec<DrumMen> = vec![DrumMen::default(); towers.len()];
+    for (k, t) in towers.iter().enumerate() {
+        if !assault.contains(&(k as u16)) {
+            continue;
+        }
+        grid.for_each_candidate(t.centre, t.radius + 1.0, |o| {
+            let j = o.idx as usize;
+            if (o.meta & crate::spatial::META_DYING) != 0 {
+                return;
+            }
+            let q = pos_prev[j].xz();
+            if !t.holds(q) {
+                return;
+            }
+            let feet = pos_prev[j].y - crate::unit_types::half_height(kind[j] as usize);
+            let roof = steps(feet, t.roof);
+            if roof || steps(feet, t.walk) {
+                let d = &mut out[k];
+                d.men.push(DrumMan { team: team[j], at: q, feet, roof });
+                match d.teams.iter_mut().find(|c| c.0 == team[j]) {
+                    Some(c) => *c = (c.0, c.1 + roof as u32, c.2 + !roof as u32),
+                    None => d.teams.push((team[j], roof as u32, !roof as u32)),
+                }
+            }
+        });
+    }
+    out
+}
+
+/// An enemy in a drum as an attacker reads him (`assault_step`): his
+/// distance squared, where he stands and his feet.
+type DrumFoe = (f32, Vec2, f32);
+
+/// The walk of a man whose regiment is ordered to attack a regiment that
+/// holds a drum (sim/job.rs `assault`), who holds no place in a drum
+/// himself. On a floor of the drum (its hall or its roof) he goes at the
+/// nearest enemy on that floor he walks to straight (nav.rs
+/// `walk_line_on`), else along his floor's way to the nearest one on it;
+/// with nobody on his floor, to the floor that still has an enemy: up the
+/// stair to its head (nav.rs `tower_target`, as a man whose place is on
+/// the roof) while anyone stands on the roof, else down to the hall. Out
+/// of the drum he walks straight to an enemy in its hall he walks to, or
+/// with none on the roof up the stair. With no enemy in the drum, at the
+/// stair's head. Farther off his regiment's route leads him to the drum's
+/// door (orders.rs `Groups::goal`). None for any other man.
+#[inline]
+fn assault_step(f: &Field, s: &mut Soldier, st: &Step, nav: &crate::nav::NavGrid, slot: Vec2) -> Option<(Vec2, bool)> {
+    use crate::town_fill::steps;
+    let (i, p) = (s.i, st.p);
+    if f.place[i].x.is_finite() {
+        return None;
+    }
+    let k = *f.assault.get(st.gi)? as usize;
+    let t = nav.towers().get(k)?;
+    let feet = f.pos_prev[i].y - crate::unit_types::half_height(f.kind[i] as usize);
+    let head = t.head();
+    // The living enemies in the drum on its roof's floor and on its
+    // hall's: how many, and the men themselves (each with his feet and his
+    // distance from him) where he reads them.
+    let drum = f.drum_men.get(k)?;
+    let (roof, hall) = drum.foes(f.team[i]);
+    let go = |at: Vec2, s: &mut Soldier| {
+        *s.way = Vec2::INFINITY;
+        Some((at, at.distance_squared(p) > 0.09))
+    };
+    // The nearest of `men` he walks to straight on his floor.
+    let straight = |men: &mut Vec<DrumFoe>| {
+        men.sort_by(|a, b| a.0.total_cmp(&b.0));
+        men.iter().find(|m| nav.walk_line_on(p, feet, m.1, Some(m.2))).map(|m| m.1)
+    };
+    let in_drum = t.holds(p);
+    let mine = if in_drum && steps(feet, t.roof) {
+        Some((roof, true))
+    } else if in_drum && steps(feet, t.walk) {
+        Some((hall, false))
+    } else {
+        None
+    };
+    if let Some((n, on_roof)) = mine
+        && n > 0
+    {
+        let men = &mut drum.foes_on(f.team[i], on_roof, p);
+        if let Some(q) = straight(men) {
+            return go(q, s);
+        }
+        // Nobody on his floor in a straight line: the next step of his
+        // floor's way to the nearest of them, read as his route is
+        // (`follow_route`): every LOOK_TICKS or on reaching it.
+        let kept = *s.way;
+        if kept.x.is_finite() && p.distance_squared(kept) >= 0.04 && !(i as u32).wrapping_add(f.tick).is_multiple_of(LOOK_TICKS) {
+            return Some((kept, true));
+        }
+        let (_, q, o_feet) = men[0];
+        let r = crate::sim::soldier::ready_body() * 0.5;
+        let way = f.terrain.fine().and_then(|fine| fine.way_to(Vec3::new(p.x, feet, p.y), Vec3::new(q.x, o_feet, q.y), r));
+        if let Some(n) = way.and_then(|mut w| w.find(|n| n.xz().distance_squared(p) > 0.25 * r * r)) {
+            *s.way = n.xz();
+            return Some((n.xz(), true));
+        }
+        return go(q, s);
+    }
+    if roof == 0 && hall > 0 {
+        // Down to the hall from the stair or the roof; outside the drum,
+        // straight to a man in the hall he walks to.
+        if nav.on_upper(p, feet) {
+            let q = nav.stair_step(p, feet, false)?;
+            *s.way = q;
+            return Some((q, true));
+        }
+        if !in_drum
+            && let Some(q) = straight(&mut drum.foes_on(f.team[i], false, p))
+        {
+            return go(q, s);
+        }
+        return None;
+    }
+    if in_drum && roof == 0 && steps(feet, t.roof) {
+        return go(head.xz(), s);
+    }
+    let (at, through) = nav.tower_target(p, feet, head, slot)?;
+    *s.way = if through { at } else { Vec2::INFINITY };
+    Some((at, through))
+}
+
+/// How far ahead along his walk a man looks for the mouth of a narrow way
+/// (m): a body.
+const MOUTH_LOOK: f32 = 0.9;
+/// How far round him a man on or at a narrow way sees the men on it (m).
+const NARROW_SEEN: f32 = 3.0;
+
+/// One way wide enough for one body (a drum's stair, town_layout.rs
+/// `mark_narrow`): a man about to step onto it waits off the way out of it
+/// (`wait_spot`) while a man on it comes toward him; of two on it coming
+/// toward each other, the one less far in from his own end goes back the
+/// way he came, and waits at its mouth. Far in is read by height: a man going up is as far
+/// in as he stands over the walk's floor, a man going down as far as he
+/// stands under the roof. A man comes toward him when he stands on the way
+/// ahead of him, within `NARROW_SEEN`, and goes the other way: down when he
+/// goes up, as where his own place is shows (a man with no place on the
+/// roof goes down). `at` and
+/// `through` are his walk as he chose it, `going` the spot he waits on if
+/// he waits; the walk he takes is returned.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn give_way(f: &Field, i: usize, p: Vec2, feet: f32, nav: &crate::nav::NavGrid, at: Vec2, through: bool, going: Vec2) -> (Vec2, bool) {
+    use crate::town_fill::{over_a_step, steps};
+    let Some(fine) = f.terrain.fine() else { return (at, through) };
+    let Some(t) = nav.towers().iter().find(|t| t.holds(p) || t.holds(at)) else { return (at, through) };
+    let dir = (at - p).normalize_or_zero();
+    let me = fine.along_at(p.x, p.y, feet);
+    let narrow_at = |k: f32| {
+        let q = p + dir * k;
+        fine.along_at(q.x, q.y, feet + 0.25).is_some_and(|a| a.1)
+    };
+    let on = me.is_some_and(|m| m.1);
+    // Which way he goes: up toward the roof where his place is on it,
+    // else down.
+    let roof_place = |j: usize| f.place[j].x.is_finite() && t.holds(f.place[j].xz()) && steps(f.place[j].y, t.roof);
+    let up = roof_place(i);
+    // Short of the mouth: within two bodies of it ahead, or for a man
+    // going up on the floor below it, within his sight of its foot.
+    let foot3 = t.stairs[0].iter().find(|q| q.y > t.walk + 0.1).copied().unwrap_or(t.head());
+    let foot = foot3.xz();
+    // Only a stair too narrow for two somewhere along it has a mouth to
+    // wait at.
+    let one_man = t.stairs[0].iter().filter(|q| q.y > t.walk + 0.1).any(|q| fine.along_at(q.x, q.z, q.y).is_some_and(|a| a.1));
+    let below = one_man && up && t.holds(p) && !over_a_step(feet, t.walk) && p.distance(foot) < NARROW_SEEN;
+    // The stair's legs over the walk's floor, its treads, where a man on it
+    // stands.
+    let stair_legs: Vec<(Vec2, Vec2)> =
+        t.stairs.iter().flat_map(|st| st.windows(2).filter(|l| l[1].y > t.walk + 0.1).map(|l| (l[0].xz(), l[1].xz()))).collect();
+    // The stair's last leg on the floor below, into its first tread, from
+    // each door: where a man coming down steps off it.
+    let mouth_legs: Vec<(Vec2, Vec2)> = t
+        .stairs
+        .iter()
+        .filter_map(|st| {
+            let k = st.iter().position(|q| q.y > t.walk + 0.1)?;
+            (k > 0).then(|| (st[k - 1].xz(), st[k].xz()))
+        })
+        .collect();
+
+    if !on && !below && !narrow_at(MOUTH_LOOK) && !narrow_at(2.0 * MOUTH_LOOK) {
+        return (at, through);
+    }
+    let h = me.map_or(feet, |m| m.2);
+    let my_in = if up { h - t.walk } else { t.roof - h };
+    let mut back = false;
+    let mut wait = false;
+    f.grid.for_each_candidate(p, NARROW_SEEN, |o| {
+        let j = o.idx as usize;
+        if j == i || (o.meta & crate::spatial::META_DYING) != 0 || f.team[j] != f.team[i] {
+            return;
+        }
+        let oy = f.pos_prev[j];
+        let d = oy.xz() - p;
+        if d.length_squared() > NARROW_SEEN * NARROW_SEEN || (oy.y - f.pos_prev[i].y).abs() > 2.0 {
+            return;
+        }
+        let o_feet = oy.y - crate::unit_types::half_height(f.kind[j] as usize);
+        let Some(oa) = fine.along_at(oy.x, oy.z, o_feet) else { return };
+        // On the way: on the stair over the walk's floor and under the roof
+        // (a body from its legs), or at its mouth (on its last leg below,
+        // where a man coming down with no place in the drum steps off it).
+        let at_mouth = one_man && !f.place[j].x.is_finite() && !over_a_step(o_feet, t.walk) && mouth_legs.iter().any(|&(a, b)| {
+            let ab = b - a;
+            let s = ((oy.xz() - a).dot(ab) / ab.length_squared().max(1e-6)).clamp(0.0, 1.0);
+            oy.xz().distance(a + ab * s) < 0.5 * MOUTH_LOOK
+        });
+        let on_stair = o_feet > t.walk + 0.1
+            && o_feet < t.roof - 0.1
+            && stair_legs.iter().any(|&(a, b)| {
+                let ab = b - a;
+                let s = ((oy.xz() - a).dot(ab) / ab.length_squared().max(1e-6)).clamp(0.0, 1.0);
+                oy.xz().distance(a + ab * s) < MOUTH_LOOK
+            });
+        if !on_stair && !at_mouth {
+            return;
+        }
+        // On the way ahead of him: higher going up, lower going down.
+        if !at_mouth && (oa.2 - h) * if up { 1.0 } else { -1.0 } <= 0.0 && d.dot(dir) <= 0.0 {
+            return;
+        }
+        // Going the other way, as his place gives it.
+        if roof_place(j) == up {
+            return;
+        }
+        if !on {
+            wait = true;
+            return;
+        }
+        let o_in = if up { t.roof - oa.2 } else { oa.2 - t.walk };
+        if my_in < o_in || (my_in == o_in && i > j) {
+            back = true;
+        }
+    });
+    if back
+        && let Some(q) = nav.stair_step(p, feet, !up)
+    {
+        return (q, true);
+    }
+    if wait {
+        return wait_spot(f, i, p, feet, nav, t, going);
+    }
+    (at, through)
+}
+
+/// Where a man who waits for a one-man stair (`give_way`) stands, off the
+/// way the men coming out of it need: of the drum's spots for it
+/// (town_layout.rs `DrumTower::wait_spots`, nearest the stair's mouth
+/// first), the first nobody stands on that he walks to straight; with
+/// none, outside the door on his side, beside its mouth on the walk; out
+/// there already, where he stands.
+#[inline]
+fn wait_spot(f: &Field, i: usize, p: Vec2, feet: f32, nav: &crate::nav::NavGrid, t: &crate::town_layout::DrumTower, going: Vec2) -> (Vec2, bool) {
+    let body = crate::sim::soldier::ready_body();
+    // On the roof, two bodies from the stair's head, where the men coming
+    // up step off past nobody.
+    if crate::town_fill::over_a_step(feet, t.walk) {
+        let head = t.head().xz();
+        let off = p - head;
+        return if off.length() >= 2.0 * body { (p, false) } else { (head + off.normalize_or(Vec2::X) * 2.0 * body, true) };
+    }
+    let taken = |q: Vec2| {
+        let mut by = false;
+        f.grid.for_each_candidate(q, body, |o| {
+            let j = o.idx as usize;
+            if j != i && f.pos_prev[j].xz().distance_squared(q) < (0.8 * body) * (0.8 * body) && (f.pos_prev[j].y - f.pos_prev[i].y).abs() < 1.0 {
+                by = true;
+            }
+        });
+        by
+    };
+    // The spot he is on his way to while it stays free, else the first
+    // free one.
+    let mine = t.wait_spots.iter().map(|q| q.xz()).find(|&q| q.distance_squared(going) < 1e-4 && !taken(q));
+    if let Some(q) = mine.or_else(|| t.wait_spots.iter().map(|q| q.xz()).find(|&q| (q.distance_squared(p) < 0.04 || !taken(q)) && nav.walk_line_on(p, feet, q, Some(t.walk)))) {
+        return (q, q.distance_squared(p) > 0.09);
+    }
+    let door = t.doors[t.door_near(p)].xz();
+    let out = (door - t.centre).normalize_or_zero();
+    let side = Vec2::new(-out.y, out.x);
+    let side = if (p - door).dot(side) >= 0.0 { side } else { -side };
+    let beside = door + out * body + side * 2.0 * body;
+    if !t.holds(p) && p.distance(door) > 1.5 * body {
+        return (p, false);
+    }
+    (beside, beside.distance_squared(p) > 0.09)
 }
 
 /// Where a soldier walking to the fight goes (`joins_as_walker`): the way
@@ -432,8 +918,9 @@ fn on_route(
 #[inline]
 pub(super) fn join_goal(f: &Field, s: &Soldier, st: &Step) -> (Vec2, Vec2) {
     let (way, wish, toward) = join_way(f, s, st);
+    let feet = f.pos_prev[s.i].y - crate::unit_types::half_height(f.kind[s.i] as usize);
     match f.paths.nav {
-        Some(nav) if toward != st.p && !nav.walk_line(st.p, toward) => {
+        Some(nav) if toward != st.p && !nav.walk_line_on(st.p, feet, toward, None) => {
             (st.fight.slot_wish.normalize_or_zero(), st.fight.slot_wish)
         }
         _ => (way, wish),
