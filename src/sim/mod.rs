@@ -597,11 +597,10 @@ fn integrate_chunks(job: &mut TickJob, terrain: &Terrain) {
         run_in: &run_in_in[..],
     };
     let ins = &ins;
-    // The map edges a router leaves the field at (combat.rs), widened by
-    // the charge knockback the apply pass can still add to a position:
-    // the sweep's candidate list must hold every man it might remove.
-    let edge_lo = terrain.min().y + 8.0 + damage::KNOCKBACK_MARGIN;
-    let edge_hi = terrain.max().y - 8.0 - damage::KNOCKBACK_MARGIN;
+    // The map edges a router leaves the field at (combat.rs): the sweep's
+    // candidate list holds every living man past them.
+    let edge_lo = terrain.min().y + 8.0;
+    let edge_hi = terrain.max().y - 8.0;
     let integrate_span = info_span!("integrate").entered();
     let lists: Vec<(Vec<u32>, Vec<u32>)> = crate::util::sim_scope(|scope| {
         for (ci, chunk) in pos_out
