@@ -465,7 +465,7 @@ fn spawn_inspect_panel(mut commands: Commands) {
 fn action_word(gd: &crate::orders::GroupData) -> &'static str {
     if gd.state.is_broken() {
         "Routing"
-    } else if gd.charging {
+    } else if gd.charge.active {
         "Charging"
     } else if gd.engaged {
         "Fighting"

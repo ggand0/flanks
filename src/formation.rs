@@ -279,19 +279,19 @@ pub fn walk_facing() -> f32 {
 /// is the lane's, a closed block facing out over the wall, at the spacing
 /// the spots were laid at.
 pub fn walk_of(gd: &GroupData) -> Option<&WalkSpots> {
-    let w = gd.walk.as_ref()?;
-    (gd.lane && gd.shape == FormShape::Rect && gd.spacing == w.spacing && (gd.facing - walk_facing()).abs() < 1e-3).then_some(w)
+    let w = gd.lane.walk.as_ref()?;
+    (gd.lane.active && gd.shape == FormShape::Rect && gd.spacing == w.spacing && (gd.facing - walk_facing()).abs() < 1e-3).then_some(w)
 }
 
 /// A regiment's rank shift as it stands (`lane_stagger`): none off a lane.
 pub fn stagger_of(gd: &GroupData) -> f32 {
-    if gd.lane { lane_stagger(gd.spacing, gd.kind) } else { 0.0 }
+    if gd.lane.active { lane_stagger(gd.spacing, gd.kind) } else { 0.0 }
 }
 
 /// A regiment's slot pitch as it stands: its spacing's, or the lane's
 /// while its block is on a lane (`GroupData::lane`).
 pub fn pitch_of(gd: &GroupData) -> Vec2 {
-    if gd.lane { lane_pitch(gd.spacing, gd.kind) } else { gd.spacing.pitch(gd.kind) }
+    if gd.lane.active { lane_pitch(gd.spacing, gd.kind) } else { gd.spacing.pitch(gd.kind) }
 }
 
 /// The groups the open order `o` lays: for lanes along the facing, the
@@ -395,7 +395,7 @@ pub fn least_open_growth(gd: &GroupData, ready: bool, across: bool) -> Option<f3
 /// lanes are the gaps between groups, and one group has none. None for a
 /// regiment on the wall's walk: the walk's rows are all the ground it has.
 fn open_layouts(gd: &GroupData, ready: bool, across: bool) -> impl Fn(u8) -> Option<(OpenOrder, f32)> {
-    let on_lane = gd.lane;
+    let on_lane = gd.lane.active;
     let n = gd.count.max(1);
     let files = (gd.files.max(1) as usize).min(n);
     let closed = gd.chosen_spacing();
@@ -460,7 +460,7 @@ pub fn closed_rect_at(gd: &GroupData, centre: Vec2) -> BlockRect {
 /// broken. A regiment holding a drum tower is no block: its men stand at
 /// the drum's places, and none of them can step aside for a friend.
 pub fn holds_ground(gd: &GroupData) -> bool {
-    (gd.order.is_none() || gd.standoff || gd.skirmish_hold.is_some())
+    (gd.order.is_none() || gd.standoff.active || gd.skirmish.hold.is_some())
         && gd.garrison.is_none()
         && !gd.engaged
         && gd.melee_ticks == 0
@@ -669,7 +669,7 @@ pub fn assign_slots(units: &mut Units, g: u32, gd: &mut GroupData) -> Vec<u32> {
             };
             let kind = gd.kind;
             let pitch_y = pitch_of(gd).y;
-            let w = gd.walk.as_mut().expect("walk_of");
+            let w = gd.lane.walk.as_mut().expect("walk_of");
             w.rebase(at);
             w.close_up(n, kind);
             gd.files = w.files;
@@ -706,7 +706,7 @@ pub fn assign_slots(units: &mut Units, g: u32, gd: &mut GroupData) -> Vec<u32> {
                 _ => gd.anchor,
             };
             for (m, slot) in members.iter().zip(&slots) {
-                units.home[m.0 as usize] = if gd.lane { lane_home(at, right, fwd, *slot) } else { right * slot.x + fwd * slot.y };
+                units.home[m.0 as usize] = if gd.lane.active { lane_home(at, right, fwd, *slot) } else { right * slot.x + fwd * slot.y };
             }
         }
     }
@@ -926,7 +926,7 @@ pub fn snap_to_slots(
     // A block placed on the wall's walk stands in the lane's places, which
     // skip the drums and go on past them, as a lane order's do.
     if terrain.kind.has_wall() && gd.garrison.is_none() {
-        gd.lane = stands_on_lane(gd, &crate::town_layout::walk_lane(terrain.body_radius()));
+        gd.lane.active = stands_on_lane(gd, &crate::town_layout::walk_lane(terrain.body_radius()));
     }
     for i in assign_slots(units, g, gd) {
         let i = i as usize;
@@ -1183,7 +1183,7 @@ fn toggle_archers(cmd: FormCmd, picked: Vec<usize>, groups: &mut Groups) {
         let gd = &groups.list[g];
         match cmd {
             FormCmd::FireAtWill => !gd.fire_at_will,
-            FormCmd::Skirmish => !gd.skirmish,
+            FormCmd::Skirmish => !gd.skirmish.mode,
             _ => !gd.melee,
         }
     });
@@ -1192,11 +1192,11 @@ fn toggle_archers(cmd: FormCmd, picked: Vec<usize>, groups: &mut Groups) {
         match cmd {
             FormCmd::FireAtWill => gd.fire_at_will = on,
             FormCmd::Skirmish => {
-                gd.skirmish = on;
+                gd.skirmish.mode = on;
                 // Switching skirmish off mid-run: the run ends
                 // where the regiment stands and its own order
                 // comes back.
-                if !on && gd.skirmishing {
+                if !on && gd.skirmish.active {
                     crate::sim::job::end_skirmish(gd);
                 }
             }
@@ -1204,7 +1204,7 @@ fn toggle_archers(cmd: FormCmd, picked: Vec<usize>, groups: &mut Groups) {
                 gd.melee = on;
                 // Swords out end a run the same way; the bows go
                 // down with the toggle (sim/job.rs).
-                if on && gd.skirmishing {
+                if on && gd.skirmish.active {
                     crate::sim::job::end_skirmish(gd);
                 }
             }
@@ -1257,7 +1257,7 @@ pub(crate) fn reform_regiments(units: &mut Units, groups: &mut Groups, tick: u32
         if !do_reform
             && gd.shape == FormShape::Rect
             && !gd.engaged
-            && gd.lane_fill.is_none()
+            && gd.lane.fill.is_none()
             && tick.wrapping_add(g as u32).is_multiple_of(CLOSE_RANKS_PERIOD)
         {
             let lost = gd.count_at_reform.saturating_sub(gd.count);
@@ -1288,7 +1288,7 @@ pub(crate) fn stands_on_lane(gd: &GroupData, lane: &crate::town_layout::Lane) ->
         && gd.garrison.is_none()
         && match gd.order {
             Some(crate::orders::Order::Move(p)) => lane.contains(p),
-            Some(crate::orders::Order::Attack(_)) => gd.lane && lane.contains(gd.centroid),
+            Some(crate::orders::Order::Attack(_)) => gd.lane.active && lane.contains(gd.centroid),
             None => lane.contains(gd.anchor),
         }
 }
@@ -1303,7 +1303,7 @@ pub(crate) fn stands_on_lane(gd: &GroupData, lane: &crate::town_layout::Lane) ->
 /// pass on. Every tick the men of a regiment whose block is the lane's
 /// who stand on the lane then share out the places they hold by the
 /// order they stand in (`deal_lane_places`), until every living man of
-/// it stands on his place (`GroupData::lane_settled`): from then on each
+/// it stands on his place (`LaneState::settled`): from then on each
 /// keeps his, and a man pushed off it walks back to it, until its order's
 /// point, its files or its living men change. One test per man still on
 /// his way, one pass over the men and one sort of each regiment's men on
@@ -1333,15 +1333,15 @@ fn fill_lane_slots(mut units: ResMut<Units>, mut groups: ResMut<Groups>, terrain
         // a march along the walk, it is laid again there. Its spacing
         // changed (a loose order), it is laid again too.
         let moved = walk_of(gd).is_some_and(|w| w.at != at);
-        let respace = on && gd.lane && gd.spacing != FormSpacing::Open && gd.walk.as_ref().is_some_and(|w| w.spacing != gd.spacing) && (gd.facing - walk_facing()).abs() < 1e-3;
+        let respace = on && gd.lane.active && gd.spacing != FormSpacing::Open && gd.lane.walk.as_ref().is_some_and(|w| w.spacing != gd.spacing) && (gd.facing - walk_facing()).abs() < 1e-3;
         if moved && !gd.reform {
-            let w = gd.walk.as_ref().expect("walk_of");
+            let w = gd.lane.walk.as_ref().expect("walk_of");
             let (lo, hi) = w.stretch();
             let u = crate::town_layout::lane_u(at.x);
             let half = 0.5 * pitch_of(gd).x;
             let keep = matches!(gd.order, Some(crate::orders::Order::Attack(_))) || (u >= lo - half && u <= hi + half);
             if keep {
-                let d = gd.walk.as_mut().expect("walk_of").rebase(at);
+                let d = gd.lane.walk.as_mut().expect("walk_of").rebase(at);
                 for i in 0..units.len() {
                     if units.group[i] == g as u32 && units.death_t[i] == 0 {
                         units.home[i] += d;
@@ -1350,13 +1350,13 @@ fn fill_lane_slots(mut units: ResMut<Units>, mut groups: ResMut<Groups>, terrain
             }
         }
         let refit = respace || (moved && !gd.reform && walk_of(gd).is_some_and(|w| w.at != at));
-        if on != gd.lane || refit {
+        if on != gd.lane.active || refit {
             if on {
                 if let Some((anchor, files, walk)) = crate::orders::lane_fit(&groups, &lane, g, at) {
                     let gd = &mut groups.list[g];
                     gd.files = files;
                     gd.facing = lane.facing();
-                    gd.walk = Some(walk);
+                    gd.lane.walk = Some(walk);
                     match gd.order {
                         Some(crate::orders::Order::Move(_)) => gd.order = Some(crate::orders::Order::Move(anchor)),
                         _ => gd.anchor = anchor,
@@ -1366,25 +1366,25 @@ fn fill_lane_slots(mut units: ResMut<Units>, mut groups: ResMut<Groups>, terrain
                     // spacing do not serve, and its own stay its own.
                     let gd = &mut groups.list[g];
                     if respace {
-                        gd.walk = None;
-                    } else if let Some(w) = gd.walk.as_mut() {
+                        gd.lane.walk = None;
+                    } else if let Some(w) = gd.lane.walk.as_mut() {
                         w.rebase(at);
                     }
                 }
             }
             let gd = &mut groups.list[g];
-            gd.lane = on;
+            gd.lane.active = on;
             gd.reform = true;
         }
         let gd = &mut groups.list[g];
-        if gd.lane_fill.is_none() {
+        if gd.lane.fill.is_none() {
             continue;
         }
         if gd.count == 0 || gd.state.is_broken() || gd.engaged || gd.shape != FormShape::Rect {
-            gd.lane_fill = None;
+            gd.lane.fill = None;
             continue;
         }
-        if gd.lane_fill == Some(LaneFill::Fresh) {
+        if gd.lane.fill == Some(LaneFill::Fresh) {
             if gd.reform {
                 continue;
             }
@@ -1392,13 +1392,13 @@ fn fill_lane_slots(mut units: ResMut<Units>, mut groups: ResMut<Groups>, terrain
                 .filter(|&i| units.group[i] == g as u32 && units.death_t[i] == 0)
                 .map(|i| i as u32)
                 .collect();
-            gd.lane_fill = Some(LaneFill::Pending(members));
+            gd.lane.fill = Some(LaneFill::Pending(members));
         }
         let at = match gd.order {
             Some(crate::orders::Order::Move(p)) => p,
             _ => gd.anchor,
         };
-        let Some(LaneFill::Pending(pending)) = &mut gd.lane_fill else { continue };
+        let Some(LaneFill::Pending(pending)) = &mut gd.lane.fill else { continue };
         // Whether a place changed hands this tick: its slots are dealt
         // again (`GroupData::slots_dealt`), as by `assign_slots`.
         let mut dealt = false;
@@ -1437,7 +1437,7 @@ fn fill_lane_slots(mut units: ResMut<Units>, mut groups: ResMut<Groups>, terrain
         }
         if pending.is_empty() {
             info!("regiment {g}: its men have all taken their places on the lane");
-            gd.lane_fill = None;
+            gd.lane.fill = None;
         }
     }
     // The living men on the lane of each regiment whose block is the
@@ -1446,7 +1446,7 @@ fn fill_lane_slots(mut units: ResMut<Units>, mut groups: ResMut<Groups>, terrain
         .list
         .iter()
         .map(|gd| {
-            gd.lane
+            gd.lane.active
                 && !gd.reform
                 && !gd.engaged
                 && gd.count > 0
@@ -1483,18 +1483,18 @@ fn fill_lane_slots(mut units: ResMut<Units>, mut groups: ResMut<Groups>, terrain
         if !dealing[g] {
             // A re-dress lays its places anew.
             if groups.list[g].reform {
-                groups.list[g].lane_settled = None;
+                groups.list[g].lane.settled = None;
             }
             continue;
         }
         let gd = &mut groups.list[g];
         let key = (point(gd), alive[g].0, gd.files);
-        if gd.lane_settled == Some(key) {
+        if gd.lane.settled == Some(key) {
             continue;
         }
-        gd.lane_settled = None;
+        gd.lane.settled = None;
         if alive[g].1 == alive[g].0 {
-            gd.lane_settled = Some(key);
+            gd.lane.settled = Some(key);
             info!("regiment {g}: all {} men stand on their places on the walk; each keeps his", alive[g].0);
             continue;
         }
@@ -1666,10 +1666,10 @@ mod tests {
         let u0 = crate::town_layout::lane_u(at.x) - 3.5 * pitch.x;
         let mut units = on_walk(at, &slots[4..], &slots[4..]);
         let mut gd = GroupData::new(0, crate::unit_types::KIND_ARCHER, at, 20);
-        (gd.shape, gd.files, gd.lane, gd.facing) = (FormShape::Rect, 8, true, walk_facing());
-        gd.walk = Some(WalkSpots::new(at, slots.clone(), u0, FormSpacing::Normal, crate::unit_types::KIND_ARCHER));
+        (gd.shape, gd.files, gd.lane.active, gd.facing) = (FormShape::Rect, 8, true, walk_facing());
+        gd.lane.walk = Some(WalkSpots::new(at, slots.clone(), u0, FormSpacing::Normal, crate::unit_types::KIND_ARCHER));
         assign_slots(&mut units, 0, &mut gd);
-        let w = gd.walk.as_ref().expect("spots");
+        let w = gd.lane.walk.as_ref().expect("spots");
         assert_eq!(w.offs, slots[..20].to_vec());
         assert_eq!((gd.files, w.rows), (8, 3));
         let mut homes: Vec<Vec2> = (0..20).map(|i| units.home[i]).collect();
@@ -1800,7 +1800,7 @@ mod tests {
         let mut gd = holder();
         gd.order = Some(crate::orders::Order::Move(on_walk));
         assert!(stands_on_lane(&gd, &lane));
-        gd.lane = true;
+        gd.lane.active = true;
         let tight = crate::sim::soldier::sep_ease();
         let pitch = pitch_of(&gd);
         assert_eq!(pitch.x, tight);
@@ -1820,10 +1820,10 @@ mod tests {
         // Sent to the ground behind the wall.
         gd.order = Some(crate::orders::Order::Move(on_walk - Vec2::new(0.0, 40.0)));
         assert!(!stands_on_lane(&gd, &lane));
-        gd.lane = false;
+        gd.lane.active = false;
         assert_eq!(pitch_of(&gd), Vec2::splat(gap(gd.kind)));
         // The other spacings keep their own pitch on the lane.
-        gd.lane = true;
+        gd.lane.active = true;
         gd.spacing = FormSpacing::Wall;
         assert_eq!(pitch_of(&gd), FormSpacing::Wall.pitch(gd.kind));
         assert_eq!(stagger_of(&gd), 0.0);

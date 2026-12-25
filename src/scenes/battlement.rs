@@ -79,8 +79,8 @@ pub fn spawn(units: &mut Units, terrain: &Terrain, list: &mut Vec<crate::orders:
         let anchor = Vec2::new(WALK_X, lane.across.1 - (ranks - 1) as f32 * 0.5 * pitch.y);
         crate::regiments::spawn_regiment(units, terrain, list, 0, KIND_ARCHER, anchor, ARCHERS, -1.0);
         let gd = list.last_mut().expect("just spawned");
-        (gd.anchor, gd.files, gd.lane) = (anchor, files, true);
-        (gd.skirmish, gd.fire_at_will) = (false, true);
+        (gd.anchor, gd.files, gd.lane.active) = (anchor, files, true);
+        (gd.skirmish.mode, gd.fire_at_will) = (false, true);
         gd.facing = crate::formation::facing_of(Vec2::Y);
         crate::formation::snap_to_slots(units, terrain, 0, gd);
     } else if let Some(d) = terrain.fine().and_then(|f| f.towers().iter().position(|t| (t.centre.x - TOWER_X).abs() < 1.0)) {
@@ -94,7 +94,7 @@ pub fn spawn(units: &mut Units, terrain: &Terrain, list: &mut Vec<crate::orders:
         let g = list.len() - 1;
         let gd = &mut list[g];
         (gd.anchor, gd.facing, gd.files) = (centre, crate::formation::facing_of(Vec2::NEG_Y), files);
-        (gd.hold, gd.fire_at_will, gd.skirmish) = (true, false, false);
+        (gd.hold, gd.fire_at_will, gd.skirmish.mode) = (true, false, false);
         crate::formation::snap_to_slots(units, terrain, g as u32, gd);
     }
     if std::env::var("FL_BATT_ARCHERS").is_ok_and(|v| v == "1") {
@@ -103,7 +103,7 @@ pub fn spawn(units: &mut Units, terrain: &Terrain, list: &mut Vec<crate::orders:
         let g = list.len() - 1;
         let gd = &mut list[g];
         (gd.anchor, gd.facing, gd.files) = (centre, crate::formation::facing_of(Vec2::NEG_Y), 40);
-        (gd.hold, gd.fire_at_will, gd.skirmish) = (true, true, false);
+        (gd.hold, gd.fire_at_will, gd.skirmish.mode) = (true, true, false);
         crate::formation::snap_to_slots(units, terrain, g as u32, gd);
     }
     // A garrison keeps no battle open: our foot holding in the town.

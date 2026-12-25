@@ -807,7 +807,7 @@ fn take_sums(g: usize, group: &mut crate::orders::GroupData, tk: &GroupsTick) ->
     if counts[g] == 0 {
         group.engaged = false;
         group.engage_hold = 0;
-        group.charging = false;
+        group.charge.active = false;
         return false;
     }
     group.centroid = cents[g];
@@ -897,8 +897,8 @@ fn engagement(g: usize, group: &mut crate::orders::GroupData, tk: &GroupsTick) -
     if engaged && target.is_some() && target != group.seen_target {
         group.retarget = true;
         group.melee_ticks = 0;
-        if group.contact {
-            group.contact = false;
+        if group.contact.active {
+            group.contact.active = false;
             info!("regiment {g} releases its contact frame");
         }
         info!("regiment {g} breaks off for its new target");
@@ -959,7 +959,7 @@ fn melee_clock(g: usize, group: &mut crate::orders::GroupData, tk: &GroupsTick, 
     // has stopped it; only then does the melee begin.
     if engaged
         && !group.state.is_broken()
-        && !group.crashing
+        && !group.charge.crashing
         && !moving
         && (group.melee_ticks > 0 || fight_n >= lock_threshold)
     {
@@ -995,14 +995,14 @@ fn melee_clock(g: usize, group: &mut crate::orders::GroupData, tk: &GroupsTick, 
     // too: the regiment pursues it, as its march does (orders.rs
     // `goal`), instead of turning to whatever formed enemy is near.
     // Not from a contact frame laid with stone between the block and
-    // that target (`GroupData::contact_reach`): the regiment was met
+    // that target (`ContactState::reach`): the regiment was met
     // on its way round, its fight is the enemy at hand, and its men
     // out of their ranks walking to the target's centre would walk
     // along the foot of the wall it stands behind.
     group.fight_point = if group.melee_ticks > 0 && !group.hold && !moving {
         match group.order {
             Some(crate::orders::Order::Attack(t))
-                if counts[t as usize] > 0 && (!group.contact || group.contact_reach) =>
+                if counts[t as usize] > 0 && (!group.contact.active || group.contact.reach) =>
             {
                 Some(cents[t as usize])
             }
@@ -1023,11 +1023,11 @@ fn contact_frame(g: usize, group: &mut crate::orders::GroupData, tk: &GroupsTick
     let formed = group.shape == crate::formation::FormShape::Rect
         && !group.state.is_broken();
     let starts = fight_n >= lock_threshold;
-    if formed && attacking && engaged && !group.crashing && (group.contact || starts) {
+    if formed && attacking && engaged && !group.charge.crashing && (group.contact.active || starts) {
         let f = fwd[g];
         let r = Vec2::new(f.y, -f.x);
-        if !group.contact {
-            group.contact = true;
+        if !group.contact.active {
+            group.contact.active = true;
             let mut depth = (group.centroid - group.home_bias).dot(f);
             if line_n > 0 {
                 depth = line_sum / line_n as f32 - sums[g].front_off;
@@ -1049,7 +1049,7 @@ fn contact_frame(g: usize, group: &mut crate::orders::GroupData, tk: &GroupsTick
             // there.
             let own = (group.centroid - group.home_bias).dot(r);
             let walks = |a: Vec2, b: Vec2| nav.is_none_or(|nav| nav.walk_line_whole_on(a, group.floor, b));
-            (group.contact_lateral, group.contact_reach) = match group.order {
+            (group.contact.lateral, group.contact.reach) = match group.order {
                 Some(crate::orders::Order::Attack(t)) => {
                     let to = cents[t as usize];
                     let lateral = to.dot(r);
@@ -1062,12 +1062,11 @@ fn contact_frame(g: usize, group: &mut crate::orders::GroupData, tk: &GroupsTick
                 }
                 _ => (own, false),
             };
-            group.anchor = r * group.contact_lateral + f * depth;
+            group.anchor = r * group.contact.lateral + f * depth;
             info!("regiment {g} holds a contact frame");
         }
-    } else if group.contact {
-        group.contact = false;
-        group.contact_reach = false;
+    } else if group.contact.active {
+        group.contact.clear();
         info!("regiment {g} releases its contact frame");
     }
     // Its fighting line, live, for as long as its melee runs: a tenth
@@ -1114,8 +1113,8 @@ fn charge_phase(
     let GroupsTick { sums, counts, cents, prev_cents, fwd, .. } = *tk;
     // The spent charge belongs to one target (`no_second_charge`): an
     // order that names another one, or none, clears it.
-    if !matches!(group.order, Some(crate::orders::Order::Attack(t)) if Some(t) == group.charge_spent_on) {
-        group.charge_spent_on = None;
+    if !matches!(group.order, Some(crate::orders::Order::Attack(t)) if Some(t) == group.charge.spent_on) {
+        group.charge.spent_on = None;
     }
     // How fast the regiment's centre closes on its attack target: the
     // mean of its men's velocities toward it, smoothed like adv_speed.
@@ -1126,19 +1125,19 @@ fn charge_phase(
         _ => Vec2::ZERO,
     };
     let v_toward = (group.centroid - prev_cents[g]).dot(toward) / TICK_DT;
-    group.approach_speed += (v_toward - group.approach_speed) * 0.1;
+    group.charge.approach_speed += (v_toward - group.charge.approach_speed) * 0.1;
     // A charge is a run at the enemy: a regiment starts one when it
     // closes on its target at a walk or faster, and keeps it until it
     // has all but stopped. A regiment held up behind its own ranks
     // never runs, so it never charges (no sprint, no charge pace, no
     // charge cries) until it is free to run again.
-    let running = group.approach_speed
-        >= if group.charging { CRASH_STALL } else { crate::sim::soldier::GOING_SPEED };
+    let running = group.charge.approach_speed
+        >= if group.charge.active { CRASH_STALL } else { crate::sim::soldier::GOING_SPEED };
 
     // Charge phase: explicit attack order, inside charge range of the
     // target, not yet in contact, and running at it.
     let charging = if engaged || group.state.is_broken() {
-        group.charge_refused = false;
+        group.charge.refused = false;
         false
     } else if let Some(crate::orders::Order::Attack(t)) = group.order {
         // An archer regiment with arrows left is VOLLEYING, not
@@ -1166,28 +1165,28 @@ fn charge_phase(
         // another at it while a friend stands between (`no_second_charge`);
         // one already in its charge keeps it.
         let spent = no_second_charge()
-            && !group.charging
+            && !group.charge.active
             && friend_between
-            && group.charge_spent_on == Some(t as u32);
+            && group.charge.spent_on == Some(t as u32);
         // Log only: the first tick of each run of refused starts.
-        if start && spent && !group.charge_refused {
+        if start && spent && !group.charge.refused {
             info!("regiment {g} DOES NOT CHARGE AGAIN");
         }
-        group.charge_refused = start && spent;
+        group.charge.refused = start && spent;
         start && !spent
     } else {
-        group.charge_refused = false;
+        group.charge.refused = false;
         false
     };
     // The tick a charge at the attack target ends (CHARGE ENDS below,
     // engaged or not), that target is spent.
-    if group.charging
+    if group.charge.active
         && !charging
         && let Some(crate::orders::Order::Attack(t)) = group.order
     {
-        group.charge_spent_on = Some(t);
+        group.charge.spent_on = Some(t);
     }
-    if charging != group.charging {
+    if charging != group.charge.active {
         info!(
             "regiment {g} {}",
             if charging { "CHARGES" } else { "CHARGE ENDS" }
@@ -1198,23 +1197,23 @@ fn charge_phase(
     // charged) until the enemy has stopped it, read off its centroid's
     // smoothed forward speed, or until its rear has had time to arrive.
     let v_fwd = (group.centroid - prev_cents[g]).dot(fwd[g]) / TICK_DT;
-    group.adv_speed += (v_fwd - group.adv_speed) * 0.1;
-    if group.charging && !charging && engaged && group.melee_ticks == 0 && !group.crashing {
-        group.crashing = true;
-        group.crash_ticks = 0;
+    group.charge.adv_speed += (v_fwd - group.charge.adv_speed) * 0.1;
+    if group.charge.active && !charging && engaged && group.melee_ticks == 0 && !group.charge.crashing {
+        group.charge.crashing = true;
+        group.charge.crash_ticks = 0;
         // The rear needs depth / pace to arrive; that long at most.
         let depth = (sums[g].front_off - sums[g].back_off).max(0.0);
-        group.crash_cap = ((depth / CRASH_PACE / TICK_DT) as u16).clamp(30, CRASH_MAX_TICKS);
+        group.charge.crash_cap = ((depth / CRASH_PACE / TICK_DT) as u16).clamp(30, CRASH_MAX_TICKS);
         info!("regiment {g} CRASHES");
-    } else if group.crashing {
-        group.crash_ticks = group.crash_ticks.saturating_add(1);
-        let stalled = group.crash_ticks > 15 && group.adv_speed < CRASH_STALL;
-        if stalled || group.crash_ticks > group.crash_cap || !engaged {
-            group.crashing = false;
-            info!("regiment {g} CRASH ENDS ({} ticks)", group.crash_ticks);
+    } else if group.charge.crashing {
+        group.charge.crash_ticks = group.charge.crash_ticks.saturating_add(1);
+        let stalled = group.charge.crash_ticks > 15 && group.charge.adv_speed < CRASH_STALL;
+        if stalled || group.charge.crash_ticks > group.charge.crash_cap || !engaged {
+            group.charge.crashing = false;
+            info!("regiment {g} CRASH ENDS ({} ticks)", group.charge.crash_ticks);
         }
     }
-    group.charging = charging;
+    group.charge.active = charging;
 }
 
 /// With the debug overlay on (F3): each selected regiment's fight point,
@@ -1351,7 +1350,7 @@ fn draw_attack_front(
         }
         let a = gd.centroid;
         let from = lift(a, 2.0);
-        if gd.contact {
+        if gd.contact.active {
             block(&mut gizmos, gd, gd.anchor, Vec2::ZERO, FRAME, false);
         }
         let Some((goal, point, friend)) = groups.outline_contact(g, t) else { continue };
@@ -1542,7 +1541,7 @@ mod tests {
         };
         let e = Engagement { engaged: true, lock_threshold: 1, fight_n: 3, line_sum: 0.0, line_n: 0, moving: false };
         contact_frame(0, &mut group, &tk, &e);
-        assert!(group.contact, "the frame is laid");
+        assert!(group.contact.active, "the frame is laid");
         group
     }
 
@@ -1558,17 +1557,17 @@ mod tests {
         let aside = Vec2::new(150.0, 40.0);
         // Its men strike the target and the target is ahead: on its centre.
         let direct = frame_at_contact(at, 0.0, 0.0, ahead, 3, None);
-        assert_eq!((direct.contact_lateral, direct.anchor), (15.0, Vec2::new(15.0, 0.0)));
+        assert_eq!((direct.contact.lateral, direct.anchor), (15.0, Vec2::new(15.0, 0.0)));
         // Nobody strikes the target: another enemy met it. Where it stands.
         let met = frame_at_contact(at, 0.0, 0.0, ahead, 0, None);
-        assert_eq!((met.contact_lateral, met.anchor), (10.0, at));
+        assert_eq!((met.contact.lateral, met.anchor), (10.0, at));
         let met_far = frame_at_contact(at, 0.0, 0.0, aside, 0, None);
-        assert_eq!((met_far.contact_lateral, met_far.anchor), (10.0, at));
+        assert_eq!((met_far.contact.lateral, met_far.anchor), (10.0, at));
         // It strikes men of a target whose centre is 140 m to its side.
         let beside = frame_at_contact(at, 0.0, 0.0, aside, 3, None);
-        assert_eq!((beside.contact_lateral, beside.anchor), (10.0, at));
+        assert_eq!((beside.contact.lateral, beside.anchor), (10.0, at));
         // With no grid every target is a straight walk.
-        assert!(direct.contact_reach && met.contact_reach && beside.contact_reach);
+        assert!(direct.contact.reach && met.contact.reach && beside.contact.reach);
     }
 
     /// A regiment at the outer foot of the curtain wall whose target stands
@@ -1585,11 +1584,11 @@ mod tests {
         let facing = std::f32::consts::PI;
         let on_walk = Vec2::new(-105.0, WALL_Z);
         let above = frame_at_contact(at, floor, facing, on_walk, 3, Some(&nav));
-        assert!(!above.contact_reach, "the wall stands between the block and the walk");
+        assert!(!above.contact.reach, "the wall stands between the block and the walk");
         // Its frame still lies under the target, at the block's own depth.
         assert_eq!(above.anchor, Vec2::new(-105.0, at.y));
         let on_plain = Vec2::new(-105.0, at.y + 30.0);
         let beside = frame_at_contact(at, floor, facing + std::f32::consts::PI, on_plain, 3, Some(&nav));
-        assert!(beside.contact_reach, "open ground lies between the block and its target");
+        assert!(beside.contact.reach, "open ground lies between the block and its target");
     }
 }

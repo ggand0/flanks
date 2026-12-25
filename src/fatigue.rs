@@ -134,7 +134,7 @@ pub fn update_fatigue(mut groups: ResMut<Groups>, time: Res<Time>) {
         let moving = g.order.is_some();
         let rate = if g.engaged {
             FAT_FIGHT
-        } else if g.charging {
+        } else if g.charge.active {
             FAT_CHARGE
         } else if g.state.is_broken() || moving {
             // Broken regiments are running for their lives.

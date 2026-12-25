@@ -300,7 +300,7 @@ fn dump_men(groups: &Groups, units: &Units, terrain: &Terrain, tick: u32) {
     let Some(fine) = terrain.fine() else { return };
     let lane = crate::town_layout::walk_lane(terrain.body_radius());
     // A regiment whose block is the walk's: its men on the walk.
-    for (g, gd) in groups.list.iter().enumerate().filter(|(_, gd)| gd.lane && gd.garrison.is_none()) {
+    for (g, gd) in groups.list.iter().enumerate().filter(|(_, gd)| gd.lane.active && gd.garrison.is_none()) {
         let base = match gd.order {
             Some(crate::orders::Order::Move(p)) => p,
             _ => gd.anchor,

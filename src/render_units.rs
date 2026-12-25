@@ -789,7 +789,7 @@ pub(crate) const BAND_FIGHTING: f32 = 0.65;
 /// 1.0 = charging (sprint lean and stride). Plain moves carry lowered.
 /// Both render paths read these helpers, so they can never disagree.
 pub(crate) fn stance_tier(g: &crate::orders::GroupData) -> f32 {
-    if g.charging {
+    if g.charge.active {
         1.0
     } else if g.engaged || matches!(g.order, Some(crate::orders::Order::Attack(_))) {
         if crate::morale::band(g) == crate::morale::Band::Steady { BAND_FIGHTING } else { 0.5 }

@@ -103,7 +103,7 @@ pub(super) fn pile_test_log(
     *next = t + 1.0;
     let n = groups.list.len() - 1;
     let engaged = groups.list[1..].iter().filter(|g| g.engaged).count();
-    let charging = groups.list[1..].iter().filter(|g| g.charging).count();
+    let charging = groups.list[1..].iter().filter(|g| g.charge.active).count();
     let v = &groups.list[0];
     // How far the victim block has moved along its own facing since
     // spawn (z = 60, facing -z): negative = pushed back.
@@ -170,6 +170,6 @@ pub(super) fn pile_test_log(
         .count();
     info!(
         "[pile-test] t={t:.0}s orange {} alive, center {moved:+.2} front {front:+.2} rear {back:+.2} m along its facing, contact {}, engaged {} | blues engaged {engaged}/{n}, charging {charging}, past its far side {past}, orange away from the fight (>8 m) {out}, melee {} fp {:?}",
-        v.count, v.contact, v.engaged, v.melee_ticks, v.fight_point
+        v.count, v.contact.active, v.engaged, v.melee_ticks, v.fight_point
     );
 }

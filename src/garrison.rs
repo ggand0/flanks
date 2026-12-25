@@ -116,7 +116,7 @@ pub fn spawn_drum(units: &mut Units, terrain: &crate::terrain::Terrain, list: &m
     gd.facing = crate::formation::facing_of(Vec2::Y);
     gd.hold = true;
     gd.steadfast = true;
-    gd.skirmish = false;
+    gd.skirmish.mode = false;
     gd.fire_at_will = true;
     gd.ammo_left = n as u32 * ammo as u32;
     gd.centroid = posts.iter().chain(reserve.iter()).map(|p| p.xz()).sum::<Vec2>() / n.max(1) as f32;

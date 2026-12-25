@@ -1209,7 +1209,7 @@ fn refresh_control_buttons(
         if gd.kind == KIND_ARCHER {
             any_archer = true;
             all_faw &= gd.fire_at_will;
-            all_skirm &= gd.skirmish;
+            all_skirm &= gd.skirmish.mode;
             all_melee &= gd.melee;
         } else {
             any_wall = true;
