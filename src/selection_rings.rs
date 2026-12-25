@@ -334,7 +334,8 @@ fn upload<T: bytemuck::Pod>(
 ) {
     let bytes = size_of_val(data).max(16);
     if slot.as_ref().is_none_or(|(_, cap)| *cap < bytes) {
-        let cap = (bytes + bytes / 2).max(4096);
+        // A storage binding's size is a multiple of 4 bytes.
+        let cap = (bytes + bytes / 2).max(4096).next_multiple_of(size_of::<T>().max(4));
         *slot = Some((
             device.create_buffer(&BufferDescriptor {
                 label: Some(label),
