@@ -47,28 +47,21 @@ impl Plugin for AiPlugin {
     }
 }
 
-/// Test scripts own the orders — every automatic order source stands
-/// down. Shared with game_state (the old private env list here went
-/// stale the moment new scenarios were added: the Archery range's
-/// "static" holders charged because FL_TEST_ARCHERY wasn't on it).
-fn scripts_active() -> bool {
-    crate::game_state::scripts_active()
-}
-
-fn ai_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    // FL_ENEMY_STATIC=1 / FL_ARENA=1: practice-dummy modes — the enemy
+/// Whether the enemy's strategy AI plays this battle. Test scripts own the
+/// orders, so it stands down for them, and for the arena, whose enemies
+/// hold where they stand.
+pub(crate) fn ai_enabled(config: &crate::game_state::BattleConfig) -> bool {
+    static ENEMY_STATIC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    // FL_ENEMY_STATIC=1 / Arena: practice-dummy modes where the enemy
     // spawns in hold-position (regiments.rs, scenes/arena.rs) and the
-    // strategy AI stands down, so regiments defend where they stand but
-    // never advance.
-    // Launch-time knobs stay cached; the scenario check must NOT be
-    // (menu buttons swap scenarios between battles).
-    let static_on = *ON.get_or_init(|| {
-        !std::env::var("FL_AI").is_ok_and(|v| v == "0")
-            && std::env::var("FL_ENEMY_STATIC").is_err()
-            && std::env::var("FL_ARENA").is_err()
-    });
-    static_on && !scripts_active()
+    // strategy AI stands down, so regiments defend where they stand.
+    // FL_AI and FL_ARENA live on BattleConfig (`ai_enabled`, `scenario`),
+    // so changing them in the menu between battles takes effect.
+    let enemy_static = *ENEMY_STATIC.get_or_init(|| std::env::var("FL_ENEMY_STATIC").is_ok());
+    config.ai_enabled
+        && !enemy_static
+        && config.scenario != crate::game_state::Scenario::Arena
+        && !config.scripts_active()
 }
 
 fn ai_think(
@@ -80,7 +73,7 @@ fn ai_think(
     terrain: Res<crate::terrain::Terrain>,
     tracks: Res<crate::arrows::RegTracks>,
 ) {
-    if !config.ai_enabled || !ai_enabled() || outcome.0.is_some() {
+    if !ai_enabled(&config) || outcome.0.is_some() {
         return;
     }
     let (next, targets) = state.of(&clock);
@@ -113,7 +106,7 @@ fn ai_think(
         let gr = &groups.list[g];
         if let Some(tg) = *target
             && gr.team == AI_TEAM
-            && gr.kind == crate::unit_types::KIND_ARCHER
+            && crate::unit_types::has_missile(gr.kind)
             && gr.order == Some(crate::orders::Order::Attack(tg as u32))
             && crate::sim::job::spares(&groups, g, tg, &terrain, vel)
         {
@@ -147,7 +140,7 @@ fn ai_think(
         // so the AI's bows prefer soft targets over near ones. 12 m of
         // march per protection point trades cheaply against the 2-4x
         // damage swing.
-        let archer = gr.kind == crate::unit_types::KIND_ARCHER;
+        let archer = crate::unit_types::has_missile(gr.kind);
         let Some((best, _)) = (0..groups.list.len())
             .filter(|&tg| alive_player(&groups, tg) && !(archer && crate::sim::job::spares(&groups, g, tg, &terrain, vel)))
             .map(|tg| {
@@ -174,7 +167,9 @@ fn ai_think(
 /// `FL_AT_EASE=1`): once a second, an idle regiment of either team
 /// (no order, not engaged, not in hold mode) attacks the nearest unbroken
 /// enemy regiment it has a clear way to (no living friendly regiment's
-/// centre between them, `Groups::front_on_outline`), if that one's centre
+/// centre between them, `Groups::front_on_outline`, and a straight walk
+/// to it on the map's grid, `frontline::meets`: none on the wall's walk
+/// above it or behind a wall), if that one's centre
 /// is within AT_EASE_R of its own, and stands down when a target it took
 /// this way breaks or dies instead of pursuing it across the map. It runs
 /// with the enemy AI on or off. Its orders are
@@ -185,9 +180,10 @@ fn auto_engage(
     clock: Res<BattleClock>,
     config: Res<crate::game_state::BattleConfig>,
     mut groups: ResMut<Groups>,
+    routes: Option<Res<crate::sim::route::Routes>>,
     mut next: Local<PerBattle<f32>>,
 ) {
-    if scripts_active() || !config.at_ease_attack {
+    if config.scripts_active() || !config.at_ease_attack {
         return;
     }
     let next = next.of(&clock);
@@ -202,6 +198,7 @@ fn auto_engage(
         .iter()
         .map(|g| (g.team, g.count, g.centroid, g.state.is_broken()))
         .collect();
+    let nav = routes.as_deref().and_then(|r| r.grid());
     for g in 0..groups.list.len() {
         let gd = &groups.list[g];
         if gd.count == 0 || gd.state.is_broken() || gd.hold {
@@ -211,7 +208,7 @@ fn auto_engage(
         // fire-at-will already engages at bow range, and skirmish mode
         // handles proximity. (Out of ammo they still defend themselves
         // when reached.) With swords out they engage as infantry does.
-        if gd.kind == crate::unit_types::KIND_ARCHER && !gd.melee {
+        if crate::unit_types::has_missile(gd.kind) && !gd.melee {
             continue;
         }
         // Stand down a finished AUTO attack (target broken or wiped).
@@ -234,12 +231,15 @@ fn auto_engage(
         let team = gd.team;
         let from = gd.centroid;
         // Only an enemy it has a clear way to: no living friendly
-        // regiment's centre in the corridor between them.
+        // regiment's centre in the corridor between them, and a straight
+        // walk to it, read only for an enemy near enough to attack.
+        let near = |c: Vec2| c.distance_squared(from) < AT_EASE_R * AT_EASE_R;
         let Some((tg, d2)) = snapshot
             .iter()
             .enumerate()
-            .filter(|(_, (tt, count, _, broken))| *tt != team && *count > 0 && !broken)
+            .filter(|(_, (tt, count, c, broken))| *tt != team && *count > 0 && !broken && near(*c))
             .filter(|(tg, _)| groups.front_on_outline(g, *tg).is_none())
+            .filter(|(tg, (_, _, c, _))| crate::frontline::meets(nav, (from, gd.floor), (*c, groups.list[*tg].floor)))
             .map(|(tg, (_, _, c, _))| (tg, c.distance_squared(from)))
             .min_by(|a, b| a.1.total_cmp(&b.1))
         else {

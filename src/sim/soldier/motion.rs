@@ -35,23 +35,6 @@ fn arrive_share(dist: f32, arrive: f32, through: bool, charge_run: bool) -> f32 
     if through || charge_run { 1.0 } else { (dist / arrive).min(1.0) }
 }
 
-/// Under the friction contact a soldier of a regiment in its charge does
-/// not slow for his place: his regiment's places lie at the enemy's
-/// outline, often inside a friend that fights there, and he would slow to
-/// a walk short of that friend's back while the charge cry plays.
-fn charge_runs_home() -> bool {
-    friction_contact()
-}
-/// Under the friction contact a soldier of a regiment in its charge keeps
-/// his whole wish to run in: the soldiers ahead of him do not fade it
-/// (`yield_to_crowd`), so the regiment does not halt as one when its first
-/// soldiers touch a standing friend. The still men ahead still slow his
-/// body as they slow anyone's (`body_jam`, `steer`): he runs until he
-/// reaches them and then presses on them, so two charging regiments do not
-/// run through each other's ranks.
-fn charge_runs_in() -> bool {
-    friction_contact()
-}
 /// How close to his slot a parked man stands without stepping (metres):
 /// rigid slots sit exactly at the separation rest distance, so a dressed
 /// rank is force-free and can afford a tight tolerance; with 1.5 the
@@ -140,7 +123,7 @@ pub(super) fn drive<const W: bool>(f: &Field, s: &mut Soldier, st: &mut Step, as
         // is not on his way to his place yet: he steps toward more room
         // until his body fits there, then walks on as before.
         if W
-            && let Some(out) = room_out(terrain, p, feet)
+            && let Some(out) = room_out(terrain, p, feet, st.body_r)
         {
             st.walk.rounding = true;
             st.walk.parked = false;
@@ -179,8 +162,11 @@ pub(super) fn drive<const W: bool>(f: &Field, s: &mut Soldier, st: &mut Step, as
             };
             // Running in from his regiment's charge (`keep_running_in`, as
             // `steer` gives the charge pace; dying and routed men never come
-            // here).
-            let charge_run = charge_runs_home() && st.runs_in;
+            // here), he does not slow for his place: his regiment's places
+            // lie at the enemy's outline, often inside a friend that fights
+            // there, and he would slow to a walk short of that friend's back
+            // while the charge cry plays.
+            let charge_run = st.runs_in;
             let mut desired_speed = speed[i]
                 * slope_mult
                 * terrain.wade_mult(p.x, p.y)
@@ -242,17 +228,18 @@ fn slope_under<const W: bool>(f: &Field, p: Vec2, feet: f32) -> f32 {
     if W { f.terrain.slope_on(p.x, p.y, feet) } else { f.terrain.slope_at(p.x, p.y) }
 }
 
-/// For a man at `p` whose feet are at `feet` on a drum's floor with less
-/// room there than his body needs (`Terrain::room_on`): the way his room
-/// grows on his own floor (`Terrain::room_way`). None where his body fits,
-/// off the drums' floors, or with no way to more room.
+/// For a man of body radius `r` at `p` whose feet are at `feet` on a
+/// drum's floor with less room there than his body needs
+/// (`Terrain::room_on_r`): the way his room grows on his own floor
+/// (`Terrain::room_way_r`). None where his body fits, off the drums'
+/// floors, or with no way to more room.
 #[inline]
-fn room_out(terrain: &crate::terrain::Terrain, p: Vec2, feet: f32) -> Option<Vec2> {
-    let room = terrain.room_on(p.x, p.y, feet)?;
-    if room >= terrain.body_radius() - crate::terrain::ROOM_EPS {
+fn room_out(terrain: &crate::terrain::Terrain, p: Vec2, feet: f32, r: f32) -> Option<Vec2> {
+    let room = terrain.room_on_r(p.x, p.y, feet, r)?;
+    if room >= r - crate::terrain::ROOM_EPS {
         return None;
     }
-    let up = terrain.room_way(p.x, p.y, feet);
+    let up = terrain.room_way_r(p.x, p.y, feet, r);
     (up != Vec2::ZERO).then_some(up)
 }
 
@@ -277,17 +264,17 @@ fn run_on_ahead(to_goal: Vec2, to_place: Vec2, face: Vec2, running_on: bool) -> 
 #[inline]
 pub(super) fn running_in(f: &Field, gi: usize, kept: bool, dying: bool, routed: bool) -> (bool, bool) {
     let flag = f.charging[gi] && !f.fat_nocharge[gi];
-    let kept = kept && run_in_on();
     (flag || kept, !flag && kept && !dying && !routed)
 }
 
-/// His run in, kept from tick to tick (`run_in_on`): set while his
-/// regiment's charge flag is on, and kept after it drops until he is
-/// stopped, he is at his place (STEP_STOP), he is out of his rank, or he
-/// falls or breaks. He is stopped when an enemy is in his reach this tick,
-/// or when his own speed at the tick's start is under a step's pace
-/// (STEP_PACE) with a body pressed into him on the side ahead of his wish
-/// (`press4`, filled under the friction contact only). Out of his rank he
+/// His run in, kept from tick to tick: once his regiment charges, each
+/// soldier keeps running in until he himself is stopped, even after the
+/// regiment's crash has ended. It is set while his regiment's charge flag
+/// is on, and kept after it drops until he is stopped, he is at his place
+/// (STEP_STOP), he is out of his rank, or he falls or breaks. He is stopped
+/// when an enemy is in his reach this tick, or when his own speed at the
+/// tick's start is under a step's pace (STEP_PACE) with a body pressed
+/// into him on the side ahead of his wish (`press4`). Out of his rank he
 /// walks to the fight (`decide_to_join`, which lets a running soldier go
 /// only once he is stopped), so he does not run in. Read after the scan,
 /// before the brake.
@@ -297,8 +284,7 @@ pub(super) fn keep_running_in(f: &Field, s: &mut Soldier, st: &mut Step) {
     let stopped = st.foe.best_idx != u32::MAX
         || (s.vel.xz().length_squared() < STEP_PACE * STEP_PACE && st.scan.press4[0] > 0.0);
     let arrived = st.walk.place_dist <= STEP_STOP;
-    let kept = run_in_on()
-        && (flag || *s.run_in)
+    let kept = (flag || *s.run_in)
         && !stopped
         && !arrived
         && !st.fight.committed
@@ -434,13 +420,19 @@ fn follow_route<const W: bool>(f: &Field, s: &mut Soldier, st: &Step, goal: Vec2
     // he keeps his pace.
     match (paths.routes.get(st.gi).and_then(Option::as_ref), paths.nav) {
         (Some(route), Some(nav)) => on_route(f, s, st, goal, asks, route, nav),
-        (None, Some(nav)) if W && !nav.towers().is_empty() => by_drum(f, s, st, goal, nav),
+        (None, Some(nav)) => off_route::<W>(f, s, st, goal, nav),
         _ => {
             *s.way = Vec2::NAN;
             (goal, false)
         }
     }
 }
+
+/// `off_route`'s mark in `Units::way` for a soldier walking straight to his
+/// slot `(goal, false)`. `y` is finite (`0.0`), unlike `on_route`'s
+/// `Vec2::INFINITY` / `Vec2::NEG_INFINITY`, so gaining or dropping a route
+/// re-reads on the very first tick instead of reusing the other mode's mark.
+const OFF_ROUTE_SLOT: Vec2 = Vec2::new(f32::INFINITY, 0.0);
 
 /// `follow_route` for a man whose regiment has a route `route` on the
 /// planner's grid `nav`. He reads the route every LOOK_TICKS, when he
@@ -464,7 +456,7 @@ fn on_route(
     let through;
     let frame = orders[gi].unwrap_or(anchors[gi]);
     let way = *s.way;
-    let kept = !way.x.is_nan();
+    let kept = !way.x.is_nan() && (!way.x.is_infinite() || way.y.is_infinite());
     let at_way = kept && way.x.is_finite() && p.distance_squared(way) < 4.0;
     if !kept || at_way || (i as u32).wrapping_add(f.tick).is_multiple_of(LOOK_TICKS) {
         let feet = f.pos_prev[i].y - crate::unit_types::half_height(f.kind[i] as usize);
@@ -484,29 +476,90 @@ fn on_route(
 }
 
 /// `follow_route` for a man whose regiment has no route on a map with
-/// drum towers: with a drum between him and his slot he goes through it
-/// by its way, as a routed man goes, never straight into its hall's
-/// stone. Read every LOOK_TICKS or on reaching the point he chose.
+/// blocked ground. His slot is his regiment's frame point moved by his
+/// place in the block, read off no ground: beside a house or a wall it
+/// may lie in the stone or across it. Where he walks to it straight as
+/// far as he looks (`NavGrid::walk_line_on`), he goes to it. With a drum
+/// between him and it he goes through the drum by its way, as a routed
+/// man goes, never straight into its hall's stone. Otherwise he goes to
+/// the point of the line from the frame to his slot nearest the slot, of
+/// those at each quarter of it, that he walks to straight the whole way
+/// and that the frame is a straight walk from: the open ground at the
+/// edge of his rank. With none, through a drum toward the frame, or to
+/// his slot as on a map with no grid.
+///
+/// Read every LOOK_TICKS, on reaching a drum's point he chose, when a
+/// cached point no longer matches his rank edge or a drum, or when no
+/// `off_route` choice is stored (`OFF_ROUTE_SLOT` for his slot, a finite
+/// point for a rank edge or drum way).
 #[inline(never)]
-fn by_drum(f: &Field, s: &mut Soldier, st: &Step, goal: Vec2, nav: &crate::nav::NavGrid) -> (Vec2, bool) {
+fn off_route<const W: bool>(f: &Field, s: &mut Soldier, st: &Step, goal: Vec2, nav: &crate::nav::NavGrid) -> (Vec2, bool) {
     let i = s.i;
     let p = st.p;
     let way = *s.way;
-    let kept = way.x.is_finite();
-    if kept && p.distance_squared(way) >= 1.0 && !(i as u32).wrapping_add(f.tick).is_multiple_of(LOOK_TICKS) {
-        return (way, true);
+    let look = (i as u32).wrapping_add(f.tick).is_multiple_of(LOOK_TICKS);
+    let frame = f.orders[st.gi].unwrap_or(f.anchors[st.gi]);
+    if !look && !way.x.is_nan() {
+        if way == OFF_ROUTE_SLOT {
+            return (goal, false);
+        }
+        if way.x.is_finite() {
+            // The edge of his rank is where he stands; a point of a drum's
+            // way he walks through, and reads again on reaching it. Any
+            // other finite point (a waypoint from a dropped route or an old
+            // order) falls through and is read afresh.
+            if RANK_EDGES.iter().any(|&t| frame.lerp(goal, t).distance_squared(way) < 0.25) {
+                return (way, false);
+            }
+            if W
+                && p.distance_squared(way) >= 1.0
+                && nav.towers().iter().any(|t| way.distance_squared(t.centre) <= (t.radius + 4.0) * (t.radius + 4.0))
+            {
+                return (way, true);
+            }
+        }
     }
     let feet = f.pos_prev[i].y - crate::unit_types::half_height(f.kind[i] as usize);
-    match nav.through_drum(p, feet, goal).filter(|_| !nav.walk_line_on(p, feet, goal, None)) {
-        Some(q) => {
-            *s.way = q;
-            (q, true)
-        }
-        None => {
-            *s.way = Vec2::NAN;
-            (goal, false)
-        }
+    if nav.walk_line_on(p, feet, goal, None) {
+        *s.way = OFF_ROUTE_SLOT;
+        return (goal, false);
     }
+    if W
+        && let Some(q) = nav.through_drum(p, feet, goal)
+    {
+        *s.way = q;
+        return (q, true);
+    }
+    if let Some(q) = rank_edge(nav, p, feet, frame, goal) {
+        *s.way = q;
+        return (q, false);
+    }
+    if W
+        && let Some(q) = nav.through_drum(p, feet, frame)
+    {
+        *s.way = q;
+        return (q, true);
+    }
+    *s.way = OFF_ROUTE_SLOT;
+    (goal, false)
+}
+
+/// The shares of the line from a regiment's frame point to a slot that
+/// `rank_edge` tries, nearest the slot first.
+const RANK_EDGES: [f32; 4] = [0.75, 0.5, 0.25, 0.0];
+
+/// For a man at `p` whose feet are at `feet` and whose slot `slot` he
+/// cannot walk to: the point of the line from his regiment's frame point
+/// `frame` to the slot, of those at three quarters, a half and a quarter
+/// of it and the frame point itself, nearest the slot that he walks to
+/// straight the whole way and, short of the frame point, that the frame
+/// point is a straight walk from. None where he walks to none of them.
+#[inline]
+fn rank_edge(nav: &crate::nav::NavGrid, p: Vec2, feet: f32, frame: Vec2, slot: Vec2) -> Option<Vec2> {
+    RANK_EDGES.into_iter().map(|t| (t, frame.lerp(slot, t))).find_map(|(t, q)| {
+        let q_feet = nav.walk_line_whole_floor(p, feet, q)?;
+        (t == 0.0 || nav.walk_line_whole_floors(q, q_feet, frame, None)).then_some(q)
+    })
 }
 
 /// His walk in a drum tower (nav.rs `tower_target`): to the place he holds
@@ -570,10 +623,15 @@ impl DrumMen {
         self.teams.iter().filter(|c| c.0 != team).fold((0, 0), |a, c| (a.0 + c.1, a.1 + c.2))
     }
 
-    /// The men not of `team` on the roof (`roof`) or in the hall, in the
-    /// grid's order, each with his distance squared from `p`.
-    fn foes_on(&self, team: u8, roof: bool, p: Vec2) -> Vec<DrumFoe> {
-        self.men.iter().filter(|m| m.team != team && m.roof == roof).map(|m| (m.at.distance_squared(p), m.at, m.feet)).collect()
+    /// The men not of `team` on the roof (`roof`) or in the hall, the
+    /// nearest to `p` first, and of two as near the earlier in the grid's
+    /// order.
+    fn foes_on(&self, team: u8, roof: bool, p: Vec2) -> impl Iterator<Item = &DrumMan> {
+        let near = move |j: usize| {
+            let m = &self.men[j];
+            (m.team != team && m.roof == roof).then(|| m.at.distance_squared(p))
+        };
+        crate::util::by_key(self.men.len(), near).map(|j| &self.men[j])
     }
 }
 
@@ -620,10 +678,6 @@ pub(crate) fn drum_men(
     out
 }
 
-/// An enemy in a drum as an attacker reads him (`assault_step`): his
-/// distance squared, where he stands and his feet.
-type DrumFoe = (f32, Vec2, f32);
-
 /// The walk of a man whose regiment is ordered to attack a regiment that
 /// holds a drum (sim/job.rs `assault`), who holds no place in a drum
 /// himself. On a floor of the drum (its hall or its roof) he goes at the
@@ -648,18 +702,18 @@ fn assault_step(f: &Field, s: &mut Soldier, st: &Step, nav: &crate::nav::NavGrid
     let feet = f.pos_prev[i].y - crate::unit_types::half_height(f.kind[i] as usize);
     let head = t.head();
     // The living enemies in the drum on its roof's floor and on its
-    // hall's: how many, and the men themselves (each with his feet and his
-    // distance from him) where he reads them.
+    // hall's: how many, and the men themselves, the nearest first, where
+    // he reads them.
     let drum = f.drum_men.get(k)?;
     let (roof, hall) = drum.foes(f.team[i]);
     let go = |at: Vec2, s: &mut Soldier| {
         *s.way = Vec2::INFINITY;
         Some((at, at.distance_squared(p) > 0.09))
     };
-    // The nearest of `men` he walks to straight on his floor.
-    let straight = |men: &mut Vec<DrumFoe>| {
-        men.sort_by(|a, b| a.0.total_cmp(&b.0));
-        men.iter().find(|m| nav.walk_line_on(p, feet, m.1, Some(m.2))).map(|m| m.1)
+    // The nearest enemy on the roof's floor (`on_roof`) or the hall's he
+    // walks to straight on his floor.
+    let straight = |on_roof: bool| {
+        drum.foes_on(f.team[i], on_roof, p).find(|m| nav.walk_line_on(p, feet, m.at, Some(m.feet))).map(|m| m.at)
     };
     let in_drum = t.holds(p);
     let mine = if in_drum && steps(feet, t.roof) {
@@ -672,8 +726,7 @@ fn assault_step(f: &Field, s: &mut Soldier, st: &Step, nav: &crate::nav::NavGrid
     if let Some((n, on_roof)) = mine
         && n > 0
     {
-        let men = &mut drum.foes_on(f.team[i], on_roof, p);
-        if let Some(q) = straight(men) {
+        if let Some(q) = straight(on_roof) {
             return go(q, s);
         }
         // Nobody on his floor in a straight line: the next step of his
@@ -683,7 +736,8 @@ fn assault_step(f: &Field, s: &mut Soldier, st: &Step, nav: &crate::nav::NavGrid
         if kept.x.is_finite() && p.distance_squared(kept) >= 0.04 && !(i as u32).wrapping_add(f.tick).is_multiple_of(LOOK_TICKS) {
             return Some((kept, true));
         }
-        let (_, q, o_feet) = men[0];
+        let nearest = drum.foes_on(f.team[i], on_roof, p).next()?;
+        let (q, o_feet) = (nearest.at, nearest.feet);
         let r = crate::sim::soldier::ready_body() * 0.5;
         let way = f.terrain.fine().and_then(|fine| fine.way_to(Vec3::new(p.x, feet, p.y), Vec3::new(q.x, o_feet, q.y), r));
         if let Some(n) = way.and_then(|mut w| w.find(|n| n.xz().distance_squared(p) > 0.25 * r * r)) {
@@ -701,7 +755,7 @@ fn assault_step(f: &Field, s: &mut Soldier, st: &Step, nav: &crate::nav::NavGrid
             return Some((q, true));
         }
         if !in_drum
-            && let Some(q) = straight(&mut drum.foes_on(f.team[i], false, p))
+            && let Some(q) = straight(false)
         {
             return go(q, s);
         }
@@ -758,24 +812,28 @@ fn give_way(f: &Field, i: usize, p: Vec2, feet: f32, nav: &crate::nav::NavGrid, 
     // wait at.
     let one_man = t.stairs[0].iter().filter(|q| q.y > t.walk + 0.1).any(|q| fine.along_at(q.x, q.z, q.y).is_some_and(|a| a.1));
     let below = one_man && up && t.holds(p) && !over_a_step(feet, t.walk) && p.distance(foot) < NARROW_SEEN;
-    // The stair's legs over the walk's floor, its treads, where a man on it
-    // stands.
-    let stair_legs: Vec<(Vec2, Vec2)> =
-        t.stairs.iter().flat_map(|st| st.windows(2).filter(|l| l[1].y > t.walk + 0.1).map(|l| (l[0].xz(), l[1].xz()))).collect();
-    // The stair's last leg on the floor below, into its first tread, from
-    // each door: where a man coming down steps off it.
-    let mouth_legs: Vec<(Vec2, Vec2)> = t
-        .stairs
-        .iter()
-        .filter_map(|st| {
-            let k = st.iter().position(|q| q.y > t.walk + 0.1)?;
-            (k > 0).then(|| (st[k - 1].xz(), st[k].xz()))
-        })
-        .collect();
-
     if !on && !below && !narrow_at(MOUTH_LOOK) && !narrow_at(2.0 * MOUTH_LOOK) {
         return (at, through);
     }
+    // Whether `q` stands within `near` of the leg from `a` to `b`.
+    let by_leg = |q: Vec2, a: Vec3, b: Vec3, near: f32| {
+        let (a, b) = (a.xz(), b.xz());
+        let ab = b - a;
+        let s = ((q - a).dot(ab) / ab.length_squared().max(1e-6)).clamp(0.0, 1.0);
+        q.distance(a + ab * s) < near
+    };
+    // Within a body of the stair's legs over the walk's floor, its treads,
+    // where a man on it stands.
+    let by_treads =
+        |q: Vec2| t.stairs.iter().any(|st| st.windows(2).filter(|l| l[1].y > t.walk + 0.1).any(|l| by_leg(q, l[0], l[1], MOUTH_LOOK)));
+    // Within half a body of the stair's last leg on the floor below, into
+    // its first tread, from either door: where a man coming down steps off
+    // it.
+    let by_mouth = |q: Vec2| {
+        t.stairs.iter().any(|st| {
+            st.iter().position(|q| q.y > t.walk + 0.1).is_some_and(|k| k > 0 && by_leg(q, st[k - 1], st[k], 0.5 * MOUTH_LOOK))
+        })
+    };
     let h = me.map_or(feet, |m| m.2);
     let my_in = if up { h - t.walk } else { t.roof - h };
     let mut back = false;
@@ -795,18 +853,8 @@ fn give_way(f: &Field, i: usize, p: Vec2, feet: f32, nav: &crate::nav::NavGrid, 
         // On the way: on the stair over the walk's floor and under the roof
         // (a body from its legs), or at its mouth (on its last leg below,
         // where a man coming down with no place in the drum steps off it).
-        let at_mouth = one_man && !f.place[j].x.is_finite() && !over_a_step(o_feet, t.walk) && mouth_legs.iter().any(|&(a, b)| {
-            let ab = b - a;
-            let s = ((oy.xz() - a).dot(ab) / ab.length_squared().max(1e-6)).clamp(0.0, 1.0);
-            oy.xz().distance(a + ab * s) < 0.5 * MOUTH_LOOK
-        });
-        let on_stair = o_feet > t.walk + 0.1
-            && o_feet < t.roof - 0.1
-            && stair_legs.iter().any(|&(a, b)| {
-                let ab = b - a;
-                let s = ((oy.xz() - a).dot(ab) / ab.length_squared().max(1e-6)).clamp(0.0, 1.0);
-                oy.xz().distance(a + ab * s) < MOUTH_LOOK
-            });
+        let at_mouth = one_man && !f.place[j].x.is_finite() && !over_a_step(o_feet, t.walk) && by_mouth(oy.xz());
+        let on_stair = o_feet > t.walk + 0.1 && o_feet < t.roof - 0.1 && by_treads(oy.xz());
         if !on_stair && !at_mouth {
             return;
         }
@@ -920,7 +968,7 @@ pub(super) fn join_goal(f: &Field, s: &Soldier, st: &Step) -> (Vec2, Vec2) {
     let (way, wish, toward) = join_way(f, s, st);
     let feet = f.pos_prev[s.i].y - crate::unit_types::half_height(f.kind[s.i] as usize);
     match f.paths.nav {
-        Some(nav) if toward != st.p && !nav.walk_line_on(st.p, feet, toward, None) => {
+        Some(nav) if toward != st.p && !nav.walk_line_whole_floors(st.p, feet, toward, None) => {
             (st.fight.slot_wish.normalize_or_zero(), st.fight.slot_wish)
         }
         _ => (way, wish),
@@ -1013,10 +1061,6 @@ pub(super) fn yield_to_crowd(st: &mut Step) {
     let mut push = st.scan.push;
     let mut desired = st.desired;
     let corr_len2 = corr.length_squared();
-    if corr_len2 > 1e-12 {
-        st.scan.overlap_dir = corr / corr_len2.sqrt();
-        st.scan.overlap_depth = corr_len2.sqrt() / CORR_GAIN;
-    }
     // Every correction is applied, the sub-centimetre ones too: a threshold
     // turns a steady lean into jumps of a centimetre.
     if corr_len2 > CORR_MAX * CORR_MAX {
@@ -1031,21 +1075,22 @@ pub(super) fn yield_to_crowd(st: &mut Step) {
     // response below.
     let (slow, stop) = st.scan.brake;
     let jam = if still_brake() {
-        // The friction contact's brake: the still men ahead of him against
-        // a band half as wide, for that smaller count.
+        // The still brake: the still men ahead of him against a band half
+        // as wide, for that smaller count.
         let (slow, stop) = (0.5 * slow, 0.5 * stop);
         ((st.scan.crowd_still - slow) / (stop - slow)).clamp(0.0, 1.0)
     } else {
         ((crowd - slow) / (stop - slow)).clamp(0.0, 1.0)
     };
-    // A soldier of a regiment in its charge keeps his whole wish to run in
-    // (`charge_runs_in`): the soldiers ahead of him do not fade it. Else the
-    // first soldiers to reach a standing friend stand, the rank behind them
-    // stands for them, and the whole regiment halts within a second of the
-    // first touch. His body is still slowed by the still men ahead as
-    // anyone's is (`body_jam`).
+    // A soldier of a regiment in its charge keeps his whole wish to run in:
+    // the soldiers ahead of him do not fade it. Else the first soldiers to
+    // reach a standing friend stand, the rank behind them stands for them,
+    // and the whole regiment halts within a second of the first touch. His
+    // body is slowed by the still men ahead as anyone's is (`body_jam`,
+    // `steer`): he runs until he reaches them and then presses on them, so
+    // two charging regiments do not run through each other's ranks.
     let pressed = jam;
-    let runs_in = charge_runs_in() && st.runs_in && !st.dying && !st.routed;
+    let runs_in = st.runs_in && !st.dying && !st.routed;
     let jam = if runs_in { 0.0 } else { jam };
     st.walk.wish = desired;
     st.walk.fade = desired * jam;
@@ -1109,6 +1154,87 @@ mod tests {
             assert!(share >= last, "{k}");
             last = share;
         }
+    }
+
+    /// A soldier of a holding regiment with no route south of the obstacle
+    /// map's long wall, whose slot lies at `home` from his regiment's
+    /// frame point 10 m south of the wall's blocked ground: where he
+    /// walks to, and what he keeps of it for the ticks between looks.
+    fn sent_to(home: Vec2) -> (Vec2, Vec2, Vec2, bool, Vec2) {
+        use super::super::bed::{Bed, Man, Row};
+        let frame = Vec2::new(100.0, -306.0);
+        let p = Vec2::new(108.0, -302.0);
+        let man = Man { team: 0, kind: crate::unit_types::KIND_LIGHT, group: 0, feet: Vec3::new(p.x, 0.0, p.y) };
+        let mut bed = Bed::new(crate::terrain::MapKind::Obstacles, 1, &[man]);
+        bed.anchors[0] = frame;
+        bed.units.home[0] = home;
+        let goal = frame + home;
+        let mut row = Row::of(&bed, 0);
+        let (at, through) = {
+            let f = bed.field();
+            let mut s = row.soldier();
+            let st = super::super::begin(&f, &mut s);
+            off_route::<false>(&f, &mut s, &st, goal, f.paths.nav.expect("the obstacle map has a grid"))
+        };
+        // The next tick is no look of his: he walks on what he chose.
+        bed.tick = 1;
+        let f = bed.field();
+        let mut s = row.soldier();
+        let st = super::super::begin(&f, &mut s);
+        let kept = off_route::<false>(&f, &mut s, &st, goal, f.paths.nav.expect("the obstacle map has a grid"));
+        assert_eq!(kept, (at, through), "between looks he keeps his choice");
+        (goal, at, p, through, row.way)
+    }
+
+    /// A slot on open ground is where he goes. A slot in the wall's stone,
+    /// or across the wall from his regiment, is not: he goes to open
+    /// ground on his regiment's side of the wall, on the line from its
+    /// frame point to the slot, that he and the frame point both walk to
+    /// straight, and stands there.
+    #[test]
+    fn a_slot_in_stone_or_across_it_sends_him_to_the_edge_of_his_rank() {
+        let nav = crate::nav::NavGrid::build(&crate::terrain::build_terrain(crate::terrain::MapKind::Obstacles)).expect("a grid");
+        let frame = Vec2::new(100.0, -306.0);
+        let (goal, at, _, through, way) = sent_to(Vec2::new(10.0, 2.0));
+        assert_eq!((at, through), (goal, false), "a slot on open ground");
+        assert!(way.x.is_infinite());
+        for (home, what) in [(Vec2::new(10.0, 14.0), "in the stone"), (Vec2::new(10.0, 26.0), "across the wall")] {
+            let (goal, at, p, through, way) = sent_to(home);
+            assert!(!nav.walk_line_whole(p, goal), "the slot {what} is a straight walk");
+            assert!(at != goal && !through && way == at, "{what}: he goes to {at}");
+            assert!(RANK_EDGES.iter().any(|&t| frame.lerp(goal, t) == at), "{what}: {at} is no point of the line to his slot");
+            assert!(at.y < -296.0, "{what}: {at} is not south of the wall");
+            assert!(nav.walk_line_whole(p, at) && nav.walk_line_whole(at, frame), "{what}: {at} is cut off");
+        }
+    }
+
+    /// Dropping a route or moving the regiment's frame re-reads `off_route`
+    /// on the very next tick instead of keeping a stale route waypoint, and
+    /// `OFF_ROUTE_SLOT` is not treated as kept by `on_route`.
+    #[test]
+    fn off_route_drops_stale_route_waypoints_and_tags_its_slot_mark() {
+        use super::super::bed::{Bed, Man, Row};
+        let frame = Vec2::new(100.0, -306.0);
+        let p = Vec2::new(108.0, -302.0);
+        let man = Man { team: 0, kind: crate::unit_types::KIND_LIGHT, group: 0, feet: Vec3::new(p.x, 0.0, p.y) };
+        let mut bed = Bed::new(crate::terrain::MapKind::Obstacles, 1, &[man]);
+        bed.anchors[0] = frame;
+        bed.units.home[0] = Vec2::new(10.0, 2.0);
+        // Non-look tick (tick = 1, i = 0), carrying a stale route waypoint
+        // far off to the west.
+        bed.tick = 1;
+        bed.units.way[0] = Vec2::new(-50.0, -310.0);
+        let goal = frame + bed.units.home[0];
+        let mut row = Row::of(&bed, 0);
+        let (at, through) = {
+            let f = bed.field();
+            let mut s = row.soldier();
+            let st = super::super::begin(&f, &mut s);
+            off_route::<false>(&f, &mut s, &st, goal, f.paths.nav.expect("grid"))
+        };
+        assert_eq!((at, through), (goal, false), "stale route waypoint is dropped at once");
+        assert_eq!(row.way, OFF_ROUTE_SLOT);
+        assert!(!row.way.y.is_infinite(), "on_route distinguishes OFF_ROUTE_SLOT from its own infinite marks");
     }
 
     /// A soldier with no crowding does not move off; with crowding he moves

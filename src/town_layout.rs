@@ -30,7 +30,7 @@
 //! - Drum towers and the gatehouse: read from their models (town_fill.rs).
 //!   A man in one stands on the floor at his own feet, the room, a door,
 //!   a recess, a stair's tread or the roof, and the model's stone stops
-//!   his body (terrain.rs `floor_at`, `body_free_on`). The vertex grid
+//!   his body (terrain.rs `floor_at`, `body_step_on`). The vertex grid
 //!   and the readers without a man's feet see a drum at the walk's height:
 //!   its doors, room and hall clear, the rest solid; seen from above it is
 //!   still its roof with a passage at the walk's height (`Piece::top`).
@@ -1286,7 +1286,7 @@ impl FineGround {
     /// floor: his floor's distance to stone or a drop (`Floor::sdf`) between
     /// the four cells' centres around the point, a corner with no floor
     /// within a step of his own taking his cell's, as his body reads it
-    /// (terrain.rs `body_free_on`). None off the drums' floor cells.
+    /// (terrain.rs `room_on`). None off the drums' floor cells.
     pub fn room_at(&self, x: f32, z: f32, feet: f32) -> Option<f32> {
         use crate::town_fill::pick;
         let here = self.floors(x, z)?;
@@ -3798,9 +3798,6 @@ mod tests {
                         (-n..=n).flat_map(|k| (-n..=n).map(move |i| ((i as f32 * FINE).clamp(-e, e), (k as f32 * FINE).clamp(-e, e)))).collect();
                     if reach.iter().any(|&(dx, dz)| on_floors(q + Vec2::new(dx, dz))) {
                         continue;
-                    }
-                    for (dx, dz) in [(1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0), (0.6, 0.8)] {
-                        assert_eq!(t.body_free_on(q.x, q.y, fe, r, dx, dz), t.body_free(q.x, q.y, r, dx, dz), "{map:?} at {q}: body free");
                     }
                     assert_eq!(t.body_touch_on(q, r, fe), t.body_touch(q, r), "{map:?} at {q}: body touch");
                     // The shift off blocked ground, where it ends with the

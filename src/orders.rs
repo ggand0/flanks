@@ -73,6 +73,151 @@ impl RegState {
     }
 }
 
+/// A regiment's contact frame (frontline.rs).
+#[derive(Clone, Default)]
+pub struct ContactState {
+    /// Holding a contact frame (frontline.rs): an attacking regiment in
+    /// melee stops chasing its target's center and holds its slots with
+    /// the front rank on the fight line.
+    pub active: bool,
+    /// The contact frame's lateral position along the regiment's right
+    /// vector, fixed when contact begins so the block cannot slide
+    /// sideways while it fights.
+    pub lateral: f32,
+    /// When its contact frame was laid, its target's centre was a straight
+    /// walk from its block on its floor. Its men running in after
+    /// the crash go on at the target only then (sim/job.rs `run_goals`):
+    /// with stone between, they take their places in the frame.
+    pub reach: bool,
+}
+
+impl ContactState {
+    /// Drops the frame; `lateral` is written afresh when one is laid.
+    pub fn clear(&mut self) {
+        self.active = false;
+        self.reach = false;
+    }
+}
+
+/// A regiment's charge and the crash that ends it (frontline.rs).
+#[derive(Clone, Default)]
+pub struct ChargeState {
+    /// In the charge phase: attack order, inside charge range of the
+    /// target, not yet in contact, and running at it (frontline.rs).
+    /// Drives the charge pace, the sprint pose and the charge cries.
+    pub active: bool,
+    /// The crash of a charge (frontline.rs): from the moment a charging
+    /// regiment engages until the enemy has stopped its block. The frame
+    /// keeps moving, the charge pace stays, the melee clock waits.
+    pub crashing: bool,
+    pub crash_ticks: u16,
+    /// Ticks the crash may last at most: the block's depth over the
+    /// charge pace, the time its rear needs to arrive.
+    pub crash_cap: u16,
+    /// The centroid's forward speed, smoothed (m/s): the crash ends when
+    /// it dies (the enemy has stopped the block).
+    pub adv_speed: f32,
+    /// The centroid's speed toward its attack target, smoothed (m/s): a
+    /// charge runs only while the regiment closes on its target.
+    pub approach_speed: f32,
+    /// The attack target the regiment's last charge ended on: it starts no
+    /// new charge at it while a friend stands between (frontline.rs
+    /// `no_second_charge`). None once its order names another target or none.
+    pub spent_on: Option<u32>,
+    /// Log only: a charge start was refused last tick by the no second
+    /// charge rule alone, so its log line is written once a refusal.
+    pub refused: bool,
+}
+
+/// An archer regiment's skirmish mode and its run from an enemy
+/// (sim/job.rs `skirmish_reactions`).
+#[derive(Clone, Default)]
+pub struct SkirmishState {
+    /// Skirmish mode (on by default for missile troops): the regiment
+    /// runs from an enemy block on it or coming for it, a bow's range
+    /// away, and shoots again (sim/job.rs `skirmish_reactions`).
+    pub mode: bool,
+    /// Running from an enemy (the skirmish reaction, sim/job.rs
+    /// `skirmish_reactions`): the regiment's Move order is the run's,
+    /// and its own order waits in `saved`.
+    pub active: bool,
+    /// The order the run parked, handed back when the run ends.
+    pub saved: Option<Order>,
+    /// The enemy block in the regiment's path that it stands and shoots
+    /// at instead of walking into (the skirmish trigger's third case;
+    /// with skirmish off, the attack order's close-in march alone).
+    pub hold: Option<u32>,
+}
+
+impl SkirmishState {
+    /// Ends the run and the hold with nothing handed back; `mode` stays as
+    /// the player set it.
+    pub fn clear(&mut self) {
+        self.active = false;
+        self.saved = None;
+        self.hold = None;
+    }
+}
+
+/// An archer regiment's stand-off under an attack order (sim/job.rs).
+#[derive(Clone, Default)]
+pub struct StandoffState {
+    /// An archer regiment under an attack order standing off its target:
+    /// in range, halted, volleying. Kept by sim/job.rs: entered where the
+    /// order found the target in range or where the march arrived at the
+    /// firing place, left when the target is out of range.
+    pub active: bool,
+    /// The attack target the stand-off was judged for; a new target is
+    /// judged afresh.
+    pub target: Option<u32>,
+    /// Where an archer regiment's attack order marches it: the frame
+    /// centre from which its front rank stands the close-in distance
+    /// short of the target's near edge (sim/job.rs `firing_place`). The
+    /// march's goal in place of the target's centre, so no man's slot
+    /// lies in the enemy. None without a bows-out attack order.
+    pub fire_place: Option<Vec2>,
+}
+
+impl StandoffState {
+    pub fn clear(&mut self) {
+        self.active = false;
+        self.target = None;
+        self.fire_place = None;
+    }
+}
+
+/// A regiment's places on a lane, the wall's walk (formation.rs
+/// `fill_lane_slots`).
+#[derive(Clone, Default)]
+pub struct LaneState {
+    /// Its block stands, or is ordered to stand, in a lane's rows (the
+    /// wall's walk): in normal order its places are then the lane's pitch
+    /// apart (`formation::pitch_of`). Set by a lane order and kept in
+    /// step with its order and anchor by `formation::fill_lane_slots`.
+    pub active: bool,
+    /// The regiment is coming onto a lane and its men take their places
+    /// there as they arrive (formation.rs `fill_lane_slots`).
+    pub fill: Option<LaneFill>,
+    /// Its order's point, living men and files when every living man of
+    /// its block on a lane last stood on his place: while they stay the
+    /// same, each man keeps his place (formation.rs `fill_lane_slots`).
+    pub settled: Option<(Vec2, usize, u32)>,
+    /// Its spots on the wall's walk, laid by its order there (orders.rs
+    /// `take_spots`): the places its men stand in while its block is the
+    /// lane's and faces out (`formation::walk_of`). None off the walk.
+    pub walk: Option<crate::formation::WalkSpots>,
+}
+
+impl LaneState {
+    /// Drops its places on the lane when it leaves the walk or breaks.
+    pub fn clear(&mut self) {
+        self.active = false;
+        self.fill = None;
+        self.settled = None;
+        self.walk = None;
+    }
+}
+
 pub struct GroupData {
     pub team: u8,
     /// Regiments are homogeneous; index into `unit_types::TYPES`.
@@ -143,26 +288,20 @@ pub struct GroupData {
     /// The mean height of its men's feet: the floor its block stands on,
     /// a drum's roof or room included.
     pub floor: f32,
+    /// On a map with the wall, how far its floor stands over the drawn
+    /// ground under its centroid (m): about nothing on the ground, the
+    /// walk's height on the walk. Zero on every other map, where the
+    /// ground has one level. Two regiments' levels are compared by it, so
+    /// that a slope under them makes no difference.
+    pub over: f32,
     /// TW rule: one soldier of the regiment fighting = the whole regiment
     /// is engaged (ground truth from per-unit melee state, with a short
     /// hold to bridge swing-cycle gaps).
     pub engaged: bool,
     /// Ticks of `engaged` left since the last soldier fought.
     pub engage_hold: u8,
-    /// Holding a contact frame (frontline.rs): an attacking regiment in
-    /// melee stops chasing its target's center and holds its slots with
-    /// the front rank on the fight line, the way M2TW stops updating a
-    /// formation near the end of its path.
-    pub contact: bool,
-    /// The contact frame's lateral position along the regiment's right
-    /// vector, fixed when contact begins so the block cannot slide
-    /// sideways while it fights.
-    pub contact_lateral: f32,
-    /// When its contact frame was laid, its target's centre was a straight
-    /// walk from its block on its floor. Its men still running in after
-    /// the crash go on at the target only then (sim/job.rs `run_goals`):
-    /// with stone between, they take their places in the frame.
-    pub contact_reach: bool,
+    /// Its contact frame (frontline.rs).
+    pub contact: ContactState,
     /// Ticks this regiment has been in a real melee (engaged, with at
     /// least the count gate's share of its men fighting once); 0 when
     /// not. Men out of sight of an enemy join the fight after their own
@@ -179,31 +318,8 @@ pub struct GroupData {
     /// for a tick, NaN otherwise. Under the friction contact a joiner behind
     /// it walks straight ahead up to it (sim/soldier/motion.rs `join_goal`).
     pub fight_line: f32,
-    /// In the charge phase: attack order, inside charge range of the
-    /// target, not yet in contact, and running at it (frontline.rs).
-    /// Drives the charge pace, the sprint pose and the charge cries.
-    pub charging: bool,
-    /// The crash of a charge (frontline.rs): from the moment a charging
-    /// regiment engages until the enemy has stopped its block. The frame
-    /// keeps moving, the charge pace stays, the melee clock waits.
-    pub crashing: bool,
-    pub crash_ticks: u16,
-    /// The centroid's forward speed, smoothed (m/s): the crash ends when
-    /// it dies (the enemy has stopped the block).
-    pub adv_speed: f32,
-    /// The centroid's speed toward its attack target, smoothed (m/s): a
-    /// charge runs only while the regiment closes on its target.
-    pub approach_speed: f32,
-    /// The attack target the regiment's last charge ended on: it starts no
-    /// new charge at it while a friend stands between (frontline.rs
-    /// `no_second_charge`). None once its order names another target or none.
-    pub charge_spent_on: Option<u32>,
-    /// Log only: a charge start was refused last tick by the no second
-    /// charge rule alone, so its log line is written once a refusal.
-    pub charge_refused: bool,
-    /// Ticks the crash may last at most: the block's depth over the
-    /// charge pace, the time its rear needs to arrive.
-    pub crash_cap: u16,
+    /// Its charge and crash (frontline.rs).
+    pub charge: ChargeState,
     /// The attack target the frontline pass saw last tick, to notice a
     /// new one.
     pub seen_target: Option<u32>,
@@ -264,43 +380,16 @@ pub struct GroupData {
     /// order is a charge like any infantry's, the skirmish run is off,
     /// and it engages at ease as infantry does.
     pub melee: bool,
-    /// Skirmish mode (on by default for missile troops): the regiment
-    /// runs from an enemy block on it or coming for it, a bow's range
-    /// away, and shoots again (sim/job.rs `skirmish_reactions`).
-    pub skirmish: bool,
-    /// Running from an enemy (the skirmish reaction, sim/job.rs
-    /// `skirmish_reactions`): the regiment's Move order is the run's,
-    /// and its own order waits in `skirmish_saved`.
-    pub skirmishing: bool,
-    /// The run's own Move order, so an order anyone else writes during
-    /// the run is noticed and parked.
-    pub skirmish_to: Option<Vec2>,
-    /// The order the run parked, handed back when the run ends.
-    pub skirmish_saved: Option<Order>,
-    /// The enemy block in the regiment's path that it stands and shoots
-    /// at instead of walking into (the skirmish trigger's third case;
-    /// with skirmish off, the attack order's close-in march alone).
-    pub skirmish_hold: Option<u32>,
+    /// Its skirmish mode and run (archers; sim/job.rs).
+    pub skirmish: SkirmishState,
     /// Arrows left across the regiment (summed per tick, HUD ammo bar).
     pub ammo_left: u32,
     /// The regiment has a live fire solution this tick (archers:
     /// target in range, not marching, not in melee, arrows left) —
     /// drives the unit card's firing indicator, M2TW-style.
     pub firing: bool,
-    /// An archer regiment under an attack order standing off its target:
-    /// in range, halted, volleying. Kept by sim/job.rs: entered where the
-    /// order found the target in range or where the march arrived at the
-    /// firing place, left when the target is out of range.
-    pub standoff: bool,
-    /// The attack target the stand-off was judged for; a new target is
-    /// judged afresh.
-    pub standoff_target: Option<u32>,
-    /// Where an archer regiment's attack order marches it: the frame
-    /// centre from which its front rank stands the close-in distance
-    /// short of the target's near edge (sim/job.rs `firing_place`). The
-    /// march's goal in place of the target's centre, so no man's slot
-    /// lies in the enemy. None without a bows-out attack order.
-    pub fire_place: Option<Vec2>,
+    /// Its stand-off under an attack order (archers; sim/job.rs).
+    pub standoff: StandoffState,
     /// How far the regiment's foremost living man stands ahead of its
     /// centre along its facing (metres; frontline.rs). A column strung
     /// out on the march is seen by its head, not its middle.
@@ -309,22 +398,8 @@ pub struct GroupData {
     /// regiment moves. The centroid's own motion is not that: it jumps
     /// whenever men fall, and a shrinking block's jumps read as speed.
     pub vel: Vec2,
-    /// The regiment is coming onto a lane and its men take their places
-    /// there as they arrive (formation.rs `fill_lane_slots`).
-    pub lane_fill: Option<LaneFill>,
-    /// Its order's point, living men and files when every living man of
-    /// its block on a lane last stood on his place: while they stay the
-    /// same, each man keeps his place (formation.rs `fill_lane_slots`).
-    pub lane_settled: Option<(Vec2, usize, u32)>,
-    /// Its block stands, or is ordered to stand, in a lane's rows (the
-    /// wall's walk): in normal order its places are then the lane's pitch
-    /// apart (`formation::pitch_of`). Set by a lane order and kept in
-    /// step with its order and anchor by `formation::fill_lane_slots`.
-    pub lane: bool,
-    /// Its spots on the wall's walk, laid by its order there (orders.rs
-    /// `take_spots`): the places its men stand in while its block is the
-    /// lane's and faces out (`formation::walk_of`). None off the walk.
-    pub walk: Option<crate::formation::WalkSpots>,
+    /// Its places on a lane (formation.rs).
+    pub lane: LaneState,
     /// The living men past the waypoint its route's frame waits at, as
     /// (waypoint, men past, living men), counted from the tick's start
     /// positions (frontline.rs). The frame moves on once their share
@@ -348,6 +423,85 @@ impl GroupData {
     /// The player commands it: it is his team's and no tower's garrison.
     pub fn commanded(&self) -> bool {
         self.team == PLAYER_TEAM && self.garrison.is_none()
+    }
+
+    /// It stands where it is though it has an order: an archer regiment
+    /// standing off its target or holding at a block in its path, or a
+    /// regiment holding its contact frame.
+    #[inline]
+    pub fn stands_with_order(&self) -> bool {
+        self.standoff.active || self.skirmish.hold.is_some() || self.contact.active
+    }
+
+    /// The order it marches on: none while it stands with its order.
+    #[inline]
+    pub fn march_order(&self) -> Option<Order> {
+        if self.stands_with_order() { None } else { self.order }
+    }
+
+    /// It breaks on morale tick `tick`: it has no order and no mode of a
+    /// steady regiment, and nothing parked that could hand it an order
+    /// while it runs.
+    pub fn on_break(&mut self, tick: u32) {
+        self.state = RegState::Routing { since: tick };
+        self.break_ticks = 0;
+        self.order = None;
+        self.auto_order = false;
+        self.retarget = false;
+        self.skirmish.clear();
+        self.standoff.clear();
+        self.contact.clear();
+        self.charge.active = false;
+        self.charge.crashing = false;
+        self.charge.crash_ticks = 0;
+        self.charge.spent_on = None;
+        self.charge.refused = false;
+        self.lane.clear();
+    }
+
+    /// It rallies where its rout ended: no order, its ranks dressed there
+    /// facing back the way it fled from.
+    pub fn on_rally(&mut self) {
+        self.state = RegState::Steady;
+        self.order = None;
+        self.auto_order = false;
+        self.anchor = self.centroid;
+        self.facing = if self.team == 0 { 0.0 } else { std::f32::consts::PI };
+        self.reform = true;
+    }
+
+    /// It halts where its block stands: its order dropped, and with it
+    /// the stand-off, the skirmish run and the order the run parked.
+    pub fn halt(&mut self) {
+        self.anchor = self.centroid;
+        self.order = None;
+        self.auto_order = false;
+        self.retarget = false;
+        self.contact.clear();
+        self.charge.active = false;
+        self.charge.refused = false;
+        self.lane.fill = None;
+        self.standoff.clear();
+        self.skirmish.clear();
+    }
+
+    /// Nobody in the regiment lives: every live combat, march and lane
+    /// state goes down so logs, snapshots and routes hold nothing stale.
+    pub fn on_wipeout(&mut self) {
+        self.engaged = false;
+        self.engage_hold = 0;
+        self.melee_ticks = 0;
+        self.fight_point = None;
+        self.fight_line = f32::NAN;
+        self.order = None;
+        self.auto_order = false;
+        self.retarget = false;
+        self.firing = false;
+        self.contact.clear();
+        self.charge = ChargeState::default();
+        self.skirmish.clear();
+        self.standoff.clear();
+        self.lane.clear();
     }
 
     pub fn new(team: u8, kind: u8, anchor: Vec2, count: usize) -> Self {
@@ -379,22 +533,14 @@ impl GroupData {
             radius: 0.0,
             centroid: anchor,
             floor: 0.0,
+            over: 0.0,
             engaged: false,
             engage_hold: 0,
-            contact: false,
-            contact_lateral: 0.0,
-            contact_reach: false,
+            contact: ContactState::default(),
             melee_ticks: 0,
             fight_point: None,
             fight_line: f32::NAN,
-            charging: false,
-            crashing: false,
-            crash_ticks: 0,
-            adv_speed: 0.0,
-            approach_speed: 0.0,
-            charge_spent_on: None,
-            charge_refused: false,
-            crash_cap: 0,
+            charge: ChargeState::default(),
             seen_target: None,
             retarget: false,
             enemy_near: false,
@@ -412,26 +558,16 @@ impl GroupData {
             slots_dealt: 0,
             fire_at_will: true,
             melee: false,
-            skirmish: kind == crate::unit_types::KIND_ARCHER,
-            skirmishing: false,
-            skirmish_to: None,
-            skirmish_saved: None,
-            skirmish_hold: None,
-            ammo_left: if kind == crate::unit_types::KIND_ARCHER {
-                count as u32 * crate::unit_types::missile::AMMO as u32
-            } else {
-                0
+            skirmish: SkirmishState {
+                mode: crate::unit_types::missile_of(kind).is_some_and(|m| m.skirmish_default),
+                ..Default::default()
             },
+            ammo_left: crate::unit_types::missile_of(kind).map_or(0, |m| count as u32 * m.ammo as u32),
             firing: false,
-            standoff: false,
-            standoff_target: None,
-            fire_place: None,
+            standoff: StandoffState::default(),
             lead: 0.0,
             vel: Vec2::ZERO,
-            lane_fill: None,
-            lane_settled: None,
-            lane: false,
-            walk: None,
+            lane: LaneState::default(),
             frame_past: None,
             garrison: None,
         }
@@ -442,15 +578,13 @@ impl GroupData {
 /// target lays its front rank on the enemy's outline where the line to the
 /// target crosses it (`Groups::front_on_outline`), so it stands behind the
 /// friend instead of walking into the friend's ranks toward the target's
-/// centre. On by default under the friction contact and off without it
-/// (sim/soldier/body.rs `friction_contact`); FL_ATTACK_FRONT=3 turns it on and
-/// any other value turns it off under either contact. Off, every attacker
-/// goes for the target's centre.
+/// centre. On by default; FL_ATTACK_FRONT set to anything but 3 turns it
+/// off, and every attacker then goes for the target's centre.
 pub(crate) fn attack_front() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| match std::env::var("FL_ATTACK_FRONT") {
         Ok(v) => v == "3",
-        Err(_) => crate::sim::soldier::friction_contact(),
+        Err(_) => true,
     })
 }
 
@@ -481,8 +615,8 @@ impl Groups {
                     let [a, b] = hold.mouths;
                     return Some(if a.distance_squared(gd.centroid) <= b.distance_squared(gd.centroid) { a } else { b });
                 }
-                match gd.fire_place {
-                    Some(p) if gd.standoff_target == Some(t) => Some(p),
+                match gd.standoff.fire_place {
+                    Some(p) if gd.standoff.target == Some(t) => Some(p),
                     // With a friend between, on the enemy's outline where
                     // the line to the target crosses it. A regiment in its
                     // charge or its crash goes for the target itself, as a
@@ -492,7 +626,7 @@ impl Groups {
                     // over, and under the friction contact its soldiers do
                     // not step back to them (sim/soldier/passing.rs `hold_the_frame`).
                     _ if attack_front() => {
-                        if gd.charging || gd.crashing {
+                        if gd.charge.active || gd.charge.crashing {
                             Some(td.centroid)
                         } else {
                             Some(self.front_on_outline(g, t as usize).map_or(td.centroid, |(goal, _)| goal))
@@ -515,7 +649,7 @@ impl Groups {
         let gd = &self.list[g];
         let Some(Order::Attack(t)) = gd.order else { return None };
         let td = &self.list[t as usize];
-        if td.count == 0 || td.garrison.is_some() || (gd.fire_place.is_some() && gd.standoff_target == Some(t)) {
+        if td.count == 0 || td.garrison.is_some() || (gd.standoff.fire_place.is_some() && gd.standoff.target == Some(t)) {
             return None;
         }
         Some(td.floor)
@@ -537,7 +671,10 @@ impl Groups {
     /// way. "Between": the friend's centroid lies in the corridor from
     /// `g`'s centroid to `t`'s, ahead of `g`'s centroid and short of `t`'s,
     /// no further to the side of the line than half `g`'s block width
-    /// across it (`sim::route::half_width`). The contact point is where the
+    /// across it (`sim::route::half_width`), and the friend stands on
+    /// `g`'s level (`GroupData::over`): a regiment on the wall's walk is
+    /// not between two on the ground below it, nor an enemy up there in
+    /// the corridor of an attack on the ground. The contact point is where the
     /// line from `g`'s centroid to `t`'s centroid first crosses the outline
     /// of the nearest enemy regiment on the way (`t`, or a living enemy
     /// whose centroid lies in the same corridor; nearest = the smallest
@@ -561,18 +698,23 @@ impl Groups {
         let d = (td.centroid - a) / len;
         let across = Vec2::new(-d.y, d.x);
         let half = crate::sim::route::half_width(gd, d);
-        let in_corridor = |c: Vec2| {
+        let half_g = crate::unit_types::half_height(gd.kind as usize);
+        let in_corridor = |hd: &GroupData| {
+            let c = hd.centroid;
             let s = (c - a).dot(d);
-            s > 0.0 && s < len && (c - a).dot(across).abs() < half
+            s > 0.0
+                && s < len
+                && (c - a).dot(across).abs() < half
+                && !crate::sim::soldier::levels_apart(hd.over - gd.over, half_g, crate::unit_types::half_height(hd.kind as usize))
         };
         let friend = self
             .list
             .iter()
             .enumerate()
-            .any(|(f, fd)| f != g && fd.team == gd.team && fd.count > 0 && in_corridor(fd.centroid));
+            .any(|(f, fd)| f != g && fd.team == gd.team && fd.count > 0 && in_corridor(fd));
         let mut edge = outline_entry(td, a, d);
         for (h, hd) in self.list.iter().enumerate() {
-            if h != t && hd.team != gd.team && hd.count > 0 && in_corridor(hd.centroid) {
+            if h != t && hd.team != gd.team && hd.count > 0 && in_corridor(hd) {
                 edge = edge.min(outline_entry(hd, a, d));
             }
         }
@@ -643,8 +785,13 @@ struct LinePlacement {
 /// RMB press/drag state for order issuing.
 #[derive(Resource, Default)]
 struct OrderDrag {
-    /// Ground point at RMB press (None = no press in flight).
+    /// The point of the RMB press in plan (None = no press in flight):
+    /// where the cursor's ray met the map, stone included.
     start: Option<Vec2>,
+    /// That point with its height (`selection::cursor_hit`), None where
+    /// the ray met no map: what tells a press on the walk from one on the
+    /// ground at the wall's foot.
+    start_hit: Option<Vec3>,
     cur: Vec2,
     /// Travel exceeded ORDER_DRAG_MIN: this is a formation drag.
     active: bool,
@@ -715,8 +862,7 @@ pub fn order_regiments(groups: &mut Groups, selected: &[usize], target: Vec2) {
         let dest = target + (group.centroid - centroid);
         group.order = Some(Order::Move(dest));
         group.auto_order = false;
-        group.lane_fill = None;
-        group.lane = false;
+        group.lane.clear();
         // March facing the way we're going: the front rank leads.
         let dir = dest - group.centroid;
         if group.shape == FormShape::Rect && dir.length() > 1.0 {
@@ -791,11 +937,11 @@ pub fn attack_regiments(groups: &mut Groups, selected: &[usize], target: u32) {
         }
         group.order = Some(Order::Attack(target));
         group.auto_order = false;
-        group.lane_fill = None;
+        group.lane.fill = None;
         // An archer regiment with its bows turns and dresses only when it
         // has to march (sim/job.rs): in range it shoots where it stands.
         // With swords out its order is a charge like any other.
-        if group.kind == crate::unit_types::KIND_ARCHER && !group.melee {
+        if crate::unit_types::has_missile(group.kind) && !group.melee {
             continue;
         }
         let dir = target_c - group.centroid;
@@ -806,8 +952,10 @@ pub fn attack_regiments(groups: &mut Groups, selected: &[usize], target: u32) {
     }
 }
 
-fn enemy_regiment_at(groups: &Groups, p: Vec2) -> Option<u32> {
-    crate::selection::regiment_at(groups, p, true)
+/// The enemy regiment a press that met the map at `hit` means
+/// (`selection::regiment_at_hit`).
+fn enemy_regiment_at(groups: &Groups, terrain: &Terrain, hit: Vec3) -> Option<u32> {
+    crate::selection::regiment_at_hit(groups, terrain, hit, true)
 }
 
 /// Lay `selected` regiments out along the ground line a -> b: the drawn
@@ -949,9 +1097,9 @@ pub fn line_place(gd: &mut GroupData, anchor: Vec2, facing: f32, files: u32) {
     gd.order = Some(Order::Move(anchor));
     gd.auto_order = false;
     gd.reform = true;
-    // A new order ends a fill of the lane; the lane order starts its own
-    // after this.
-    gd.lane_fill = None;
+    // A plain line order leaves the walk; a lane order sets its own lane
+    // fields right after this (`apply_line_order`).
+    gd.lane.clear();
 }
 
 /// One line of the order log: every order the player gives, with the
@@ -1104,7 +1252,10 @@ enum Take {
 /// them. None for a regiment with no spots or spots laid at another
 /// spacing.
 fn kept_spots(gd: &GroupData, taken: &SpotsTaken, c: f32) -> Option<Placed> {
-    let w = gd.walk.as_ref()?;
+    if !gd.lane.active {
+        return None;
+    }
+    let w = gd.lane.walk.as_ref()?;
     if w.spacing != gd.chosen_spacing() || w.offs.is_empty() {
         return None;
     }
@@ -1357,19 +1508,25 @@ impl SpotsTaken {
 fn walk_taken(groups: &Groups, lane: &Lane, team: u8, skip: &[usize]) -> Vec<Vec2> {
     let mut out = Vec::new();
     for (g, gd) in groups.list.iter().enumerate() {
-        if gd.team != team || gd.count == 0 || skip.contains(&g) || gd.shape != FormShape::Rect || gd.garrison.is_some() {
+        if gd.team != team
+            || gd.count == 0
+            || gd.state.is_broken()
+            || skip.contains(&g)
+            || gd.shape != FormShape::Rect
+            || gd.garrison.is_some()
+        {
             continue;
         }
         let at = match gd.order {
             Some(Order::Move(p)) => p,
-            Some(Order::Attack(_)) if gd.lane && lane.contains(gd.centroid) => gd.anchor,
+            Some(Order::Attack(_)) if gd.lane.active && lane.contains(gd.centroid) => gd.anchor,
             Some(Order::Attack(_)) => continue,
             None => gd.anchor,
         };
         if !lane.contains(at) {
             continue;
         }
-        if let Some(w) = gd.walk.as_ref().filter(|w| w.spacing == gd.chosen_spacing()) {
+        if let Some(w) = gd.lane.walk.as_ref().filter(|w| w.spacing == gd.chosen_spacing()) {
             out.extend(w.offs.iter().map(|&o| w.at + o));
             continue;
         }
@@ -1390,12 +1547,12 @@ fn apply_line_order(groups: &mut Groups, layout: Vec<LinePlacement>, a: Vec2, b:
     for p in layout {
         let gd = &mut groups.list[p.g];
         line_place(gd, p.anchor, p.facing, p.files);
-        gd.lane = p.lane;
-        gd.walk = p.walk;
+        gd.lane.active = p.lane;
+        gd.lane.walk = p.walk;
         // Coming onto the lane from off it: the men take their places as
         // they arrive. Already on it, they keep their order as any
         // reform does.
-        gd.lane_fill = (p.lane && (gd.centroid.y - p.anchor.y).abs() > 3.0).then_some(LaneFill::Fresh);
+        gd.lane.fill = (p.lane && (gd.centroid.y - p.anchor.y).abs() > 3.0).then_some(LaneFill::Fresh);
     }
     info!(
         "{} order: {n} regiments across {:.0} m, facing {facing:.2} rad",
@@ -1427,7 +1584,7 @@ pub fn line_order(groups: &mut Groups, terrain: &Terrain, selected: &[usize], a:
 /// The player's (team 0) deployment strip: their side of the no-man's
 /// land, inside the same margins the spawner keeps. Returned as
 /// (min, max) corners in ground coordinates.
-fn deploy_zone(terrain: &Terrain) -> (Vec2, Vec2) {
+fn deploy_zone(terrain: &Terrain, open_sides: bool) -> (Vec2, Vec2) {
     let (centre, gap) = crate::regiments::army_lines(terrain.kind);
     let (mut lo, mut hi) = deploy_zone_for(terrain, gap);
     hi.y += centre;
@@ -1438,7 +1595,7 @@ fn deploy_zone(terrain: &Terrain) -> (Vec2, Vec2) {
     }
     // A setup with open sides (the demo battle) deploys out to the map's
     // sides, so a line can close the corridors past its ends.
-    if crate::battle_setup::from_env().is_some_and(|s| s.open_sides) {
+    if open_sides {
         lo.x = terrain.min().x + crate::battle_setup::OPEN_SIDE_MARGIN;
         hi.x = terrain.max().x - crate::battle_setup::OPEN_SIDE_MARGIN;
     }
@@ -1461,8 +1618,8 @@ pub(crate) fn deploy_zone_for(terrain: &Terrain, army_gap: f32) -> (Vec2, Vec2) 
 /// `anchor`: inside the deployment zone, and on a map with blocked
 /// ground, wholly on open ground (the nearest such spot within 300 m,
 /// else the zone clamp alone).
-fn clamp_anchor(anchor: Vec2, he: Vec2, terrain: &Terrain, nav: Option<&crate::nav::NavGrid>) -> Vec2 {
-    let (lo, hi) = deploy_zone(terrain);
+fn clamp_anchor(anchor: Vec2, he: Vec2, terrain: &Terrain, nav: Option<&crate::nav::NavGrid>, open_sides: bool) -> Vec2 {
+    let (lo, hi) = deploy_zone(terrain, open_sides);
     let axis = |v: f32, lo: f32, hi: f32| {
         if lo > hi { (lo + hi) * 0.5 } else { v.clamp(lo, hi) }
     };
@@ -1489,6 +1646,7 @@ fn clamp_layout_to_zone(
     layout: &mut [LinePlacement],
     terrain: &Terrain,
     nav: Option<&crate::nav::NavGrid>,
+    open_sides: bool,
 ) {
     for p in layout {
         let gd = &groups.list[p.g];
@@ -1497,7 +1655,7 @@ fn clamp_layout_to_zone(
             // (`lane_layout`), which the route grid's coarse cells do not
             // see: only the zone can move it, and moved it is a block on
             // the ground.
-            let (lo, hi) = deploy_zone(terrain);
+            let (lo, hi) = deploy_zone(terrain, open_sides);
             if p.walk.as_ref().is_none_or(|w| w.offs.iter().all(|&o| {
                 let q = w.at + o;
                 q.x >= lo.x && q.x <= hi.x && q.y >= lo.y && q.y <= hi.y
@@ -1508,7 +1666,7 @@ fn clamp_layout_to_zone(
             p.walk = None;
         }
         let he = crate::formation::block_half_extents(gd, p.files, p.facing, false);
-        p.anchor = clamp_anchor(p.anchor, he, terrain, nav);
+        p.anchor = clamp_anchor(p.anchor, he, terrain, nav, open_sides);
     }
 }
 
@@ -1529,8 +1687,8 @@ fn deploy_place_line(
         gd.shape = FormShape::Rect;
         gd.order = None;
         gd.auto_order = false;
-        gd.lane = p.lane;
-        gd.walk = p.walk;
+        gd.lane.active = p.lane;
+        gd.lane.walk = p.walk;
         crate::formation::snap_to_slots(units, terrain, p.g as u32, gd);
     }
     info!("deployment: placed {n} regiments");
@@ -1547,6 +1705,7 @@ fn deploy_move(
     nav: Option<&crate::nav::NavGrid>,
     picked: &[usize],
     target: Vec2,
+    open_sides: bool,
 ) {
     if picked.is_empty() {
         return;
@@ -1556,10 +1715,10 @@ fn deploy_move(
     for &g in picked {
         let gd = &mut groups.list[g];
         let he = crate::formation::block_half_extents(gd, gd.files, gd.facing, false);
-        gd.anchor = clamp_anchor(target + (gd.centroid - centroid), he, terrain, nav);
+        gd.anchor = clamp_anchor(target + (gd.centroid - centroid), he, terrain, nav, open_sides);
         gd.order = None;
         gd.auto_order = false;
-        gd.lane = false;
+        gd.lane.clear();
         crate::formation::snap_to_slots(units, terrain, g as u32, gd);
     }
     info!("deployment: moved {} regiments", picked.len());
@@ -1567,8 +1726,8 @@ fn deploy_move(
 
 /// The deployment zone, drawn as terrain-following gizmo lines: gold
 /// boundary toward the enemy, dimmer side and back edges.
-fn draw_deploy_zone(terrain: Res<Terrain>, mut gizmos: Gizmos) {
-    let (lo, hi) = deploy_zone(&terrain);
+fn draw_deploy_zone(terrain: Res<Terrain>, deploy: Res<crate::game_state::Deployment>, mut gizmos: Gizmos) {
+    let (lo, hi) = deploy_zone(&terrain, deploy.open_sides);
     let gold = Color::srgba(0.95, 0.80, 0.30, 0.9);
     let dim = Color::srgba(0.95, 0.80, 0.30, 0.35);
     let lift = |q: Vec2| Vec3::new(q.x, terrain.height_at(q.x, q.y) + 0.5, q.y);
@@ -1611,6 +1770,7 @@ fn issue_order(
 ) {
     if selection.count_units == 0 {
         drag.start = None;
+        drag.start_hit = None;
         drag.active = false;
         drag.layout.clear();
         return;
@@ -1634,19 +1794,34 @@ fn issue_order(
     if buttons.just_pressed(MouseButton::Right)
         && !crate::unit_cards::pointer_over_ui(ui.iter())
     {
-        // A press on a tower's roof or face, read from the models' stone
-        // the ray meets, gives no order: the towers are their garrisons'
-        // (garrison.rs).
-        let on_tower = crate::selection::cursor_hit(window, camera, cam_tf, &terrain).is_some_and(|h| tower_pick(&terrain, h).is_some());
-        drag.start = if on_tower { None } else { ground };
+        // The press is where the ray meets the map, the models' stone
+        // included: a press on the walk seen from the side is on the walk,
+        // not on the ground behind the wall. A press on a tower's roof or
+        // face gives no order, the towers being their garrisons'
+        // (garrison.rs), unless an enemy garrison holds it: that one is
+        // attacked.
+        let hit = crate::selection::cursor_hit(window, camera, cam_tf, &terrain);
+        let on_tower = hit.is_some_and(|h| tower_pick(&terrain, h).is_some());
+        let enemy = if deploy.active { None } else { hit.and_then(|h| enemy_regiment_at(&groups, &terrain, h)) };
+        (drag.start, drag.start_hit) = if on_tower && enemy.is_none() { (None, None) } else { (hit.map(|h| h.xz()).or(ground), hit) };
         drag.active = false;
         drag.layout.clear();
     }
+    // A drag that began on the walk follows the walk's stone; any other
+    // follows the ground, so a line drawn on the ground does not jump
+    // onto a roof the cursor passes over.
+    let cur = if drag.start.is_some_and(|start| lane_at(&terrain, start).is_some()) {
+        crate::selection::cursor_hit(window, camera, cam_tf, &terrain).map(|h| h.xz()).or(ground)
+    } else {
+        ground
+    };
     if buttons.pressed(MouseButton::Right)
-        && let (Some(start), Some(cur)) = (drag.start, ground)
+        && let (Some(start), Some(cur)) = (drag.start, cur)
     {
         drag.cur = cur;
-        if !drag.active && start.distance(cur) >= ORDER_DRAG_MIN {
+        // A press on a tower is its garrison's: no line is drawn from it.
+        let on_tower = drag.start_hit.is_some_and(|h| tower_pick(&terrain, h).is_some());
+        if !drag.active && !on_tower && start.distance(cur) >= ORDER_DRAG_MIN {
             drag.active = true;
         }
         if drag.active {
@@ -1665,7 +1840,7 @@ fn issue_order(
             let tight = keys.pressed(KeyCode::ControlLeft) || keys.pressed(KeyCode::ControlRight);
             drag.layout = line_layout(&groups, &terrain, &selected, start, cur, face_hint, tight);
             if deploy.active {
-                clamp_layout_to_zone(&groups, &mut drag.layout, &terrain, routes.grid());
+                clamp_layout_to_zone(&groups, &mut drag.layout, &terrain, routes.grid(), deploy.open_sides);
             }
         }
     }
@@ -1673,12 +1848,14 @@ fn issue_order(
         return;
     }
     let Some(start) = drag.start.take() else { return };
+    // The press with its height: the map's own where the ray gave none.
+    let start_hit = drag.start_hit.take().unwrap_or_else(|| Vec3::new(start.x, terrain.height_at(start.x, start.y), start.y));
     let t = time.elapsed_secs();
 
     if drag.active {
         drag_release(&mut groups, &mut units, &terrain, &mut drag, &selected, deploy.active, start, &mut cues, t);
     } else {
-        click_release(&mut groups, &mut units, &terrain, &routes, &selection, &selected, deploy.active, start, &mut cues, t);
+        click_release(&mut groups, &mut units, &terrain, &routes, &selection, &selected, &deploy, start_hit, &mut cues, t);
     }
     drag.active = false;
     drag.layout.clear();
@@ -1731,8 +1908,9 @@ fn drag_release(
     }
 }
 
-/// A click let go: a placement while deploying, an attack on the enemy
-/// regiment under it, or a move.
+/// A click let go at `hit`, where the press met the map: a placement
+/// while deploying, an attack on the enemy regiment there on the hit's
+/// level (`enemy_regiment_at`), or a move.
 #[allow(clippy::too_many_arguments)]
 #[inline]
 fn click_release(
@@ -1742,19 +1920,20 @@ fn click_release(
     routes: &crate::sim::route::Routes,
     selection: &Selection,
     selected: &[usize],
-    deploy_active: bool,
-    start: Vec2,
+    deploy: &crate::game_state::Deployment,
+    hit: Vec3,
     cues: &mut MessageWriter<crate::audio::UiCue>,
     t: f32,
 ) {
-    if deploy_active {
+    let start = hit.xz();
+    if deploy.active {
         // No attack targets while deploying: every click is a placement,
         // on a lane the lane's places about the click, as in battle
         // (`click_order`).
         let picked: Vec<usize> = selection.picked_controllable(groups).collect();
         if lane_at(terrain, start).is_some() {
             let mut layout = line_layout(groups, terrain, &picked, start, start, Vec2::ZERO, false);
-            clamp_layout_to_zone(groups, &mut layout, terrain, routes.grid());
+            clamp_layout_to_zone(groups, &mut layout, terrain, routes.grid(), deploy.open_sides);
             if layout.is_empty() {
                 let why = no_room_why(groups, terrain, &picked, start, start);
                 log_no_room(t, &picked, &format!("deployment click at ({:.1}, {:.1})", start.x, start.y), &why);
@@ -1762,10 +1941,10 @@ fn click_release(
             }
             deploy_place_line(groups, units, terrain, layout);
         } else {
-            deploy_move(groups, units, terrain, routes.grid(), &picked, start);
+            deploy_move(groups, units, terrain, routes.grid(), &picked, start, deploy.open_sides);
         }
         cues.write(crate::audio::UiCue::Deploy);
-    } else if let Some(e) = enemy_regiment_at(groups, start) {
+    } else if let Some(e) = enemy_regiment_at(groups, terrain, hit) {
         attack_regiments(groups, selected, e);
         cues.write(crate::audio::UiCue::Attack);
         info!(
@@ -1906,9 +2085,7 @@ fn halt_key(
 /// Halt one regiment: its order dropped, its anchor where its block
 /// stands. Shared by `halt_selected` and a setup file's `halt` order.
 pub fn halt_regiment(gd: &mut GroupData) {
-    gd.anchor = gd.centroid;
-    gd.order = None;
-    gd.lane_fill = None;
+    gd.halt();
 }
 
 /// Shared by the Backspace hotkey and the Halt button (unit_cards.rs);
@@ -2086,12 +2263,12 @@ mod tests {
         // has room for the drag's files too.
         for (g, grid) in [(0, (87, 5)), (1, (109, 4))] {
             let gd = &groups.list[g];
-            assert!(gd.lane, "regiment {g} is a lane's");
+            assert!(gd.lane.active, "regiment {g} is a lane's");
             assert_eq!((gd.files, crate::formation::grid(gd).1), grid, "regiment {g}");
         }
         assert!(!lane_order(&mut groups, &lane, 2, 0.0, 8.0));
         let third = &groups.list[2];
-        assert!(third.order.is_none() && !third.lane && third.lane_fill.is_none());
+        assert!(third.order.is_none() && !third.lane.active && third.lane.fill.is_none());
         // A click does the same, and is no march to the point on the wall.
         let terrain = crate::terrain::build_terrain(crate::terrain::MapKind::WallDebug);
         assert!(!click_order(&mut groups, &terrain, &[2], Vec2::new(0.0, crate::town_layout::WALL_Z)));
@@ -2224,11 +2401,11 @@ mod tests {
             }
             let (a, b) = (Vec2::new(-60.0, z + 1.0), Vec2::new(-60.0 + len, z - 1.0));
             let mut layout = line_layout(&groups, &terrain, &[0], a, b, Vec2::ZERO, false);
-            clamp_layout_to_zone(&groups, &mut layout, &terrain, nav.as_ref());
+            clamp_layout_to_zone(&groups, &mut layout, &terrain, nav.as_ref(), false);
             assert!(layout.len() == 1 && layout[0].lane, "a {len} m drag is a lane's");
             deploy_place_line(&mut groups, &mut units, &terrain, layout);
             let gd = &groups.list[0];
-            assert!(gd.lane);
+            assert!(gd.lane.active);
             assert_eq!(crate::formation::grid(gd).1, ranks, "ranks for a {len} m drag");
             for i in 0..units.len() {
                 let p = units.pos[i];
@@ -2267,12 +2444,12 @@ mod tests {
             apply_line_order(groups, layout, a, b);
             return placed;
         }
-        clamp_layout_to_zone(groups, &mut layout, terrain, None);
+        clamp_layout_to_zone(groups, &mut layout, terrain, None, false);
         let placed = !layout.is_empty();
         for p in layout {
             let gd = &mut groups.list[p.g];
-            (gd.anchor, gd.centroid, gd.facing, gd.files, gd.order, gd.lane) = (p.anchor, p.anchor, p.facing, p.files, None, p.lane);
-            gd.walk = p.walk;
+            (gd.anchor, gd.centroid, gd.facing, gd.files, gd.order, gd.lane.active) = (p.anchor, p.anchor, p.facing, p.files, None, p.lane);
+            gd.lane.walk = p.walk;
         }
         placed
     }
@@ -2293,7 +2470,7 @@ mod tests {
 
     /// Regiment `gd`'s spots on the walk, as world points.
     fn spots_of(gd: &GroupData) -> Vec<Vec2> {
-        gd.walk.as_ref().expect("spots on the walk").points().collect()
+        gd.lane.walk.as_ref().expect("spots on the walk").points().collect()
     }
 
     /// Whether no two of `spots` stand nearer than two men's bodies.
@@ -2331,7 +2508,7 @@ mod tests {
         assert!(lane_order(groups, lane, 0, x(a), x(a + 84.0 * pitch + 0.01)));
         let gd = &groups.list[0];
         assert_eq!((gd.files, crate::formation::grid(gd).1), (184, 3));
-        gd.walk.as_ref().expect("spots").stretch()
+        gd.lane.walk.as_ref().expect("spots").stretch()
     }
 
     /// The drags (from, to) and clicks (from == to) a test gives a second
@@ -2427,7 +2604,7 @@ mod tests {
         let free: usize = notes[0].split(" men and the walk ").nth(1).and_then(|r| r.split(' ').next()).and_then(|v| v.parse().ok()).expect(&notes[0]);
         assert!(notes[0].starts_with("g2 has 500 men") && free < 500, "{}", notes[0]);
         assert!(!lane_order(&mut groups, &lane, 2, p.x, p.x + 30.0));
-        assert!(groups.list[2].order.is_none() && groups.list[2].walk.is_none());
+        assert!(groups.list[2].order.is_none() && groups.list[2].lane.walk.is_none());
     }
 
     /// The drags of 500 archers onto an empty walk this test gives, and
@@ -2471,8 +2648,8 @@ mod tests {
         let on = thin_first(&mut groups, &lane);
         assert!(lane_order(&mut groups, &lane, 1, x(0.5 * (on.0 + on.1)), x(0.5 * (on.0 + on.1))));
         for g in [0, 1] {
-            let (spots, at) = (spots_of(&groups.list[g]), groups.list[g].walk.as_ref().expect("spots").at);
-            let (lo, hi) = groups.list[g].walk.as_ref().expect("spots").stretch();
+            let (spots, at) = (spots_of(&groups.list[g]), groups.list[g].lane.walk.as_ref().expect("spots").at);
+            let (lo, hi) = groups.list[g].lane.walk.as_ref().expect("spots").stretch();
             for c in [at.x, x(lo + 1.0), x(hi - 1.0)] {
                 assert!(lane_order(&mut groups, &lane, g, c, c));
                 assert_eq!(spots_of(&groups.list[g]), spots, "unit {g} clicked at {c}");
@@ -2503,7 +2680,7 @@ mod tests {
                 let g = next(sizes.len() as u32) as usize;
                 let a = ul.along.0 + (ul.along.1 - ul.along.0) * next(1000) as f32 / 1000.0;
                 let b = if next(2) == 0 { a } else { (a + next(160) as f32 - 80.0).clamp(ul.along.0, ul.along.1) };
-                let others: Vec<(usize, Vec<Vec2>)> = (0..sizes.len()).filter(|&h| h != g && groups.list[h].walk.is_some()).map(|h| (h, spots_of(&groups.list[h]))).collect();
+                let others: Vec<(usize, Vec<Vec2>)> = (0..sizes.len()).filter(|&h| h != g && groups.list[h].lane.walk.is_some()).map(|h| (h, spots_of(&groups.list[h]))).collect();
                 let held: usize = others.iter().map(|o| o.1.len()).sum();
                 let mut notes = Vec::new();
                 let from = if a == b { LaneFrom::Click } else { LaneFrom::Drag };
@@ -2599,5 +2776,68 @@ mod tests {
         let (goal, point, _) = groups.outline_contact(0, 2).expect("the centroids differ");
         let entry = crate::orders::outline_entry(&groups.list[2], Vec2::ZERO, Vec2::X);
         assert!((point.x - entry).abs() < 1e-4 && (goal.x - (entry - front)).abs() < 1e-4, "the goal {goal} lies on the target's outline");
+    }
+
+    /// A friend whose centre lies between a regiment and its target stands
+    /// between them on the regiment's level, and not on the wall's walk
+    /// 8 m over the ground they stand on.
+    #[test]
+    fn a_friend_on_the_walk_above_is_not_between_two_on_the_ground() {
+        let normal = crate::formation::FormSpacing::Normal;
+        let line = regiment(crate::unit_types::KIND_SPEAR, 200, Vec2::ZERO, normal);
+        let friend = regiment(crate::unit_types::KIND_SPEAR, 200, Vec2::new(30.0, 0.0), normal);
+        let mut target = regiment(crate::unit_types::KIND_SPEAR, 200, Vec2::new(60.0, 0.0), normal);
+        target.team = 1;
+        let mut groups = Groups { list: vec![line, friend, target] };
+        assert!(groups.front_on_outline(0, 2).is_some(), "the friend on the ground stands between");
+        groups.list[1].over = crate::town_layout::WALK;
+        assert!(groups.front_on_outline(0, 2).is_none(), "the friend on the walk stands between");
+    }
+
+    /// A regiment that breaks on the walk gives up its spots: a steady
+    /// friendly regiment ordered to that stretch of the walk takes them.
+    #[test]
+    fn a_broken_regiment_leaves_its_spots_on_the_walk_free() {
+        let lane = walk();
+        let at = Vec2::new(1.0, crate::town_layout::WALL_Z);
+        let mut groups = Groups { list: vec![archers(100, at), archers(100, at - Vec2::new(0.0, 50.0))] };
+        assert!(lane_order(&mut groups, &lane, 0, 1.0, 1.0));
+        let first_spots = spots_of(&groups.list[0]);
+        assert_eq!(walk_taken(&groups, &lane, 0, &[1]).len(), 100);
+        groups.list[0].on_break(12);
+        assert!(!groups.list[0].lane.active && groups.list[0].lane.walk.is_none());
+        assert!(walk_taken(&groups, &lane, 0, &[1]).is_empty(), "a broken regiment holds no spots on the walk");
+        assert!(lane_order(&mut groups, &lane, 1, 1.0, 1.0));
+        assert_eq!(spots_of(&groups.list[1]), first_spots, "the fresh regiment takes the freed spots");
+    }
+
+    /// Moving a regiment deployed in spots on the walk onto the grass and
+    /// then onto another stretch of the walk drops the old spots, so its
+    /// men stand about the new anchor instead of the old stretch.
+    #[test]
+    fn deploy_move_off_the_walk_forgets_the_old_spots() {
+        let terrain = crate::terrain::build_terrain(crate::terrain::MapKind::WallDebug);
+        let mut units = Units::default();
+        let mut groups = Groups::default();
+        let west = Vec2::new(-60.0, crate::town_layout::WALL_Z);
+        let grass = Vec2::new(-60.0, crate::town_layout::WALL_Z - 60.0);
+        let east = Vec2::new(60.0, crate::town_layout::WALL_Z);
+        crate::regiments::spawn_regiment(&mut units, &terrain, &mut groups.list, 0, crate::unit_types::KIND_ARCHER, grass, 40, -1.0);
+        let layout = line_layout(&groups, &terrain, &[0], west, west, Vec2::ZERO, false);
+        assert!(layout.len() == 1 && layout[0].lane);
+        deploy_place_line(&mut groups, &mut units, &terrain, layout);
+        assert!(groups.list[0].lane.walk.is_some());
+
+        groups.list[0].centroid = groups.list[0].anchor;
+        deploy_move(&mut groups, &mut units, &terrain, None, &[0], grass, false);
+        assert!(!groups.list[0].lane.active && groups.list[0].lane.walk.is_none());
+
+        groups.list[0].centroid = groups.list[0].anchor;
+        deploy_move(&mut groups, &mut units, &terrain, None, &[0], east, false);
+        let anchor = groups.list[0].anchor;
+        assert!((anchor.x - east.x).abs() < 20.0, "anchor moved east to {anchor}");
+        for i in 0..units.len() {
+            assert!((units.pos[i].x - anchor.x).abs() < 30.0, "soldier {i} at {} stayed near {anchor}", units.pos[i]);
+        }
     }
 }

@@ -9,6 +9,8 @@ use crate::sim::damage::DamageEvent;
 use crate::spatial::SpatialGrid;
 use crate::terrain::Terrain;
 
+#[cfg(test)]
+mod bed;
 mod body;
 mod contact;
 mod fight;
@@ -27,7 +29,7 @@ use passing::*;
 use steer::*;
 
 pub(crate) use body::{
-    body_distance, crowd_brake, friction_contact, physics_line, pose_level, ready_body, sep_ease, turn_level,
+    body_distance, crowd_brake, physics_line, pose_level, ready_body, sep_ease, stone_radius, turn_level,
     width_level, widths,
     POSE_READY, SEP_RADIUS, STANCE_EASE, STANCE_FIGHT, STANCE_READY,
 };
@@ -35,7 +37,7 @@ pub(crate) use contact::{levels_apart, KNIFE_EDGE};
 pub(crate) use fight::{take_tries, GOING_SPEED, STEP_BACK_TICKS};
 pub(crate) use motion::{ADVANCE_PACE, HOLD_DEADZONE, STEP_PACE, STEP_STOP};
 pub(crate) use passing::{squeezing, stuck_count, stuck_trying, RING_AIMS, STUCK_LEFT};
-pub(crate) use steer::{shove_speed, LEG_ACCEL, STAND_GRIP, STEP_FACE_SPEED};
+pub(crate) use steer::{shove_speed, LEG_ACCEL, STEP_FACE_SPEED};
 
 /// `sight` bits: a comrade blocks his way, his left, his right; a
 /// comrade ahead; a comrade between him and his mark; a comrade close
@@ -242,6 +244,9 @@ struct Step {
     /// His regiment.
     gi: usize,
     my_kind: usize,
+    /// The radius his body keeps off blocked ground
+    /// (`Terrain::body_radius_of`), 0 on a map with none.
+    body_r: f32,
     dying: bool,
     routed: bool,
     /// Where he wants to go, as a velocity; stages add to it and scale it.
@@ -280,16 +285,7 @@ struct Step {
 struct Scanned {
     push: Vec2,
     corr: Vec2,
-    /// Which way the overlap correction points, before its deadband and
-    /// cap, how deep the net overlap is along it in metres, and the ground
-    /// velocity of the bodies he overlaps, weighted by how far each sets
-    /// him back.
-    overlap_dir: Vec2,
-    overlap_depth: f32,
-    overlap_vel: Vec2,
-    /// His share by weight of a closing speed on them (the shared speed).
-    overlap_share: f32,
-    /// The shared speed under the friction contact (`Contact::touch`): what
+    /// The shared speed (`Contact::overlap`): what
     /// he gives up of the closing speed he shares with the bodies he
     /// overlaps, the mean over those bodies.
     trade: Vec2,
@@ -331,10 +327,6 @@ impl Scanned {
     const NONE: Scanned = Scanned {
         push: Vec2::ZERO,
         corr: Vec2::ZERO,
-        overlap_dir: Vec2::ZERO,
-        overlap_depth: 0.0,
-        overlap_vel: Vec2::ZERO,
-        overlap_share: 0.0,
         trade: Vec2::ZERO,
         crowd: 0.0,
         crowd_still: 0.0,
@@ -553,10 +545,10 @@ fn tick_impl<const W: bool>(f: &Field, rows: Rows, out: &mut ChunkOut) {
         drive::<W>(f, &mut s, &mut st, out.asks);
         scan::<W>(f, &mut s, &mut st, out, &mut lists);
         keep_running_in(f, &mut s, &mut st);
-        look_around(f, &mut s, &mut st);
-        choose_opening(f, &mut s, &mut st);
+        look_around::<W>(f, &mut s, &mut st);
+        choose_opening::<W>(f, &mut s, &mut st);
         hold_the_frame(f, &mut st);
-        acquire(f, &mut s, &mut st);
+        acquire::<W>(f, &mut s, &mut st);
         decide_to_join(f, &mut s, &mut st);
         swing::<W>(f, &mut s, &mut st, out);
         yield_to_crowd(&mut st);
@@ -606,9 +598,11 @@ fn begin(f: &Field, s: &mut Soldier) -> Step {
     // fight on its clock, with an enemy standing off his flank, went to
     // him and was pulled back to his slot, over and over. A held regiment
     // with a melee on its clock has its fight too, and its soldiers may
-    // leave their ranks for it (`hold_join`).
-    let in_melee = (fight_point[gi].is_some() || (hold_join() && hold[gi] && melee_ticks[gi] > 0)) && !routed && !dying;
-    let may_leave = !routed && !dying && !moving[gi] && (!hold[gi] || hold_join());
+    // leave their ranks for it and walk straight up to its fighting line
+    // (`look_around`); they close on an enemy only within 2.2 m
+    // (`join_way`).
+    let in_melee = (fight_point[gi].is_some() || (hold[gi] && melee_ticks[gi] > 0)) && !routed && !dying;
+    let may_leave = !routed && !dying && !moving[gi];
     if !may_leave {
         *s.out_form = false;
     } else if *s.swing & crate::units::SWING_STATE_MASK
@@ -631,6 +625,7 @@ fn begin(f: &Field, s: &mut Soldier) -> Step {
         p,
         gi,
         my_kind,
+        body_r: f.terrain.body_radius_of(kind[i]),
         dying,
         routed,
         desired: Vec2::ZERO,

@@ -51,8 +51,8 @@ fn on_walk(units: &mut Units, terrain: &Terrain, list: &mut Vec<crate::orders::G
     let g = list.len() - 1;
     let gd = &mut list[g];
     gd.files = n.div_ceil(6).max(1) as u32;
-    gd.lane = true;
-    (gd.skirmish, gd.fire_at_will) = (false, kind == KIND_ARCHER);
+    gd.lane.active = true;
+    (gd.skirmish.mode, gd.fire_at_will) = (false, kind == KIND_ARCHER);
     gd.facing = crate::formation::facing_of(face);
     crate::formation::snap_to_slots(units, terrain, g as u32, gd);
 }

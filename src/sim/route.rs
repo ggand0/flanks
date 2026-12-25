@@ -270,6 +270,22 @@ impl Routes {
         self.nav.as_deref()
     }
 
+    /// Start over for the battle of this `Units::generation`: every route,
+    /// search and ask is of the last battle's regiments. The grid stays.
+    pub fn reset_for_battle(&mut self, generation: u64) {
+        self.generation = generation;
+        self.serial = 0;
+        self.grounds.clear();
+        self.per.clear();
+        self.queue.clear();
+        self.outgoing.clear();
+        self.incoming.clear();
+        self.unfinished.clear();
+        self.ways.clear();
+        self.way_queue.clear();
+        self.asks.clear();
+    }
+
     /// Bring the grid in step with `terrain`: built at the battle's setup
     /// and after a map change, refreshed after a crater. Returns whether
     /// it changed, in which case every route is stale.
@@ -476,15 +492,7 @@ pub fn update_routes(
         routes.prepare(&terrain);
     }
     if units.generation != routes.generation {
-        routes.generation = units.generation;
-        routes.per.clear();
-        routes.queue.clear();
-        routes.outgoing.clear();
-        routes.incoming.clear();
-        routes.unfinished.clear();
-        routes.ways.clear();
-        routes.way_queue.clear();
-        routes.asks.clear();
+        routes.reset_for_battle(units.generation);
     }
     let n = groups.list.len();
     routes.per.resize_with(n, RegRoute::default);
@@ -630,13 +638,13 @@ fn adopt_way(routes: &mut Routes, plan: Plan) {
 
 /// The order regiment `gd` walks by: its order, or none while it stands
 /// off its target, holds before an enemy block or holds a contact frame
-/// (`standoff`, `skirmish_hold`, `contact`). Those keep their attack order
+/// (`GroupData::stands_with_order`). Those keep their attack order
 /// but go nowhere: their
 /// frame stays at the anchor and their men stand at their places round it
 /// (sim/job.rs `resolve_orders`), so a way to the order's goal is not
 /// theirs to walk.
 fn walks_to(gd: &GroupData) -> Option<Order> {
-    if gd.standoff || gd.skirmish_hold.is_some() || gd.contact { None } else { gd.order }
+    gd.march_order()
 }
 
 /// A new order, an arrival or a moving attack target: the route kept,
@@ -687,7 +695,7 @@ fn notice_order(
                 };
                 let why = if gd.order.is_none() {
                     "order ended"
-                } else if gd.contact {
+                } else if gd.contact.active {
                     "it holds in contact"
                 } else {
                     "it stands to shoot"
@@ -707,7 +715,7 @@ fn notice_order(
                 && gd.order.is_none()
                 && groups.list[g].count > 0
                 && !groups.list[g].state.is_broken()
-                && groups.list[g].lane_fill.is_none()
+                && groups.list[g].lane.fill.is_none()
             {
                 crate::formation::assign_slots(units, g as u32, &mut groups.list[g]);
             }
@@ -1291,14 +1299,14 @@ mod tests {
         let mut gd = GroupData::new(0, crate::unit_types::KIND_HEAVY, Vec2::ZERO, 200);
         gd.order = Some(Order::Attack(3));
         assert!(walks_to(&gd) == Some(Order::Attack(3)));
-        gd.contact = true;
+        gd.contact.active = true;
         assert!(walks_to(&gd).is_none());
-        gd.contact = false;
+        gd.contact.active = false;
         assert!(walks_to(&gd) == Some(Order::Attack(3)));
-        gd.standoff = true;
+        gd.standoff.active = true;
         assert!(walks_to(&gd).is_none());
-        gd.standoff = false;
-        gd.skirmish_hold = Some(5);
+        gd.standoff.active = false;
+        gd.skirmish.hold = Some(5);
         assert!(walks_to(&gd).is_none());
     }
 

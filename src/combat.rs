@@ -315,7 +315,12 @@ fn fill_vacated_slots(
         let gd = &groups.list[g as usize];
         let f = crate::formation::facing_dir(gd.facing);
         let r = Vec2::new(f.y, -f.x);
-        let half_file = 0.5 * crate::formation::grid(gd).2.x;
+        let pitch = crate::formation::grid(gd).2;
+        let stagger = crate::formation::stagger_of(gd);
+        // The men who may move up: within half a file of the hole's file,
+        // or, where every other rank stands shifted, within the files the
+        // hole can reach by going from rank to rank and back.
+        let reach = 0.5 * pitch.x + 1.5 * stagger;
         file.clear();
         for &i in &members[g as usize] {
             if units.swing[i] & crate::units::SWING_STATE_MASK != crate::units::SWING_READY {
@@ -323,14 +328,125 @@ fn fill_vacated_slots(
             }
             let d = hole - units.home[i];
             let behind = d.dot(f);
-            if behind > 0.1 && d.dot(r).abs() < half_file {
+            if behind > 0.1 && d.dot(r).abs() < reach {
                 file.push((behind, i));
             }
+        }
+        if stagger > 0.0 {
+            close_shifted_file(&mut units.home, &mut file, hole, (f, r), pitch, stagger);
+            continue;
         }
         file.sort_by(|a, b| a.0.total_cmp(&b.0));
         let mut hole = hole;
         for &(_, i) in &file {
             hole = std::mem::replace(&mut units.home[i], hole);
+        }
+    }
+}
+
+/// `fill_vacated_slots` for a block whose every other rank stands
+/// `stagger` metres along the rank from the one before it: no man stands
+/// straight behind a hole, so the nearer of the two men of the next rank
+/// behind it moves up, then one man of the rank behind him, and so on to
+/// the rear. One man a rank moves, the one nearest the hole as it then
+/// stands, of two alike the one nearer the first hole's file. `file` is
+/// the ready men behind the first hole, each with how far behind;
+/// `axes` the block's facing and its right.
+fn close_shifted_file(
+    home: &mut [Vec2],
+    file: &mut Vec<(f32, usize)>,
+    first: Vec2,
+    axes: (Vec2, Vec2),
+    pitch: Vec2,
+    stagger: f32,
+) {
+    let (f, r) = axes;
+    let step_half = 0.5 * pitch.x + 0.5 * stagger;
+    // Millimetres, so that two men the same distance off compare equal.
+    let mm = |x: f32| (x * 1000.0).round() as i64;
+    let mut hole = first;
+    while !file.is_empty() {
+        // The next rank behind the hole that has a man within reach.
+        let next = file
+            .iter()
+            .map(|&(_, i)| hole - home[i])
+            .filter(|d| d.dot(f) > 0.1 && d.dot(r).abs() < step_half)
+            .map(|d| d.dot(f))
+            .fold(f32::INFINITY, f32::min);
+        if !next.is_finite() {
+            break;
+        }
+        let best = file
+            .iter()
+            .enumerate()
+            .filter(|&(_, &(_, i))| {
+                let d = hole - home[i];
+                d.dot(f) > 0.1 && d.dot(f) < next + 0.5 * pitch.y && d.dot(r).abs() < step_half
+            })
+            .min_by_key(|&(_, &(_, i))| (mm((hole - home[i]).dot(r).abs()), mm((first - home[i]).dot(r).abs()), i))
+            .map(|(k, _)| k);
+        let Some(k) = best else { break };
+        let (_, i) = file.swap_remove(k);
+        hole = std::mem::replace(&mut home[i], hole);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::formation::{lane_pitch, lane_stagger, slot_offsets, FormShape, FormSpacing};
+    use crate::unit_types::KIND_ARCHER;
+
+    /// Twelve archers in four files and three ranks, every man ready, and
+    /// the hole the front rank's second man leaves, closed.
+    fn closed(lane: bool) -> (Vec<Vec2>, Vec<Vec2>) {
+        let terrain = crate::terrain::build_terrain(crate::terrain::MapKind::Grassland);
+        let mut gd = crate::orders::GroupData::new(0, KIND_ARCHER, Vec2::ZERO, 12);
+        gd.shape = FormShape::Rect;
+        gd.facing = 0.0;
+        gd.files = 4;
+        gd.lane.active = lane;
+        let slots = slot_offsets(12, 4, crate::formation::pitch_of(&gd), crate::formation::stagger_of(&gd));
+        let mut units = Units::default();
+        for (k, s) in slots.iter().enumerate() {
+            crate::units::push_unit(&mut units, &terrain, k as u32, 0, KIND_ARCHER, 0, s.x, s.y, Vec2::ZERO);
+            units.home[k] = *s;
+            units.swing[k] = crate::units::SWING_READY;
+        }
+        units.death_t[1] = 1;
+        let groups = crate::orders::Groups { list: vec![gd] };
+        let runs = crate::sim::RegimentRuns { runs: vec![vec![(0, 12)]], ..default() };
+        fill_vacated_slots(&mut units, &groups, &[(0, slots[1])], &runs, &SweepMoves::default());
+        (slots, units.home.to_vec())
+    }
+
+    /// On a lane every other rank stands half a file along the rank. The
+    /// front rank's second man falls: one of the two men of the second
+    /// rank behind him takes his place, the man of the third rank in the
+    /// dead man's file takes that man's, and nobody else moves; the other
+    /// man of the second rank behind the hole keeps his place.
+    #[test]
+    fn a_shifted_file_closes_up_one_man_a_rank() {
+        let pitch = lane_pitch(FormSpacing::Normal, KIND_ARCHER);
+        assert!(lane_stagger(FormSpacing::Normal, KIND_ARCHER) > 0.4 * pitch.x);
+        let (slots, home) = closed(true);
+        assert_eq!(home[4], slots[1], "the second rank's man steps up");
+        assert_eq!(home[9], slots[4], "the third rank's man steps up behind him");
+        assert_eq!(home[5], slots[5], "the other man behind the hole keeps his place");
+        for k in (0..12).filter(|k| ![1, 4, 9].contains(k)) {
+            assert_eq!(home[k], slots[k], "man {k}");
+        }
+    }
+
+    /// Off a lane the ranks stand straight and the dead man's file moves
+    /// up: the men behind him, each into the place ahead.
+    #[test]
+    fn a_straight_file_closes_up() {
+        let (slots, home) = closed(false);
+        assert_eq!(home[5], slots[1]);
+        assert_eq!(home[9], slots[5]);
+        for k in (0..12).filter(|k| ![1, 5, 9].contains(k)) {
+            assert_eq!(home[k], slots[k], "man {k}");
         }
     }
 }

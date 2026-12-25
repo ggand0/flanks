@@ -3,6 +3,7 @@
 //! order state + issuing) — the 0029 refactor note, forced by the drag-
 //! order machinery landing there.
 
+use bevy::math::Vec3Swizzles;
 use bevy::prelude::*;
 use bevy::window::PrimaryWindow;
 
@@ -50,11 +51,12 @@ impl Selection {
     }
 }
 
-/// In-progress drag: projected ground points of the selection line, or
-/// in box mode the box on the screen from the press to the cursor.
+/// In-progress drag: the points of the selection line where the cursor's
+/// ray met the map, stone included (`cursor_hit`), or in box mode the box
+/// on the screen from the press to the cursor.
 #[derive(Resource, Default)]
 pub struct DragLine {
-    points: Vec<Vec2>,
+    points: Vec<Vec3>,
     active: bool,
     /// Box mode only: cursor position at the press, in window coords.
     screen_start: Option<Vec2>,
@@ -229,8 +231,8 @@ fn drag_select(
             if let Some(cur) = window.cursor_position() {
                 drag.screen_cur = Some(cur);
             }
-        } else if let Some(p) = cursor_ground_point(window, camera, cam_tf, &terrain)
-            && drag.points.last().is_none_or(|l| l.distance(p) > 3.0)
+        } else if let Some(p) = cursor_hit(window, camera, cam_tf, &terrain)
+            && drag.points.last().is_none_or(|l| l.xz().distance(p.xz()) > 3.0)
         {
             drag.points.push(p);
         }
@@ -252,14 +254,14 @@ fn drag_select(
                 if start.is_some() {
                     // A stationary click picks like the lasso's point tap.
                     drag.points.clear();
-                    if let Some(p) = cursor_ground_point(window, camera, cam_tf, &terrain) {
+                    if let Some(p) = cursor_hit(window, camera, cam_tf, &terrain) {
                         drag.points.push(p);
                     }
                 }
                 if drag.points.is_empty() {
                     return;
                 }
-                select_along_line(&drag.points, &units, &groups, &mut selection);
+                select_along_line(&drag.points, &terrain, &units, &groups, &mut selection);
             }
         }
         if selection.count_units > 0 {
@@ -271,6 +273,28 @@ fn drag_select(
             selection.count_units
         );
     }
+}
+
+/// How far apart two heights over the drawn ground may be and count as
+/// one level (m): under half the walk's height, over a battlement's or a
+/// kerb's rise above the floor a man stands on.
+const LEVEL_SLACK: f32 = 3.0;
+
+/// How far `y` stands over the drawn ground at `at`, on a map with the
+/// wall: about nothing for the ground, a slope included, the walk's
+/// height for the walk, more for a drum's roof.
+fn over_ground(terrain: &Terrain, at: Vec2, y: f32) -> f32 {
+    (y - terrain.ground_at(at.x, at.y)).max(0.0)
+}
+
+/// Whether the point `hit`, where a ray met the map, and a floor at height
+/// `floor` at `at` are on one level: both as far over the drawn ground
+/// (`over_ground`), within LEVEL_SLACK. A hit on the walk, its battlement
+/// or the top of the wall's face goes with the men on the walk and not
+/// with those at the wall's foot; a hit on the ground the other way. On a
+/// map without the wall the ground has one level, whatever its slope.
+pub fn same_level_at(terrain: &Terrain, hit: Vec3, at: Vec2, floor: f32) -> bool {
+    terrain.fine().is_none() || (over_ground(terrain, hit.xz(), hit.y) - over_ground(terrain, at, floor)).abs() <= LEVEL_SLACK
 }
 
 /// A stroke whose endpoints nearly meet is treated as a closed loop.
@@ -303,12 +327,29 @@ fn point_in_poly(p: Vec2, poly: &[Vec2]) -> bool {
 /// selected when enough of its units are near the stroke (a sloppy lasso
 /// edge shouldn't grab a neighboring regiment). A stroke whose endpoints
 /// nearly meet closes itself and selects what it encloses too.
+///
+/// The stroke's points are where the cursor's ray met the map
+/// (`cursor_hit`). On a map with the wall a man is near the stroke only
+/// on its level there (`same_level_at`): a stroke along the walk takes
+/// the men on the walk and none at the wall's foot, one on the ground
+/// the other way. A closed stroke encloses the men on the level most of
+/// it was drawn on, the mean of its points' heights over the ground.
 pub fn select_along_line(
-    line: &[Vec2],
+    line: &[Vec3],
+    terrain: &Terrain,
     units: &Units,
     groups: &Groups,
     selection: &mut Selection,
 ) {
+    let plan: Vec<Vec2> = line.iter().map(|p| p.xz()).collect();
+    let walled = terrain.fine().is_some();
+    let loop_over = if walled && !line.is_empty() {
+        let mut overs: Vec<f32> = line.iter().map(|p| over_ground(terrain, p.xz(), p.y)).collect();
+        overs.sort_by(f32::total_cmp);
+        overs[overs.len() / 2]
+    } else {
+        0.0
+    };
     selection.regiments.clear();
     selection.regiments.resize(groups.list.len(), false);
     selection.count_units = 0;
@@ -317,7 +358,7 @@ pub fn select_along_line(
     // Bounding box early-out around the whole stroke.
     let mut lo = Vec2::splat(f32::MAX);
     let mut hi = Vec2::splat(f32::MIN);
-    for p in line {
+    for p in &plan {
         lo = lo.min(*p);
         hi = hi.max(*p);
     }
@@ -326,7 +367,7 @@ pub fn select_along_line(
 
     // War-of-Dots style: an enclosing stroke selects everything inside the
     // loop, in addition to units near the stroke itself.
-    let closed = stroke_is_closed(line);
+    let closed = stroke_is_closed(&plan);
     let r2 = SELECT_RADIUS * SELECT_RADIUS;
     for i in 0..units.len() {
         if units.team[i] != PLAYER_TEAM || units.death_t[i] > 0 {
@@ -336,16 +377,20 @@ pub fn select_along_line(
         if p.x < lo.x || p.x > hi.x || p.y < lo.y || p.y > hi.y {
             continue;
         }
-        let mut hit = closed && point_in_poly(p, line);
+        // His feet's height, read only where the levels are.
+        let feet = if walled { units.pos[i].y - crate::unit_types::half_height(units.kind[i] as usize) } else { 0.0 };
+        let mut hit = closed
+            && point_in_poly(p, &plan)
+            && (!walled || (over_ground(terrain, p, feet) - loop_over).abs() <= LEVEL_SLACK);
         if !hit {
             if line.len() == 1 {
-                hit = p.distance_squared(line[0]) < r2;
+                hit = p.distance_squared(plan[0]) < r2 && same_level_at(terrain, line[0], p, feet);
             } else {
                 for w in line.windows(2) {
                     let (a, b) = (w[0], w[1]);
-                    let ab = b - a;
-                    let t = ((p - a).dot(ab) / ab.length_squared().max(1e-6)).clamp(0.0, 1.0);
-                    if p.distance_squared(a + ab * t) < r2 {
+                    let ab = b.xz() - a.xz();
+                    let t = ((p - a.xz()).dot(ab) / ab.length_squared().max(1e-6)).clamp(0.0, 1.0);
+                    if p.distance_squared(a.xz() + ab * t) < r2 && same_level_at(terrain, a.lerp(b, t), p, feet) {
                         hit = true;
                         break;
                     }
@@ -397,17 +442,27 @@ fn promote_hits(hits: &[usize], groups: &Groups, selection: &mut Selection) {
     }
 }
 
-/// Regiment under a ground point, if any: nearest live regiment of the
-/// wanted side (on the player's, one he commands) whose centroid is within
-/// the pick radius.
-pub fn regiment_at(groups: &Groups, p: Vec2, enemy: bool) -> Option<u32> {
+/// The regiment at `hit`, a point where a ray met the map (`cursor_hit`),
+/// if any: the nearest live regiment of the wanted side (on the player's,
+/// one he commands) whose centroid is within the pick radius of it in
+/// plan and whose floor is on the hit's level (`same_level_at`), so a hit
+/// on the walk means the regiment on the walk and one on the ground the
+/// regiment at the wall's foot. An enemy garrison is also meant by a hit
+/// on its drum's roof or face (`orders::tower_pick`): its men stand on
+/// several floors, and the drum is what is seen of it.
+pub fn regiment_at_hit(groups: &Groups, terrain: &Terrain, hit: Vec3, enemy: bool) -> Option<u32> {
+    let drum = if enemy { crate::orders::tower_pick(terrain, hit) } else { None };
     groups
         .list
         .iter()
         .enumerate()
         .filter(|(_, g)| if enemy { g.team != PLAYER_TEAM } else { g.commanded() })
         .filter(|(_, g)| g.count > 0)
-        .map(|(g, gd)| (g, gd.centroid.distance(p)))
+        .filter(|(_, g)| {
+            same_level_at(terrain, hit, g.centroid, g.floor)
+                || g.garrison.as_ref().is_some_and(|hold| drum == Some(hold.drum as usize))
+        })
+        .map(|(g, gd)| (g, gd.centroid.distance(hit.xz())))
         .filter(|(_, d)| *d < crate::orders::ATTACK_PICK_RADIUS)
         .min_by(|a, b| a.1.total_cmp(&b.1))
         .map(|(g, _)| g as u32)
@@ -426,11 +481,11 @@ fn update_hover(
     let Ok((camera, cam_tf)) = camera.single() else {
         return;
     };
-    let Some(p) = cursor_ground_point(window, camera, cam_tf, &terrain) else {
+    let Some(hit) = cursor_hit(window, camera, cam_tf, &terrain) else {
         return;
     };
-    hover.enemy = regiment_at(&groups, p, true);
-    hover.own = regiment_at(&groups, p, false);
+    hover.enemy = regiment_at_hit(&groups, &terrain, hit, true);
+    hover.own = regiment_at_hit(&groups, &terrain, hit, false);
 }
 
 /// Enter clears the selection. Gated off during deployment, where
@@ -461,28 +516,22 @@ fn select_class_keys(
     if !keys.pressed(KeyCode::ControlLeft) && !keys.pressed(KeyCode::ControlRight) {
         return;
     }
-    let wanted: &[u8] = if keys.just_pressed(KeyCode::KeyA) {
-        &[
-            crate::unit_types::KIND_HEAVY,
-            crate::unit_types::KIND_LIGHT,
-            crate::unit_types::KIND_SPEAR,
-            crate::unit_types::KIND_ARCHER,
-        ]
+    // Whether the key's class takes a kind that shoots, and one that
+    // does not.
+    let (missile, infantry) = if keys.just_pressed(KeyCode::KeyA) {
+        (true, true)
     } else if keys.just_pressed(KeyCode::KeyI) {
-        &[
-            crate::unit_types::KIND_HEAVY,
-            crate::unit_types::KIND_LIGHT,
-            crate::unit_types::KIND_SPEAR,
-        ]
+        (false, true)
     } else if keys.just_pressed(KeyCode::KeyM) {
-        &[crate::unit_types::KIND_ARCHER]
+        (true, false)
     } else {
         return;
     };
+    let wanted = |kind: u8| if crate::unit_types::has_missile(kind) { missile } else { infantry };
     selection.regiments.clear();
     selection.regiments.resize(groups.list.len(), false);
     for (g, gd) in groups.list.iter().enumerate() {
-        if gd.commanded() && gd.count > 0 && wanted.contains(&gd.kind) {
+        if gd.commanded() && gd.count > 0 && wanted(gd.kind) {
             selection.regiments[g] = true;
         }
     }
@@ -549,7 +598,6 @@ fn control_group_keys(
 fn draw_selection_gizmos(
     viz: Res<DebugViz>,
     drag: Res<DragLine>,
-    terrain: Res<Terrain>,
     mut gizmos: Gizmos,
 ) {
     if !viz.0 || drag.screen_start.is_some() {
@@ -558,10 +606,12 @@ fn draw_selection_gizmos(
     // Selection line being drawn; when the stroke would close into a loop,
     // show the implied closing edge.
     if drag.active && drag.points.len() > 1 {
-        let lift = |p: &Vec2| Vec3::new(p.x, terrain.height_at(p.x, p.y) + 1.0, p.y);
+        // A metre over where the stroke met the map, the walk included.
+        let lift = |p: &Vec3| *p + Vec3::Y;
         let pts: Vec<Vec3> = drag.points.iter().map(lift).collect();
         gizmos.linestrip(pts, Color::srgb(0.95, 0.95, 0.4));
-        if stroke_is_closed(&drag.points) {
+        let plan: Vec<Vec2> = drag.points.iter().map(|p| p.xz()).collect();
+        if stroke_is_closed(&plan) {
             gizmos.line(
                 lift(drag.points.last().unwrap()),
                 lift(&drag.points[0]),
@@ -604,5 +654,92 @@ mod tests {
         assert_eq!(selection.regiments, vec![true, false]);
         select_in_screen_rect(Rect::new(-1.0, -2.0, 20.0, 2.0), on_screen, &units, &groups, &mut selection);
         assert_eq!(selection.regiments, vec![false, true]);
+    }
+
+    /// Two regiments of `team` on the wall map, one over the other in
+    /// plan: regiment 0 on the wall's walk and regiment 1 on the ground
+    /// under it, 20 men each in a row along the wall, and the point of the
+    /// walk and of the ground at their middle.
+    fn one_over_the_other(team: u8) -> (Terrain, Units, Groups, Vec3, Vec3) {
+        use crate::town_layout::{WALK, WALL_Z};
+        let terrain = crate::terrain::build_terrain(crate::terrain::MapKind::WallDebug);
+        let at = Vec2::new(-110.0, WALL_Z);
+        let ground = terrain.ground_at(at.x, at.y);
+        let mut units = Units::default();
+        let mut groups = Groups::default();
+        for (g, up) in [WALK, 0.0].into_iter().enumerate() {
+            let mut gd = crate::orders::GroupData::new(team, 0, at, 20);
+            gd.centroid = at;
+            gd.floor = ground + up;
+            groups.list.push(gd);
+            for k in 0..20 {
+                let x = at.x + k as f32 - 9.5;
+                crate::units::push_unit(&mut units, &terrain, k, team, 0, g as u32, x, at.y, at);
+                let i = units.len() - 1;
+                units.pos[i] = Vec3::new(x, terrain.ground_at(x, at.y) + up + crate::unit_types::half_height(0), at.y);
+            }
+        }
+        let point = |up: f32| Vec3::new(at.x, ground + up, at.y);
+        (terrain, units, groups, point(WALK), point(0.0))
+    }
+
+    /// A hit on the walk means the regiment on the walk and a hit on the
+    /// ground the one at the wall's foot, though both stand at one place
+    /// in plan; so does a hit on the battlement, a metre and a half over
+    /// the walk.
+    #[test]
+    fn a_hit_picks_the_regiment_on_its_level() {
+        let (terrain, _, groups, walk, ground) = one_over_the_other(1);
+        assert_eq!(regiment_at_hit(&groups, &terrain, walk, true), Some(0));
+        assert_eq!(regiment_at_hit(&groups, &terrain, walk + Vec3::Y * 1.5, true), Some(0));
+        assert_eq!(regiment_at_hit(&groups, &terrain, ground, true), Some(1));
+        assert_eq!(regiment_at_hit(&groups, &terrain, walk, false), None, "an enemy is none of the player's");
+        // A ray from 40 m out and 40 m up, aimed at the walk and at the
+        // ground 20 m out from the wall: what it meets in the wall's stone
+        // is on the walk's level, what it meets on the plain is not.
+        let eye = walk + Vec3::new(0.0, 40.0, 40.0);
+        let meets = |aim: Vec3| terrain.raycast_stone(Ray3d::new(eye, Dir3::new(aim - eye).expect("a direction"))).expect("the ray meets the map");
+        assert_eq!(regiment_at_hit(&groups, &terrain, meets(walk), true), Some(0), "the ray at the walk met {}", meets(walk));
+        let plain = meets(ground + Vec3::Z * 20.0);
+        assert!(!same_level_at(&terrain, plain, walk.xz(), walk.y) && same_level_at(&terrain, plain, ground.xz(), ground.y), "the ray at the plain met {plain}");
+    }
+
+    /// A tap or a stroke on the walk selects the regiment on the walk
+    /// alone, and one on the ground the regiment under it alone.
+    #[test]
+    fn a_stroke_selects_the_men_on_its_level() {
+        let (terrain, units, groups, walk, ground) = one_over_the_other(PLAYER_TEAM);
+        let mut selection = Selection::default();
+        let along = Vec3::X * 6.0;
+        for (at, want) in [(walk, vec![true, false]), (ground, vec![false, true])] {
+            select_along_line(&[at], &terrain, &units, &groups, &mut selection);
+            assert_eq!(selection.regiments, want, "a tap at {at}");
+            select_along_line(&[at - along, at + along], &terrain, &units, &groups, &mut selection);
+            assert_eq!(selection.regiments, want, "a stroke about {at}");
+        }
+    }
+
+    /// On the hill map the ground has one level whatever its slope: a hit
+    /// 15 m up the slope from a regiment's centre, metres above it, picks
+    /// that regiment.
+    #[test]
+    fn a_slope_is_one_level() {
+        let terrain = crate::terrain::build_terrain(crate::terrain::MapKind::Hill);
+        // The steepest 15 m of ground along x, of a point every 10 m.
+        let (lo, hi) = (terrain.min() + 40.0, terrain.max() - 40.0);
+        let rise = |p: Vec2| (terrain.height_at(p.x + 15.0, p.y) - terrain.height_at(p.x, p.y)).abs();
+        let steps = |a: f32, b: f32| (0..=((b - a) / 10.0) as usize).map(move |k| a + k as f32 * 10.0);
+        let at = steps(lo.x, hi.x)
+            .flat_map(|x| steps(lo.y, hi.y).map(move |z| Vec2::new(x, z)))
+            .max_by(|a, b| rise(*a).total_cmp(&rise(*b)))
+            .expect("a point on the map");
+        assert!(rise(at) > 1.5, "the hill rises {} m over 15 m", rise(at));
+        let mut gd = crate::orders::GroupData::new(1, 0, at, 20);
+        gd.centroid = at;
+        gd.floor = terrain.height_at(at.x, at.y);
+        let groups = Groups { list: vec![gd] };
+        let hit = Vec3::new(at.x + 15.0, terrain.height_at(at.x + 15.0, at.y), at.y);
+        assert_eq!(regiment_at_hit(&groups, &terrain, hit, true), Some(0));
+        assert!(same_level_at(&terrain, hit, at, groups.list[0].floor));
     }
 }

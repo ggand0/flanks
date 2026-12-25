@@ -126,7 +126,7 @@ pub(super) const CHARGE_SPEED_FRAC: f32 = 0.6;
 /// notices a comrade of his regiment going to the fight within 6 m. An
 /// archer of a regiment on the wall with his bow in hand does neither.
 #[inline(always)]
-pub(super) fn acquire(f: &Field, s: &mut Soldier, st: &mut Step) {
+pub(super) fn acquire<const W: bool>(f: &Field, s: &mut Soldier, st: &mut Step) {
     let Field { grid, press, engaged, focus, tick_seed, paths, wall_archers, .. } = *f;
     let i = s.i;
     let p = st.p;
@@ -156,7 +156,7 @@ pub(super) fn acquire(f: &Field, s: &mut Soldier, st: &mut Step) {
     // of the walk or below it, nor after a comrade running. With his
     // knife out he fights like any man.
     let keeps_place = wall_archers[gi]
-        && st.my_kind == crate::unit_types::KIND_ARCHER as usize
+        && TYPES[st.my_kind].missile.is_some()
         && *s.sight & SIGHT_KNIFE == 0;
     if best_idx == u32::MAX
         && !dying
@@ -223,12 +223,16 @@ pub(super) fn acquire(f: &Field, s: &mut Soldier, st: &mut Step) {
         }
         // Further than the neighbor scan, within JOIN_SEE_R: a comrade of his
         // own regiment running to the fight, toward it in the melee; with no
-        // melee, out of his rank and moving faster than GOING_SPEED.
+        // melee, out of his rank and moving faster than GOING_SPEED. On a
+        // map with the wall, a comrade on his own level (`Levels`): one on
+        // the walk above him or in the hall below runs to no fight of his.
         let in_melee = st.fight.in_melee;
+        let levels = Levels::walled::<W>(f, i);
         if watch_go
             && grid.any_candidate_vel(p, look.min(JOIN_SEE_R), |o, ov| {
                 o.idx as usize != i
                     && crate::spatial::meta_group(o.meta) == gi
+                    && !(W && levels.apart(f, o.idx))
                     && (p - o.xz()).length_squared() < JOIN_SEE_R * JOIN_SEE_R
                     && if in_melee {
                         ov.dot(memo_dir) > GOING_SPEED
@@ -387,7 +391,7 @@ pub(super) fn swing<const W: bool>(f: &Field, s: &mut Soldier, st: &mut Step, ou
         }
         // A reloading archer contacted in melee drops the reload: he defends
         // at knife tempo instead of standing through the 8 s bow cycle.
-        if st.my_kind == crate::unit_types::KIND_ARCHER as usize
+        if params.missile.is_some()
             && st.foe.best_idx != u32::MAX
             && *s.swing & crate::units::SWING_STATE_MASK
                 == crate::units::SWING_RECOVER
@@ -425,7 +429,7 @@ fn draw(f: &Field, s: &mut Soldier, st: &Step, out: &mut ChunkOut, desired: &mut
         // Target gone mid-draw, or the knife out: ease off and
         // reassess shortly.
         *s.swing = crate::units::SWING_RECOVER;
-        *s.swing_t = crate::unit_types::missile::CANCEL_TICKS;
+        *s.swing_t = TYPES[st.my_kind].missile.map_or(0, |m| m.cancel_ticks);
     }
     face_target
 }
@@ -439,6 +443,11 @@ fn loose(f: &Field, s: &mut Soldier, st: &Step, out: &mut ChunkOut, shot: &crate
     use crate::unit_types::missile;
     let Field { terrain, pos_prev, team, group, kind, target_members, blocks, tick_seed, .. } = *f;
     let i = s.i;
+    // Only a kind with a bow draws.
+    let Some(bow) = TYPES[st.my_kind].missile else {
+        *s.swing = crate::units::SWING_RECOVER;
+        return;
+    };
     let p = st.p;
     let h = |k: u32| {
         crate::units::hash01(
@@ -494,7 +503,7 @@ fn loose(f: &Field, s: &mut Soldier, st: &Step, out: &mut ChunkOut, shot: &crate
     // The bow's miss for how much of the man he sees: no shot whose
     // typical miss would end in the stone he stands on
     // (`arrows::solve_shot`).
-    let err = missile::AIM_ERR * missile::SIGHT_ERR[sees as usize];
+    let err = bow.aim_err * missile::SIGHT_ERR[sees as usize];
     // The launch at the point `base`, led for the drift. The floor under
     // the point aimed at: the man's own where it is a man's point, read at
     // his feet, so a man on a roof or in a room is aimed at where he
@@ -516,7 +525,7 @@ fn loose(f: &Field, s: &mut Soldier, st: &Step, out: &mut ChunkOut, shot: &crate
     let Some((vel, lob)) = solved else {
         *s.quarry = u32::MAX;
         *s.swing = crate::units::SWING_RECOVER;
-        *s.swing_t = crate::unit_types::missile::CANCEL_TICKS;
+        *s.swing_t = bow.cancel_ticks;
         return;
     };
     // The bow's miss: the shaft leaves turned off the solved launch in
@@ -533,7 +542,7 @@ fn loose(f: &Field, s: &mut Soldier, st: &Step, out: &mut ChunkOut, shot: &crate
     // Reload: the M2TW volley cycle is animation-bound at
     // ~10 s; the jitter keeps later volleys ragged.
     *s.swing_t =
-        (crate::unit_types::missile::RELOAD_TICKS as f32
+        (bow.reload_ticks as f32
             * (0.8 + 0.25 * h(0x77F1)))
             .min(255.0)
             as u8;
@@ -769,7 +778,6 @@ fn start_a_swing<const W: bool>(f: &Field, s: &mut Soldier, st: &Step, out: &mut
     let sticky = st.foe.sticky;
     let prev_target = st.foe.prev_target;
     let best_idx = st.foe.best_idx;
-    let my_kind = st.my_kind;
     // Ready: pick a target from the scan. Stick with the previous
     // one when still in reach (duels), else nearest. Routing
     // units never start attacks (they still defend nothing —
@@ -810,8 +818,7 @@ fn start_a_swing<const W: bool>(f: &Field, s: &mut Soldier, st: &Step, out: &mut
         // a slow cut at a run carries him into the man before it
         // lands.
         let charge = v2 > cs * cs;
-        let style = if my_kind
-            == crate::unit_types::KIND_SPEAR as usize
+        let style = if params.weapon == crate::unit_types::Weapon::Spear
             || (charge && params.cut_windup_ticks > 0)
         {
             0
@@ -841,7 +848,7 @@ fn start_a_swing<const W: bool>(f: &Field, s: &mut Soldier, st: &Step, out: &mut
             warn: *s.swing_t,
             chain: 0,
         });
-    } else if my_kind == crate::unit_types::KIND_ARCHER as usize
+    } else if let Some(bow) = &params.missile
         && !routed
         && *s.ammo > 0
         && *s.sight & SIGHT_KNIFE == 0
@@ -860,7 +867,7 @@ fn start_a_swing<const W: bool>(f: &Field, s: &mut Soldier, st: &Step, out: &mut
         *s.quarry = q;
         *s.swing = crate::units::SWING_WINDUP
             | crate::units::SWING_RANGED;
-        *s.swing_t = crate::unit_types::missile::DRAW_TICKS
+        *s.swing_t = bow.draw_ticks
             + (crate::units::hash01(
                 tick_seed ^ (i as u32).wrapping_mul(0x2C9F),
             ) * 20.0) as u8;
@@ -961,7 +968,7 @@ fn step_ticks(from: Vec2, to: Vec2) -> u8 {
 #[inline]
 fn step_out_of_cover(f: &Field, s: &mut Soldier, st: &Step) {
     let i = s.i;
-    if st.my_kind != crate::unit_types::KIND_ARCHER as usize
+    if TYPES[st.my_kind].missile.is_none()
         || *s.swing & crate::units::SWING_STATE_MASK != crate::units::SWING_RECOVER
         || !s.bay.x.is_nan()
         || st.routed
@@ -1012,7 +1019,7 @@ fn bay_for(f: &Field, i: usize, place: Vec2) -> Option<Vec2> {
     // ground spans and the stretches a body about each other man shuts.
     let side = Vec2::new(-g.face.y, g.face.x);
     let reach = 0.5 * body;
-    let mut shut: Vec<(f32, f32)> = Vec::new();
+    let mut shut = crate::util::Few::<(f32, f32), 32>::new((0.0, 0.0));
     let mut shut_by = |q: Vec2| {
         let d = q - at;
         let across = d.dot(g.face);
@@ -1033,9 +1040,10 @@ fn bay_for(f: &Field, i: usize, place: Vec2) -> Option<Vec2> {
         }
     });
     // The point nearest the middle outside every shut stretch, where his
-    // body stands clear of the stone (on a drum's floors, `Terrain::room_on`):
+    // body stands clear of the stone (on a drum's floors, `Terrain::room_on_r`):
     // the middle itself, or an end of a shut stretch.
-    let clear = |q: Vec2| f.terrain.room_on(q.x, q.y, feet).is_none_or(|room| room >= f.terrain.body_radius() - crate::terrain::ROOM_EPS);
+    let r = f.terrain.body_radius_of(f.kind[i]);
+    let clear = |q: Vec2| f.terrain.room_on_r(q.x, q.y, feet, r).is_none_or(|room| room >= r - crate::terrain::ROOM_EPS);
     let free = |t: f32| t.abs() <= reach && shut.iter().all(|&(a, b)| t <= a || t >= b) && clear(at + side * t);
     let best = std::iter::once(0.0)
         .chain(shut.iter().flat_map(|&(a, b)| [a, b]))
@@ -1377,7 +1385,8 @@ fn can_hit(f: &Field, i: usize, p: Vec2, m: u32, sees: u8) -> Option<bool> {
     let to_floor = terrain.floor_at(at.x, at.y, feet_of(f, m).y);
     let to = Vec3::new(at.x, to_floor + crate::arrows::AIM_HEIGHT * crate::unit_types::tallest(), at.y);
     use crate::unit_types::missile;
-    let sd = missile::AIM_ERR * missile::SIGHT_ERR[sees as usize] * missile::MISS_SD;
+    let aim_err = TYPES[f.kind[i] as usize].missile.map_or(0.0, |m| m.aim_err);
+    let sd = aim_err * missile::SIGHT_ERR[sees as usize] * missile::MISS_SD;
     crate::arrows::solve_shot(from, own_floor(f, i, p), to, to_floor, start, sd, &blocks[team[i] as usize], terrain).map(|(_, lob)| lob)
 }
 
@@ -1432,7 +1441,6 @@ pub(super) fn close_in(f: &Field, s: &mut Soldier, st: &mut Step) {
 /// whether that is the one he remembers.
 #[inline]
 fn close_target(f: &Field, s: &Soldier, st: &Step) -> (u32, bool) {
-    let Field { pos_prev, .. } = *f;
     let committed = st.fight.committed;
     let best_idx = st.foe.best_idx;
     let crowd = st.scan.crowd;
@@ -1442,7 +1450,10 @@ fn close_target(f: &Field, s: &Soldier, st: &Step) -> (u32, bool) {
     // lines stay joined instead of settling at the separation standoff just
     // outside sword range. Close toward the LOCKED swing target when there is
     // one — the per-tick nearest enemy flips in a clog and flip-flopping the
-    // close direction reads as twitch. Falls back to the far-acquisition memo
+    // close direction reads as twitch. A lock stands only on a living enemy
+    // on his level and near him (`lock_stands`): the man may have died, or
+    // a death sweep may have put somebody else in his row. Falls back to
+    // the far-acquisition memo
     // in `target` when the near scan is empty AND the unit is in open space —
     // in a dense press the memo would let second ranks drive through the jam
     // and compress the crowd into overlap. The memo may be stale after
@@ -1453,18 +1464,50 @@ fn close_target(f: &Field, s: &Soldier, st: &Step) -> (u32, bool) {
     // against the chase. Under the friction contact's brake a joining
     // soldier's walk to the enemy he remembers comes from `drive`
     // (`join_goal`), and this does not run for him.
-    if *s.swing & crate::units::SWING_STATE_MASK
-        != crate::units::SWING_READY
-        && (*s.target as usize) < pos_prev.len()
-    {
-        (*s.target, false)
+    let swing_state = *s.swing & crate::units::SWING_STATE_MASK;
+    let bow_in_hand = TYPES[st.my_kind].missile.is_some()
+        && (*s.sight & SIGHT_KNIFE == 0);
+    let melee_swing = !bow_in_hand
+        && (*s.swing & crate::units::SWING_RANGED == 0)
+        && swing_state != crate::units::SWING_READY;
+    let near = if swing_state == crate::units::SWING_WINDUP {
+        WIDE_ACQUIRE_R + 1.0
+    } else {
+        TYPES[st.my_kind].reach * 1.15 + 0.5
+    };
+    let locked = melee_swing && lock_stands(f, s.i, st.p, *s.target, near);
+    let remembers = !joins_as_walker() && crowd < st.scan.brake.0 && committed;
+    close_choice(locked, *s.target, best_idx, remembers)
+}
+
+/// `close_target`'s choice: the locked swing target while the lock
+/// stands, else the enemy in reach, else the enemy he remembers.
+#[inline(always)]
+fn close_choice(locked: bool, target: u32, best_idx: u32, remembers: bool) -> (u32, bool) {
+    if locked {
+        (target, false)
     } else if best_idx != u32::MAX {
         (best_idx, false)
-    } else if !joins_as_walker() && crowd < st.scan.brake.0 && committed {
-        (*s.target, true)
+    } else if remembers {
+        (target, true)
     } else {
         (u32::MAX, false)
     }
+}
+
+/// Whether soldier `i` at `p` can keep closing on the man in row `t`, the
+/// target of his melee swing: a living enemy on his level (`Levels`)
+/// within `near` (the short look and a metre while winding up, weapon
+/// reach and half a metre while recovering or defending). The row is read
+/// as it is this tick, so a comrade or a far enemy moved into it by a
+/// death sweep does not count.
+#[inline]
+fn lock_stands(f: &Field, i: usize, p: Vec2, t: u32, near: f32) -> bool {
+    (t as usize) < f.pos_prev.len()
+        && f.death_snap[t as usize] == 0
+        && f.team[t as usize] != f.team[i]
+        && f.pos_prev[t as usize].xz().distance_squared(p) <= near * near
+        && !Levels::new(f, i).apart(f, t)
 }
 
 /// Closing on `close_to` to his weapon's length, or stepping back to it
@@ -1614,5 +1657,78 @@ fn join_the_fight(f: &Field, s: &Soldier, st: &Step, d_surge: Vec2, desired: &mu
                 sidestep(i, tick, left_blocked, right_blocked, side_dir)
             };
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::bed::{Bed, Man};
+    use super::*;
+    use crate::terrain::MapKind;
+    use crate::town_layout::{WALK, WALL_Z};
+    use crate::unit_types::KIND_LIGHT;
+
+    fn man(team: u8, feet: Vec3) -> Man {
+        Man { team, kind: KIND_LIGHT, group: team as u32, feet }
+    }
+
+    /// A lock that stands is closed on; one that does not gives way to
+    /// the enemy in reach, and with nobody in reach to the enemy he
+    /// remembers, when he may go to one.
+    #[test]
+    fn a_lock_that_fell_gives_way_to_the_enemy_in_reach() {
+        assert_eq!(close_choice(true, 7, 3, true), (7, false));
+        assert_eq!(close_choice(false, 7, 3, true), (3, false));
+        assert_eq!(close_choice(false, 7, u32::MAX, true), (7, true));
+        assert_eq!(close_choice(false, 7, u32::MAX, false), (u32::MAX, false));
+    }
+
+    /// A soldier's lock stands on a living enemy a metre off; it falls
+    /// when that man is dying, when his row holds a comrade, and when it
+    /// holds an enemy 30 m away, as a death sweep can leave it.
+    #[test]
+    fn a_lock_stands_only_on_a_living_enemy_near_him() {
+        let at = Vec3::new(0.0, 0.0, 40.0);
+        let mut bed = Bed::new(
+            MapKind::Grassland,
+            2,
+            &[
+                man(0, at),
+                man(1, at + Vec3::new(0.0, 0.0, 1.0)),
+                man(0, at + Vec3::new(1.0, 0.0, 0.0)),
+                man(1, at + Vec3::new(0.0, 0.0, 30.0)),
+            ],
+        );
+        let p = at.xz();
+        let windup_near = WIDE_ACQUIRE_R + 1.0;
+        let recover_near = TYPES[KIND_LIGHT as usize].reach * 1.15 + 0.5;
+        assert!(lock_stands(&bed.field(), 0, p, 1, windup_near));
+        assert!(lock_stands(&bed.field(), 0, p, 1, recover_near));
+        assert!(!lock_stands(&bed.field(), 0, p, 2, windup_near), "a comrade");
+        assert!(!lock_stands(&bed.field(), 0, p, 3, windup_near), "an enemy 30 m away");
+        assert!(!lock_stands(&bed.field(), 0, p, 9, windup_near), "no such row");
+        bed.units.pos_prev[1] = at + Vec3::new(0.0, 0.0, 4.5);
+        assert!(lock_stands(&bed.field(), 0, p, 1, windup_near), "within wind-up reach");
+        assert!(!lock_stands(&bed.field(), 0, p, 1, recover_near), "out of melee reach during recovery");
+        bed.units.pos_prev[1] = at + Vec3::new(0.0, 0.0, 1.0);
+        bed.units.death_t[1] = 5;
+        assert!(!lock_stands(&bed.field(), 0, p, 1, windup_near), "a dying man");
+    }
+
+    /// At the foot of the wall a soldier's lock does not stand on an
+    /// enemy on the walk above him, a metre off in plan, and stands on
+    /// one beside him on the ground.
+    #[test]
+    fn a_lock_does_not_stand_across_levels() {
+        let foot = Vec3::new(0.0, 0.0, WALL_Z - 6.0);
+        let bed = Bed::new(
+            MapKind::WallDebug,
+            2,
+            &[man(0, foot), man(1, foot + Vec3::new(0.0, WALK, 1.0)), man(1, foot + Vec3::new(1.0, 0.0, 0.0))],
+        );
+        let f = bed.field();
+        let near = WIDE_ACQUIRE_R + 1.0;
+        assert!(!lock_stands(&f, 0, foot.xz(), 1, near), "the man on the walk");
+        assert!(lock_stands(&f, 0, foot.xz(), 2, near), "the man beside him");
     }
 }

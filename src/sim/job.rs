@@ -427,6 +427,16 @@ pub(crate) fn prepare_tick(
     engage_near: bool,
     tick: u32,
 ) {
+    // A job kept from another battle remembers that battle's regiments:
+    // what each archer regiment saw on its last look, the blocks searched
+    // and found clear, and why its men had their knives out.
+    if job.generation != units.generation {
+        job.archer_scans.clear();
+        job.searched.clear();
+        job.clear_members.clear();
+        job.clear_blocks.clear();
+        job.sidearm.clear();
+    }
     job.generation = units.generation;
     job.pack = None;
     job.dt = dt;
@@ -449,6 +459,7 @@ pub(crate) fn prepare_tick(
         groups,
         tracks,
         terrain,
+        nav.as_deref(),
         &on_wall,
         &job.searched,
         &job.clear_members,
@@ -635,15 +646,23 @@ fn gap_within(a: &GroupData, b: &GroupData, limit: f32) -> Option<f32> {
 }
 
 /// Whether men of block `from` can walk straight to block `to`: the
-/// planner's straight line (`NavGrid::walk_line`) between the two blocks'
-/// nearest points is clear. Always where no ground blocks (no grid). A
-/// block at the foot of a wall cannot walk to one on its walk, though
-/// their edges may be a metre or two apart seen from above.
+/// planner's straight line between the two blocks' nearest points is
+/// clear over its whole length, from `from`'s floor to `to`'s
+/// (`NavGrid::walk_line_whole_floors`). Always where no ground blocks (no
+/// grid). A block at the foot of a wall cannot walk to one on its walk,
+/// though their edges may be a metre or two apart seen from above, and a
+/// block with a wall between it and one 100 m off cannot, though the
+/// first metres of the line are open.
 fn walks_to(nav: Option<&crate::nav::NavGrid>, from: &GroupData, to: &GroupData) -> bool {
     let Some(nav) = nav else { return true };
+    if (from.over - to.over).abs() >= 3.0 {
+        return false;
+    }
     let (a, b) = (crate::formation::block_rect(from), crate::formation::block_rect(to));
     let at = b.closest(a.centre);
-    nav.walk_line(a.closest(at), at)
+    let start = a.closest(at);
+    let floor_at = |p: Vec2, gd: &GroupData| nav.drawn_ground(p).map_or(gd.floor, |g| g + gd.over);
+    nav.walk_line_whole_floors(start, floor_at(start, from), at, Some(floor_at(at, to)))
 }
 
 /// How far the men of block `from` walk to block `to` (m), within `max`
@@ -822,7 +841,7 @@ fn heading_of(groups: &Groups, g: usize, vel: Vec2) -> Option<Vec2> {
     let gd = &groups.list[g];
     let c = gd.centroid;
     match groups.goal(g) {
-        Some(goal) if !gd.standoff && goal.distance_squared(c) > 1.0 => {
+        Some(goal) if !gd.standoff.active && goal.distance_squared(c) > 1.0 => {
             Some((goal - c).normalize())
         }
         _ => (vel.length() >= 0.3).then(|| vel.normalize()),
@@ -892,7 +911,7 @@ pub(crate) fn approach_hits(
             && fd.team == gd.team
             && fd.count > 0
             && !fd.state.is_broken()
-            && !fd.skirmishing
+            && !fd.skirmish.active
             && (before(ed.centroid, f)
                 || (before(ed.centroid + side, f) && before(ed.centroid - side, f)))
     })
@@ -1032,7 +1051,7 @@ fn log_open() -> bool {
 /// contact frame. The friends a holding regiment opens for.
 fn goes_to(groups: &Groups, m: usize) -> Option<Vec2> {
     let md = &groups.list[m];
-    if md.count == 0 || md.state.is_broken() || md.standoff || md.skirmish_hold.is_some() || md.contact {
+    if md.count == 0 || md.state.is_broken() || md.stands_with_order() {
         return None;
     }
     groups.goal(m).filter(|goal| goal.distance_squared(md.centroid) > 1.0)
@@ -1227,13 +1246,20 @@ const RETREAT_REFRESH: u32 = 16;
 /// (1 + the nearest enemy's speed over its own, at most 1), in the one of
 /// RETREAT_HEADINGS headings that lies most nearly away from every
 /// unbroken enemy block on the field (the least sum of squared angular
-/// differences to their bearings), kept inside the map. None when the
-/// map's edge leaves no room: the regiment stands and shoots instead.
+/// differences to their bearings), kept inside the map. On a map with
+/// blocked ground (`nav`) the point is one the regiment walks to
+/// straight on its floor: the full run in the best heading that has it,
+/// else three quarters, a half or a quarter of the run in the best
+/// heading that has that. A regiment whose centre lies on ground nobody
+/// stands on reads no line and runs as on open ground. None when the
+/// map's edge or the stone leaves no room: the regiment stands and
+/// shoots instead.
 fn retreat_point(
     groups: &Groups,
     g: usize,
     tracks: &crate::arrows::RegTracks,
     terrain: &Terrain,
+    nav: Option<&crate::nav::NavGrid>,
 ) -> Option<Vec2> {
     use std::f32::consts::{PI, TAU};
     let gd = &groups.list[g];
@@ -1254,45 +1280,72 @@ fn retreat_point(
         }
     }
     let (_, nearest) = nearest?;
-    let mut best = (f32::MAX, 0.0f32);
-    for k in 0..RETREAT_HEADINGS {
-        let h = k as f32 / RETREAT_HEADINGS as f32 * TAU;
-        let cost: f32 = bearings
-            .iter()
-            .map(|&b| {
-                let d = (h - b).rem_euclid(TAU);
-                let d = if d > PI { TAU - d } else { d };
-                d * d
-            })
-            .sum();
-        if cost < best.0 {
-            best = (cost, h);
-        }
-    }
-    let heading = Vec2::new(best.1.cos(), best.1.sin());
+    let away_nearest = (gd.centroid - groups.list[nearest].centroid).normalize_or_zero();
+    // The headings, best first; of two alike the lower one.
+    let mut headings: Vec<(f32, f32)> = (0..RETREAT_HEADINGS)
+        .map(|k| {
+            let h = k as f32 / RETREAT_HEADINGS as f32 * TAU;
+            let cost: f32 = bearings
+                .iter()
+                .map(|&b| {
+                    let d = (h - b).rem_euclid(TAU);
+                    let d = if d > PI { TAU - d } else { d };
+                    d * d
+                })
+                .sum();
+            (cost, h)
+        })
+        .collect();
+    headings.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let best_dir = Vec2::new(headings[0].1.cos(), headings[0].1.sin());
     let their = tracks.vel.get(nearest).copied().unwrap_or(Vec2::ZERO).length();
     let ours = crate::unit_types::TYPES[gd.kind as usize].speed;
     let ratio = if their > 0.1 { (their / ours).min(1.0) } else { 0.0 };
     let dist = crate::unit_types::bow_range(gd.kind) * (1.0 + ratio);
     let (mn, mx) = (terrain.min() + 12.0, terrain.max() - 12.0);
-    let dest = (gd.centroid + heading * dist).clamp(mn, mx);
-    // A point the regiment has as good as reached (orders.rs arrival)
-    // is no run.
+    let from = gd.centroid;
     let arrive = crate::orders::ARRIVE_CLEAR;
-    (dest.distance_squared(gd.centroid) > arrive * arrive).then_some(dest)
+    let at = |h: f32, share: f32| (from + Vec2::new(h.cos(), h.sin()) * (dist * share)).clamp(mn, mx);
+    let walks = |to: Vec2| nav.is_none_or(|nav| nav.walk_line_whole_floors(from, gd.floor, to, None));
+    let dest = if walks(from) {
+        // Only headings in the away hemisphere from both the best multi-enemy
+        // bearing and the nearest threat count as a retreat: a blocked back
+        // takes a shorter clear step away or stands and shoots, never a run
+        // into the enemy.
+        headings
+            .iter()
+            .filter(|&&(_, h)| {
+                let dir = Vec2::new(h.cos(), h.sin());
+                dir.dot(best_dir) > 0.2 && dir.dot(away_nearest) > 0.2
+            })
+            .flat_map(|&(cost, h)| {
+                [1.0, 0.75, 0.5, 0.25].into_iter().map(move |share| (cost + (1.0 - share) * 0.6, at(h, share)))
+            })
+            .filter(|&(_, to)| to.distance_squared(from) > arrive * arrive && walks(to))
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .map(|(_, to)| to)?
+    } else {
+        let to = at(headings[0].1, 1.0);
+        (to.distance_squared(from) > arrive * arrive).then_some(to)?
+    };
+    Some(dest)
 }
 
 /// The run ends where the regiment stands: its own order comes back, or
 /// it dresses where it stopped. A regiment that only held (no run, so
-/// no order parked) keeps the order it has.
+/// no order parked) keeps the order it has. A broken or wiped regiment
+/// gets nothing back: its order, anchor and ranks are the rout's.
 pub(crate) fn end_skirmish(gd: &mut GroupData) {
-    gd.skirmish_hold = None;
-    gd.skirmish_to = None;
-    if !gd.skirmishing {
+    if gd.state.is_broken() || gd.count == 0 {
+        gd.skirmish.clear();
         return;
     }
-    gd.skirmishing = false;
-    gd.order = gd.skirmish_saved.take();
+    gd.skirmish.hold = None;
+    if !gd.skirmish.active {
+        return;
+    }
+    gd.skirmish.active = false;
+    gd.order = gd.skirmish.saved.take();
     if gd.order.is_none() {
         gd.anchor = gd.centroid;
         gd.reform = true;
@@ -1317,7 +1370,7 @@ fn wall_archers(groups: &Groups, terrain: &Terrain) -> Vec<bool> {
         .list
         .iter()
         .map(|gd| {
-            walled && gd.kind == crate::unit_types::KIND_ARCHER && gd.count > 0 && {
+            walled && crate::unit_types::has_missile(gd.kind) && gd.count > 0 && {
                 let c = gd.centroid;
                 let over = gd.floor - terrain.ground_at(c.x, c.y);
                 let half = crate::unit_types::half_height(gd.kind as usize);
@@ -1332,10 +1385,10 @@ fn wall_archers(groups: &Groups, terrain: &Terrain) -> Vec<bool> {
 /// for it (`approach_hits` within the approach horizon, longer while it
 /// already runs), to `retreat_point`, recomputed as it goes. The run is
 /// a Move order; the regiment's own order, and any order given during
-/// the run, waits in `skirmish_saved` and comes back when the trigger
+/// the run, waits in `skirmish.saved` and comes back when the trigger
 /// lapses. A regiment walking into an enemy block on its path within
 /// SKIRMISH_WALK_AHEAD of its leading men stands and shoots that block
-/// instead (`skirmish_hold`); an attack order's close-in march holds so
+/// instead (`skirmish.hold`); an attack order's close-in march holds so
 /// with skirmish off too, since that march is the game's own, not a
 /// point the player chose. Enemy men already in reach of the regiment's
 /// own men, with no real melee begun (the melee clock), are the block's
@@ -1351,7 +1404,7 @@ fn skirmish_reactions(
 ) {
     for (g, &up) in on_wall.iter().enumerate() {
         let gd = &groups.list[g];
-        let bows = gd.kind == crate::unit_types::KIND_ARCHER
+        let bows = crate::unit_types::has_missile(gd.kind)
             && !gd.melee
             && gd.count > 0
             && !gd.state.is_broken()
@@ -1360,13 +1413,13 @@ fn skirmish_reactions(
         // Archers on the wall (`wall_archers`) hold it: no run, whatever
         // the skirmish switch says. The switch stays as the player set it,
         // so the run comes back once the regiment is off the wall.
-        let able = bows && gd.skirmish && !up;
+        let able = bows && gd.skirmish.mode && !up;
         let closing = bows
-            && !gd.skirmishing
-            && !gd.standoff
+            && !gd.skirmish.active
+            && !gd.standoff.active
             && matches!(gd.order, Some(crate::orders::Order::Attack(_)));
         if !able && !closing {
-            if gd.skirmishing || gd.skirmish_hold.is_some() {
+            if gd.skirmish.active || gd.skirmish.hold.is_some() {
                 end_skirmish(&mut groups.list[g]);
             }
             continue;
@@ -1375,10 +1428,10 @@ fn skirmish_reactions(
         // the run's own move arriving) is the one the run parks; the
         // run's move is the auto Move order below.
         let runs_move = gd.auto_order && matches!(gd.order, Some(crate::orders::Order::Move(_)));
-        if gd.skirmishing && !runs_move {
+        if gd.skirmish.active && !runs_move {
             let new = gd.order;
             if new.is_some() {
-                groups.list[g].skirmish_saved = new;
+                groups.list[g].skirmish.saved = new;
             }
         }
         // The regiment's look at the field, every ARCHER_LOOK ticks;
@@ -1409,12 +1462,12 @@ fn skirmish_look(
     let gl: &Groups = groups;
     let gd = &gl.list[g];
     let vel = |t: usize| tracks.vel.get(t).copied().unwrap_or(Vec2::ZERO);
-    let horizon = if gd.skirmishing { APPROACH_S + SKIRMISH_RETREAT_S } else { APPROACH_S };
-    let standing = gd.order.is_none() || gd.standoff || gd.skirmish_hold.is_some();
+    let horizon = if gd.skirmish.active { APPROACH_S + SKIRMISH_RETREAT_S } else { APPROACH_S };
+    let standing = gd.order.is_none() || gd.standoff.active || gd.skirmish.hold.is_some();
     let cap = if standing { 0.8 * range } else { 1.1 * range };
     // A running regiment's path is the run's; a standing one, or one
     // without an order, has none: none of them holds.
-    let own_dir = if gd.skirmishing || gd.standoff || gd.order.is_none() {
+    let own_dir = if gd.skirmish.active || gd.standoff.active || gd.order.is_none() {
         None
     } else {
         heading_of(gl, g, vel(g))
@@ -1426,7 +1479,7 @@ fn skirmish_look(
     // stopped the regiment.
     let ahead = SKIRMISH_WALK_AHEAD.min(range - 3.0)
         + gd.lead.max(0.0)
-        + if gd.skirmish_hold.is_some() { SKIRMISH_NEAR } else { 0.0 };
+        + if gd.skirmish.hold.is_some() { SKIRMISH_NEAR } else { 0.0 };
     let mut run = able && gd.engaged;
     // The block the run is from (the nearest enemy block when the
     // regiment is engaged): what a cornered regiment shoots. `why`
@@ -1463,9 +1516,18 @@ fn skirmish_look(
             run_from = Some((gap, e as u32));
             continue;
         }
+        // A block in its path is one on its level (`GroupData::over`): a
+        // unit marching along the foot of the wall does not stand for
+        // one on the walk above its way, while a slope over 50 m on the
+        // ground stays one level.
         if let Some(dir) = own_dir
             && let Some(s) = path_hit(gl, g, dir, ahead, e)
             && hold.is_none_or(|(hs, _)| s < hs)
+            && !crate::sim::soldier::levels_apart(
+                ed.over - gd.over,
+                crate::unit_types::half_height(gd.kind as usize),
+                crate::unit_types::half_height(ed.kind as usize),
+            )
         {
             hold = Some((s, e as u32));
         }
@@ -1473,12 +1535,12 @@ fn skirmish_look(
     let hold = hold.map(|(_, e)| e);
     // A running or cornered regiment looks for its point every
     // RETREAT_REFRESH ticks; one about to run looks now.
-    let due = if gd.skirmishing || gd.skirmish_hold.is_some() {
+    let due = if gd.skirmish.active || gd.skirmish.hold.is_some() {
         tick.wrapping_add(g as u32).is_multiple_of(RETREAT_REFRESH)
     } else {
         true
     };
-    let point = if run && due { retreat_point(gl, g, tracks, terrain) } else { None };
+    let point = if run && due { retreat_point(gl, g, tracks, terrain, nav) } else { None };
     SkirmishLook { run, run_from, why, hold, due, point }
 }
 
@@ -1500,9 +1562,9 @@ fn skirmish_act(gd: &mut GroupData, g: usize, look: SkirmishLook) {
         if !due {
             // On its way, or cornered and standing, until the next look.
         } else if let Some(p) = point {
-            if !gd.skirmishing {
-                gd.skirmish_saved = gd.order;
-                gd.skirmishing = true;
+            if !gd.skirmish.active {
+                gd.skirmish.saved = gd.order;
+                gd.skirmish.active = true;
                 match run_from {
                     Some((gap, e)) => {
                         info!("regiment {g} runs (skirmish): block {e} {why}, gap {gap:.1} m")
@@ -1510,37 +1572,36 @@ fn skirmish_act(gd: &mut GroupData, g: usize, look: SkirmishLook) {
                     None => info!("regiment {g} runs (skirmish): {why}"),
                 }
             }
-            gd.skirmish_hold = None;
+            gd.skirmish.hold = None;
             gd.order = Some(crate::orders::Order::Move(p));
             gd.auto_order = true;
-            gd.skirmish_to = Some(p);
         } else {
             // Cornered: no room to run. The regiment stands and shoots
             // until room appears or the trigger lapses.
-            if gd.skirmishing {
+            if gd.skirmish.active {
                 end_skirmish(gd);
             }
             let at = run_from.map(|(_, e)| e);
-            if gd.skirmish_hold.is_none() && at.is_some() {
+            if gd.skirmish.hold.is_none() && at.is_some() {
                 info!("regiment {g} is cornered, stands and shoots");
                 pin_frame_at_head(gd);
             }
-            gd.skirmish_hold = at;
+            gd.skirmish.hold = at;
         }
     } else {
-        if gd.skirmishing {
+        if gd.skirmish.active {
             end_skirmish(gd);
             info!("regiment {g} ends its run (skirmish)");
-        } else if hold != gd.skirmish_hold {
+        } else if hold != gd.skirmish.hold {
             match hold {
                 Some(e) => info!("regiment {g} stands and shoots at block {e} in its path"),
                 None => info!("regiment {g} walks on"),
             }
-            if gd.skirmish_hold.is_none() {
+            if gd.skirmish.hold.is_none() {
                 pin_frame_at_head(gd);
             }
         }
-        gd.skirmish_hold = hold;
+        gd.skirmish.hold = hold;
     }
 }
 
@@ -1565,6 +1626,7 @@ fn archer_fire_solutions(
     groups: &mut Groups,
     tracks: &crate::arrows::RegTracks,
     terrain: &Terrain,
+    nav: Option<&crate::nav::NavGrid>,
     on_wall: &[bool],
     last_searched: &[bool],
     clear_members: &[Vec<u32>],
@@ -1595,7 +1657,7 @@ fn archer_fire_solutions(
     };
     let shoot_at: Vec<Option<ShootAt>> = (0..n_groups)
         .zip(other_blocks.iter_mut())
-        .map(|(g, others)| bows_target(gl, g, tracks, terrain, on_wall[g], &dry, &mut scans[g], &mut search_blocks[g], others, tick))
+        .map(|(g, others)| bows_target(gl, g, tracks, (terrain, nav), on_wall[g], &dry, &mut scans[g], &mut search_blocks[g], others, tick))
         .collect();
     // The card's firing mark: a fire solution, arrows to spend on it and,
     // in a search, clear men to shoot (the lists of the last tick run).
@@ -1632,17 +1694,14 @@ fn stand_off(groups: &mut Groups, g: usize, tracks: &crate::arrows::RegTracks, t
     let vel = |t: usize| tracks.vel.get(t).copied().unwrap_or(Vec2::ZERO);
     let gd = &groups.list[g];
     // With swords out the order is a charge like any infantry's.
-    let archer = gd.kind == crate::unit_types::KIND_ARCHER
+    let archer = crate::unit_types::has_missile(gd.kind)
         && !gd.melee
         && gd.count > 0
         && !gd.state.is_broken();
     let target = match gd.order {
         Some(crate::orders::Order::Attack(t)) if archer => t,
         _ => {
-            let gd = &mut groups.list[g];
-            gd.standoff = false;
-            gd.standoff_target = None;
-            gd.fire_place = None;
+            groups.list[g].standoff.clear();
             return;
         }
     };
@@ -1651,29 +1710,33 @@ fn stand_off(groups: &mut Groups, g: usize, tracks: &crate::arrows::RegTracks, t
         return;
     }
     let t_vel = vel(target as usize);
-    let fresh = gd.standoff_target != Some(target);
+    let fresh = gd.standoff.target != Some(target);
     if on_wall {
         // It stands where it is, as a fresh order in range does: the
         // frame freezes where the men stand, and nothing turns. Out of
-        // range its men shoot at will (`bows_target`).
-        if fresh || !gd.standoff {
+        // range its men shoot at will (`bows_target`). A regiment in its
+        // spots on the walk keeps its frame at the spots' origin: its
+        // centroid may lie metres off it, in a drum it stands on both
+        // sides of.
+        if fresh || !gd.standoff.active {
             info!(
                 "regiment {g} stands on the wall for its target {target} (gap {:.1} m, in range {})",
                 edge_gap(gd, td),
                 in_bow_range(gd, td, t_vel, terrain)
             );
         }
+        let hold_walk = crate::formation::walk_of(gd).is_some();
         let gd = &mut groups.list[g];
-        if (fresh || !gd.standoff) && gd.anchor.distance(gd.centroid) > 2.0 {
+        if (fresh || !gd.standoff.active) && !hold_walk && gd.anchor.distance(gd.centroid) > 2.0 {
             gd.anchor = gd.centroid;
         }
-        gd.standoff_target = Some(target);
-        gd.standoff = true;
-        gd.fire_place = None;
+        gd.standoff.target = Some(target);
+        gd.standoff.active = true;
+        gd.standoff.fire_place = None;
         return;
     }
     let place = firing_place(gd, td, t_vel, terrain);
-    let was = gd.standoff && !fresh;
+    let was = gd.standoff.active && !fresh;
     // A fresh order shoots where it stands when it can; a standing
     // regiment stands until the frame it holds is out of range; a
     // marching one halts where its leading men arrive at the firing
@@ -1684,7 +1747,7 @@ fn stand_off(groups: &mut Groups, g: usize, tracks: &crate::arrows::RegTracks, t
     let halts = !fresh && !holds && head_arrived(gd, place) && frame_in_bow_range(gd, place, td, t_vel, terrain);
     let now = if fresh { in_bow_range(gd, td, t_vel, terrain) } else { holds || halts };
     let to_target = td.centroid - gd.centroid;
-    if now != gd.standoff || fresh {
+    if now != gd.standoff.active || fresh {
         let gap = edge_gap(gd, td);
         let reach = bow_reach_toward(gd, gd.centroid, td, t_vel, terrain);
         info!(
@@ -1697,9 +1760,9 @@ fn stand_off(groups: &mut Groups, g: usize, tracks: &crate::arrows::RegTracks, t
         );
     }
     let gd = &mut groups.list[g];
-    gd.standoff_target = Some(target);
-    gd.standoff = now;
-    gd.fire_place = Some(place);
+    gd.standoff.target = Some(target);
+    gd.standoff.active = now;
+    gd.standoff.fire_place = Some(place);
     if now && !was {
         // Entering the stand-off pins the frame: a march pins it to
         // the firing place its men already walk to, with the slots
@@ -1730,7 +1793,8 @@ fn stand_off(groups: &mut Groups, g: usize, tracks: &crate::arrows::RegTracks, t
 }
 
 /// What one archer regiment's bows shoot at this tick, and the blocks
-/// its men search in (`search_in`). `on_wall`: the regiment stands on the
+/// its men search in (`search_in`). `ground`: the map, and its grid if
+/// it has one. `on_wall`: the regiment stands on the
 /// wall (`wall_archers`). `dry`: a block the last run searched and found
 /// no clear man in.
 #[inline]
@@ -1739,7 +1803,7 @@ fn bows_target(
     gl: &Groups,
     g: usize,
     tracks: &crate::arrows::RegTracks,
-    terrain: &Terrain,
+    (terrain, nav): (&Terrain, Option<&crate::nav::NavGrid>),
     on_wall: bool,
     dry: &impl Fn(u32) -> bool,
     scan: &mut ArcherScan,
@@ -1750,7 +1814,7 @@ fn bows_target(
     let n_groups = gl.list.len();
     let vel = |t: usize| tracks.vel.get(t).copied().unwrap_or(Vec2::ZERO);
     let gd = &gl.list[g];
-    if gd.kind != crate::unit_types::KIND_ARCHER
+    if !crate::unit_types::has_missile(gd.kind)
         || gd.melee
         || gd.count == 0
         || gd.state.is_broken()
@@ -1789,8 +1853,13 @@ fn bows_target(
             let Some(gap) = gap_within(gd, eg, range * 1.5) else {
                 continue;
             };
+            // A block coming for the regiment is one whose men walk to
+            // it straight (`walks_to`): one marching along the far side
+            // of the wall the regiment stands on, or behind, is coming
+            // for nobody up there.
             if danger.is_none_or(|(bg, _)| gap < bg)
                 && approach_hits(gl, g, e, vel(e), APPROACH_S, range * 0.8)
+                && walks_to(nav, eg, gd)
             {
                 danger = Some((gap, e));
             }
@@ -1816,7 +1885,7 @@ fn bows_target(
     // A regiment standing instead of walking into an enemy block
     // shoots that block, whatever its order and fire at will say,
     // unless a block is coming for it.
-    let held = gd.skirmish_hold.map(|h| h as usize).filter(|&h| live(h));
+    let held = gd.skirmish.hold.map(|h| h as usize).filter(|&h| live(h));
     // Fire at will: the block coming for the regiment, every man on it
     // (with skirmish on, the run takes the regiment away before this);
     // else the nearest block in range that is not in melee; else the men
@@ -1849,7 +1918,7 @@ fn bows_target(
         }
         // On the march the bows stay down; a cornered regiment
         // shoots at will.
-        Some(crate::orders::Order::Move(_)) if gd.skirmish_hold.is_none() => return None,
+        Some(crate::orders::Order::Move(_)) if gd.skirmish.hold.is_none() => return None,
         // The ordered target, once standing off, unless a block is
         // coming for the regiment: the men turn their bows on that
         // one first, whatever the order. At a block in melee the
@@ -1857,10 +1926,10 @@ fn bows_target(
         // stands with its target out of range: its men shoot at will
         // meanwhile.
         Some(crate::orders::Order::Attack(t))
-            if gd.skirmish_hold.is_none() && danger.is_none() =>
+            if gd.skirmish.hold.is_none() && danger.is_none() =>
         {
             let t = t as usize;
-            if !gd.standoff || !live(t) {
+            if !gd.standoff.active || !live(t) {
                 return None;
             }
             if on_wall && !in_bow_range(gd, &gl.list[t], vel(t), terrain) {
@@ -2010,14 +2079,16 @@ fn loft_blocks(groups: &Groups, terrain: &Terrain) -> [Vec<crate::arrows::LoftBl
 }
 
 /// How far a shaft aimed at a man he sees whole can come down from him:
-/// the bow's widest miss (`missile::AIM_ERR`) at the farthest a man
-/// shoots (`bow_reach`), across and along the line, plus the ground a
+/// the widest miss of a bow (`MissileSpec::aim_err`) at the farthest a man
+/// shoots with it (`bow_reach`), for the kind where that is most, across
+/// and along the line, plus the ground a
 /// shaft falling at 45 degrees covers while it crosses the strike band
 /// (arrows.rs). A man with no man of the shooters' side within it is one
 /// a shaft can be aimed at without landing on a friend of the shooter.
 pub(crate) fn clear_reach() -> f32 {
-    crate::unit_types::missile::AIM_ERR
-        * crate::unit_types::bow_reach(crate::unit_types::KIND_ARCHER)
+    (0..crate::unit_types::NUM_KINDS as u8)
+        .filter_map(|kind| crate::unit_types::missile_of(kind).map(|m| m.aim_err * crate::unit_types::bow_reach(kind)))
+        .fold(0.0, f32::max)
         * std::f32::consts::SQRT_2
         + crate::unit_types::tallest()
         + crate::arrows::STRIKE_MARGIN
@@ -2083,7 +2154,7 @@ fn sidearm_reasons(
         .enumerate()
         .map(|(g, gd)| {
             let mut arm = Sidearm::default();
-            if gd.kind != crate::unit_types::KIND_ARCHER || gd.count == 0 {
+            if !crate::unit_types::missile_of(gd.kind).is_some_and(|m| m.sidearm) || gd.count == 0 {
                 return arm;
             }
             // The look at the blocks about, every ARCHER_LOOK ticks; the
@@ -2136,13 +2207,10 @@ fn resolve_orders(groups: &Groups, routes: &crate::sim::route::Routes) -> Vec<Op
             // Archer stand-off: in range of the ordered target — stand
             // and shoot (the order survives; the chase resumes if the
             // target moves out of range). A regiment that would walk into
-            // an enemy block stands and shoots as well (`skirmish_hold`).
-            if gd.standoff || gd.skirmish_hold.is_some() {
-                return None;
-            }
+            // an enemy block stands and shoots as well (`skirmish.hold`).
             // Contact frame (frontline.rs): the regiment holds its slots
             // around the frame instead of chasing the target's center.
-            if gd.contact {
+            if gd.stands_with_order() {
                 return None;
             }
             groups.goal(g).map(|goal| routes.frame(g, goal))
@@ -2156,7 +2224,7 @@ fn resolve_orders(groups: &Groups, routes: &crate::sim::route::Routes) -> Vec<Op
 /// (orders.rs `goal` in the charge), whether or not the regiment holds a
 /// contact frame. None for a regiment with no attack order on a living
 /// target, one standing off to shoot, or one whose contact frame was laid
-/// with no straight walk to the target (`GroupData::contact_reach`: it
+/// with no straight walk to the target (`ContactState::reach`: it
 /// has dropped its route, sim/route.rs `walks_to`, and its soldiers take
 /// their places in the frame). Its soldiers still running in
 /// after the crash has ended head there (sim/soldier/ `keep_running_in`).
@@ -2167,9 +2235,9 @@ fn run_goals(groups: &Groups, routes: &crate::sim::route::Routes) -> Vec<Option<
             match gd.order {
                 Some(crate::orders::Order::Attack(t))
                     if groups.list[t as usize].count > 0
-                        && !gd.standoff
-                        && gd.skirmish_hold.is_none()
-                        && (!gd.contact || gd.contact_reach) =>
+                        && !gd.standoff.active
+                        && gd.skirmish.hold.is_none()
+                        && (!gd.contact.active || gd.contact.reach) =>
                 {
                     Some(routes.frame(g, groups.list[t as usize].centroid))
                 }
@@ -2231,7 +2299,7 @@ fn snapshot_regiments(job: &mut TickJob, groups: &Groups, terrain: &Terrain) {
     let engaged: Vec<bool> = groups.list.iter().map(|g| g.engaged).collect();
     // Regiments holding a contact frame (frontline.rs): their fight is
     // ahead of them, and their men never step back to dress.
-    let contact: Vec<bool> = groups.list.iter().map(|g| g.contact).collect();
+    let contact: Vec<bool> = groups.list.iter().map(|g| g.contact.active).collect();
     // Where each regiment in melee has its fight, and for how long.
     let fight_point: Vec<Option<Vec2>> = groups.list.iter().map(|g| g.fight_point).collect();
     let fight_line: Vec<f32> = groups.list.iter().map(|g| g.fight_line).collect();
@@ -2263,7 +2331,7 @@ fn snapshot_regiments(job: &mut TickJob, groups: &Groups, terrain: &Terrain) {
     // Charge phase: the run home (speed boost feeds the per-unit
     // SWING_CHARGE predicate too — momentum the sim can see).
     // The crash of a charge keeps the charge pace (frontline.rs).
-    let charging: Vec<bool> = groups.list.iter().map(|g| g.charging || g.crashing).collect();
+    let charging: Vec<bool> = groups.list.iter().map(|g| g.charge.active || g.charge.crashing).collect();
     // Fatigue locomotion: tired legs are slow legs, and exhausted
     // regiments cannot sprint the charge home (MTW1 "cannot run or
     // charge"; fleeing men tire too — pursuit catches them).
@@ -2388,13 +2456,13 @@ mod tests {
             archers.floor = terrain.height_at(0.0, 0.0);
             if ordered {
                 archers.order = Some(crate::orders::Order::Attack(1));
-                archers.standoff = true;
+                archers.standoff.active = true;
             }
             // Two wide lines straight ahead, 60 m and 105 m off, both in
             // range.
             let gl = Groups { list: vec![archers, enemy(Vec2::new(0.0, 60.0)), enemy(Vec2::new(0.0, 105.0))] };
             let (mut scan, mut search_in, mut others) = (ArcherScan::default(), Vec::new(), Vec::new());
-            let s = bows_target(&gl, 0, &tracks, &terrain, false, &|_: u32| false, &mut scan, &mut search_in, &mut others, 0);
+            let s = bows_target(&gl, 0, &tracks, (&terrain, None), false, &|_: u32| false, &mut scan, &mut search_in, &mut others, 0);
             (s.map(|s| s.t), others.iter().map(|&(b, _)| b).collect::<Vec<u32>>())
         };
         assert_eq!(shoot(false), (Some(1), vec![2]), "at will: the nearer block, the other as well");
@@ -2474,7 +2542,7 @@ mod tests {
         let anchor = Vec2::new(20.9, lane.across.1 - 2.0 * pitch.y);
         for centroid in [Vec2::new(30.0, -145.0), anchor] {
             let mut gd = holder(anchor, centroid);
-            (gd.files, gd.lane) = (40, true);
+            (gd.files, gd.lane.active) = (40, true);
             let groups = one(gd);
             let (front, back) = room_around(&groups, &terrain, 0);
             assert!(front == 0.0 && back <= 1.0, "the room with the men about {centroid}: {front} m ahead, {back} m behind");
@@ -2540,5 +2608,167 @@ mod tests {
         assert_eq!((front, back), units_room(&groups, 0, &rect));
         assert_eq!(front, OPEN_ROOM_MAX);
         assert!((back - 5.0).abs() < 1e-4, "the room behind is {back}");
+    }
+    /// Archers in skirmish mode on a run to `to`, their own Move order to
+    /// `own` parked.
+    fn on_a_run(to: Vec2, own: Vec2) -> GroupData {
+        let mut gd = holder(Vec2::ZERO, Vec2::new(3.0, -8.0));
+        gd.skirmish.active = true;
+        gd.skirmish.saved = Some(crate::orders::Order::Move(own));
+        gd.order = Some(crate::orders::Order::Move(to));
+        gd.auto_order = true;
+        gd
+    }
+
+    /// The skirmish pass on tick 0, when regiment 0's look is due, with
+    /// nobody on the wall.
+    fn react(groups: &mut Groups, terrain: &Terrain) {
+        let on_wall = vec![false; groups.list.len()];
+        skirmish_reactions(groups, &crate::arrows::RegTracks::default(), terrain, None, &on_wall, 0);
+    }
+
+    /// A steady regiment whose run ends gets its own order back. One that
+    /// breaks on its run gets none, routing or rallied, and rallies where
+    /// its rout ended.
+    #[test]
+    fn archers_that_break_on_a_skirmish_run_get_no_order_back() {
+        use crate::orders::{Order, RegState};
+        let terrain = build_terrain(MapKind::Grassland);
+        let (to, own) = (Vec2::new(0.0, -90.0), Vec2::new(0.0, 250.0));
+        let mut steady = one(on_a_run(to, own));
+        react(&mut steady, &terrain);
+        assert!(steady.list[0].order == Some(Order::Move(own)), "with no enemy near the run ends and its own order is back");
+
+        let mut groups = one(on_a_run(to, own));
+        groups.list[0].on_break(7);
+        react(&mut groups, &terrain);
+        let gd = &groups.list[0];
+        assert!(gd.state == RegState::Routing { since: 7 });
+        assert!(gd.order.is_none() && gd.skirmish.saved.is_none() && !gd.skirmish.active, "routing: no order, nothing parked");
+        assert!(gd.skirmish.mode, "skirmish mode stays on");
+        // The rout carries it 60 m back before it rallies.
+        groups.list[0].centroid = Vec2::new(3.0, -68.0);
+        groups.list[0].on_rally();
+        react(&mut groups, &terrain);
+        let gd = &groups.list[0];
+        assert!(gd.order.is_none(), "rallied: no order");
+        assert_eq!(gd.anchor, gd.centroid);
+        assert!(gd.reform);
+
+        // A broken regiment that kept a run and a parked order: the end of
+        // the run hands nothing back and leaves its frame alone.
+        let mut gd = on_a_run(to, own);
+        (gd.state, gd.order) = (RegState::Shattered, None);
+        end_skirmish(&mut gd);
+        assert!(gd.order.is_none() && gd.skirmish.saved.is_none() && !gd.skirmish.active);
+        assert_eq!(gd.anchor, Vec2::ZERO);
+        assert!(!gd.reform);
+    }
+
+    /// Archers halted on a skirmish run stand where they are: the order
+    /// the run parked does not come back when the run would have ended.
+    #[test]
+    fn archers_halted_on_a_skirmish_run_keep_no_order() {
+        let terrain = build_terrain(MapKind::Grassland);
+        let mut groups = one(on_a_run(Vec2::new(0.0, -90.0), Vec2::new(0.0, 250.0)));
+        crate::orders::halt_regiment(&mut groups.list[0]);
+        let gd = &groups.list[0];
+        assert!(gd.order.is_none() && gd.skirmish.saved.is_none() && !gd.skirmish.active && !gd.auto_order);
+        assert_eq!(gd.anchor, gd.centroid);
+        react(&mut groups, &terrain);
+        let gd = &groups.list[0];
+        assert!(gd.order.is_none() && gd.skirmish.saved.is_none() && !gd.skirmish.active);
+        assert!(gd.skirmish.mode, "skirmish mode stays on");
+    }
+
+    /// Archers on the wall told to shoot, their men 5 m along the walk
+    /// from their frame: in their spots on the walk they keep the frame at
+    /// the spots' origin; with no spots the frame goes to where they stand.
+    #[test]
+    fn archers_in_their_spots_on_the_walk_keep_their_frame_when_told_to_shoot() {
+        let terrain = build_terrain(MapKind::WallDebug);
+        let at = Vec2::new(60.0, crate::town_layout::WALL_Z);
+        let stand = |spots: bool, active_lane: bool| {
+            let mut archers = holder(at, at + Vec2::new(5.0, 0.0));
+            archers.order = Some(crate::orders::Order::Attack(1));
+            archers.lane.active = active_lane;
+            archers.facing = crate::formation::walk_facing();
+            if spots {
+                let kind = crate::unit_types::KIND_ARCHER;
+                let spacing = crate::formation::FormSpacing::Normal;
+                let pitch = crate::formation::lane_pitch(spacing, kind);
+                let offs = crate::formation::slot_offsets(200, 50, pitch, crate::formation::lane_stagger(spacing, kind));
+                let u0 = crate::town_layout::lane_u(at.x) - 24.5 * pitch.x;
+                archers.lane.walk = Some(crate::formation::WalkSpots::new(at, offs, u0, spacing, kind));
+            }
+            let out = at + Vec2::new(0.0, 80.0);
+            let mut enemy = GroupData::new(1, crate::unit_types::KIND_HEAVY, out, 200);
+            (enemy.shape, enemy.files, enemy.facing, enemy.centroid) = (FormShape::Rect, 50, facing_of(-Vec2::Y), out);
+            let mut groups = Groups { list: vec![archers, enemy] };
+            stand_off(&mut groups, 0, &crate::arrows::RegTracks::default(), &terrain, true);
+            groups.list.swap_remove(0)
+        };
+        let in_spots = stand(true, true);
+        assert!(in_spots.standoff.active && in_spots.standoff.target == Some(1));
+        assert_eq!(in_spots.anchor, in_spots.lane.walk.as_ref().expect("spots").at);
+        let loose = stand(false, true);
+        assert!(loose.standoff.active);
+        assert_eq!(loose.anchor, loose.centroid);
+        let stale_spots = stand(true, false);
+        assert_eq!(stale_spots.anchor, stale_spots.centroid, "spots off the lane do not hold the frame");
+    }
+
+    /// Archers backed up near the curtain wall with an enemy block closing
+    /// on them from the plain never pick a retreat point toward the enemy,
+    /// and stand and shoot (`None`) when boxed close against the wall.
+    #[test]
+    fn cornered_archers_by_the_wall_never_retreat_into_the_enemy() {
+        use crate::town_layout::{WALK, WALL_HALF, WALL_Z};
+        let terrain = build_terrain(MapKind::WallDebug);
+        let nav = crate::nav::NavGrid::build(&terrain).expect("a wall map has a grid");
+        // 25 m out from the wall, enemy 45 m further out: a shorter retreat
+        // away from the enemy stays in the away hemisphere.
+        let archers_at = Vec2::new(-105.0, WALL_Z + WALL_HALF + 25.0);
+        let enemy_at = archers_at + Vec2::new(0.0, 45.0);
+        let make = |a_pos: Vec2, foes: &[Vec2]| {
+            let mut archers = GroupData::new(0, crate::unit_types::KIND_ARCHER, a_pos, 100);
+            archers.centroid = a_pos;
+            archers.floor = terrain.height_at(a_pos.x, a_pos.y);
+            let mut list = vec![archers];
+            for &f_pos in foes {
+                let mut e = GroupData::new(1, crate::unit_types::KIND_HEAVY, f_pos, 200);
+                e.centroid = f_pos;
+                e.floor = terrain.height_at(f_pos.x, f_pos.y);
+                list.push(e);
+            }
+            Groups { list }
+        };
+        let groups = make(archers_at, &[enemy_at]);
+        if let Some(dest) = retreat_point(&groups, 0, &crate::arrows::RegTracks::default(), &terrain, Some(&nav)) {
+            assert!(
+                (dest - archers_at).dot(archers_at - enemy_at) >= 0.0,
+                "retreat {dest} went toward enemy {enemy_at} from {archers_at}"
+            );
+        }
+        // Boxed 4 m out from the wall with enemies in front and on both
+        // flanks: no clear retreat away exists, so they stand and shoot.
+        let boxed = Vec2::new(-105.0, WALL_Z + WALL_HALF + 4.0);
+        let groups = make(boxed, &[boxed + Vec2::new(0.0, 20.0), boxed + Vec2::new(-20.0, 8.0), boxed + Vec2::new(20.0, 8.0)]);
+        assert_eq!(retreat_point(&groups, 0, &crate::arrows::RegTracks::default(), &terrain, Some(&nav)), None);
+
+        // An overhanging block on the walk above cannot be walked straight
+        // to from a block on the ground below (`walks_to`).
+        let mut on_walk = GroupData::new(0, crate::unit_types::KIND_ARCHER, Vec2::new(-105.0, WALL_Z), 200);
+        (on_walk.shape, on_walk.files, on_walk.facing) = (FormShape::Rect, 20, crate::formation::walk_facing());
+        on_walk.centroid = Vec2::new(-105.0, WALL_Z);
+        on_walk.floor = terrain.ground_at(-105.0, WALL_Z) + WALK;
+        on_walk.over = WALK;
+        let mut below = GroupData::new(1, crate::unit_types::KIND_HEAVY, Vec2::new(-105.0, WALL_Z + WALL_HALF + 2.0), 200);
+        (below.shape, below.files, below.facing) = (FormShape::Rect, 20, facing_of(-Vec2::Y));
+        below.centroid = below.anchor;
+        below.floor = terrain.ground_at(below.centroid.x, below.centroid.y);
+        below.over = 0.0;
+        assert!(!walks_to(Some(&nav), &below, &on_walk));
+        assert!(!walks_to(Some(&nav), &on_walk, &below));
     }
 }

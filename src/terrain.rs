@@ -233,6 +233,11 @@ pub struct Terrain {
     /// World-space min corner.
     pub origin: Vec2,
     dirty: Vec<bool>,
+    /// A crater was carved since the map was built.
+    deformed: bool,
+    /// Goes up each time the same map is built again in place of a
+    /// deformed one (`rebuilt`), so the chunks know to follow.
+    generation: u64,
 }
 
 impl Terrain {
@@ -246,6 +251,18 @@ impl Terrain {
             (self.verts_x - 1) / CHUNK_CELLS,
             (self.verts_z - 1) / CHUNK_CELLS,
         )
+    }
+
+    /// Whether a crater was carved since the map was built.
+    pub fn is_deformed(&self) -> bool {
+        self.deformed
+    }
+
+    /// The same map as it was built, in place of this one.
+    pub(crate) fn rebuilt(&self) -> Terrain {
+        let mut terrain = build_terrain(self.kind);
+        terrain.generation = self.generation + 1;
+        terrain
     }
 
     /// The vertex heights, row-major [z][x] (`grid_verts` wide and deep):
@@ -435,35 +452,17 @@ impl Terrain {
     /// blocked ground pass that.
     #[inline]
     pub fn body_free(&self, x: f32, z: f32, r: f32, dx: f32, dz: f32) -> bool {
-        self.free(Vec2::new(x, z), r, Vec2::new(dx, dz), None)
-    }
-
-    /// `body_free` for a man whose feet are at `feet`: the ground read on
-    /// the floor he stands on (`body_touch_on`), and his centre on his open
-    /// floor (`blocked_on`).
-    #[inline]
-    pub fn body_free_on(&self, x: f32, z: f32, feet: f32, r: f32, dx: f32, dz: f32) -> bool {
-        self.free(Vec2::new(x, z), r, Vec2::new(dx, dz), Some(feet))
-    }
-
-    /// `body_free` and `body_free_on`: the ground read at `feet`, or as the
-    /// mask holds it with none.
-    #[inline]
-    fn free(&self, c: Vec2, r: f32, heading: Vec2, feet: Option<f32>) -> bool {
-        let blocked = match feet {
-            Some(feet) => self.blocked_on(c.x, c.y, feet),
-            None => self.blocked_at(c.x, c.y),
-        };
-        if blocked {
+        if self.blocked_at(x, z) {
             return false;
         }
-        let dir = heading.normalize_or_zero();
+        let c = Vec2::new(x, z);
+        let dir = Vec2::new(dx, dz).normalize_or_zero();
         if r == 0.0 || dir == Vec2::ZERO {
             return true;
         }
-        match self.touch(c + dir * BODY_PROBE, r, feet) {
+        match self.touch(c + dir * BODY_PROBE, r, None) {
             None => true,
-            Some((deep, _)) => deep <= BODY_SKIN || self.touch(c, r, feet).is_some_and(|(here, _)| deep <= here + 0.1 * BODY_SKIN),
+            Some((deep, _)) => deep <= BODY_SKIN || self.touch(c, r, None).is_some_and(|(here, _)| deep <= here + 0.1 * BODY_SKIN),
         }
     }
 
@@ -537,22 +536,22 @@ impl Terrain {
     }
 
     /// The room a man whose feet are at `feet` has at `(x, z)` on a drum's
-    /// floor: how far his body (`body_radius`) is from the stone and drops
-    /// he meets there (`body_touch_on`), the body's radius where it meets
-    /// none. None off the drums' floor cells.
+    /// floor: how far his body of radius `r` (`body_radius_of`) is from the
+    /// stone and drops he meets there (`body_touch_on`), the body's radius
+    /// where it meets none. None off the drums' floor cells.
     #[inline]
-    pub fn room_on(&self, x: f32, z: f32, feet: f32) -> Option<f32> {
+    pub fn room_on_r(&self, x: f32, z: f32, feet: f32, r: f32) -> Option<f32> {
         self.floor_cell(x, z)?;
-        let r = self.body_radius();
         Some(self.touch(Vec2::new(x, z), r, Some(feet)).map_or(r, |(deep, _)| r - deep))
     }
 
-    /// The way a man whose feet are at `feet` at `(x, z)` gets more room on
-    /// his floor (`room_on`): the way his body is moved off the stone and
-    /// drops he meets (`body_touch_on`). Zero where it meets none.
+    /// The way a man of body radius `r` whose feet are at `feet` at
+    /// `(x, z)` gets more room on his floor (`room_on_r`): the way his body
+    /// is moved off the stone and drops he meets (`body_touch_on`). Zero
+    /// where it meets none.
     #[inline]
-    pub fn room_way(&self, x: f32, z: f32, feet: f32) -> Vec2 {
-        self.touch(Vec2::new(x, z), self.body_radius(), Some(feet)).map_or(Vec2::ZERO, |(_, out)| out)
+    pub fn room_way_r(&self, x: f32, z: f32, feet: f32, r: f32) -> Vec2 {
+        self.touch(Vec2::new(x, z), r, Some(feet)).map_or(Vec2::ZERO, |(_, out)| out)
     }
 
     /// `slope_at` for a man whose feet are at `feet`: on a drum's floor
@@ -1071,6 +1070,14 @@ impl Terrain {
         if self.kind.has_blocked_ground() { crate::sim::soldier::ready_body() * 0.5 } else { 0.0 }
     }
 
+    /// `body_radius` for a soldier of `kind`: the radius his own body keeps
+    /// off blocked ground (unit_types.rs `body_radius`). The regiment's
+    /// lanes and places on a walk are laid out with `body_radius`.
+    #[inline]
+    pub fn body_radius_of(&self, kind: u8) -> f32 {
+        if self.kind.has_blocked_ground() { crate::sim::soldier::stone_radius(kind as usize) } else { 0.0 }
+    }
+
     /// Wading slow multiplier: WADE_SLOW inside the channel, 1.0 on
     /// land — and on the bridge deck, which stays dry. Applied next to
     /// the slope penalty in the movement pass.
@@ -1087,7 +1094,30 @@ impl Terrain {
         }
     }
 
-    /// Carve a crater: smooth depression + small raised rim. Marks chunks dirty.
+    /// Whether the ground at vertex `(x, z)` carries the town's stone: a
+    /// cell at the vertex reaches into a block of the wall's pieces
+    /// (town_layout.rs `FineGround::by_a_piece`). The pieces, their floors
+    /// and their stone columns stand at fixed heights over the drawn ground
+    /// (`ground_at`), which reads the four vertices of a cell. A cell is no
+    /// wider than a block, so a cell that reaches into a block has a corner
+    /// in it: the vertex or one of its eight neighbours.
+    fn holds_stone(&self, x: usize, z: usize) -> bool {
+        let Some(fine) = self.fine.as_ref() else {
+            return false;
+        };
+        let (x1, z1) = ((x + 1).min(self.verts_x - 1), (z + 1).min(self.verts_z - 1));
+        (z.saturating_sub(1)..=z1).any(|vz| {
+            (x.saturating_sub(1)..=x1).any(|vx| {
+                let p = self.origin + Vec2::new(vx as f32, vz as f32) * CELL;
+                fine.by_a_piece(p.x, p.y)
+            })
+        })
+    }
+
+    /// Carve a crater: smooth depression + small raised rim. Marks chunks
+    /// dirty. A vertex whose ground carries the town's stone
+    /// (`holds_stone`) keeps its height, so the stone stays on its ground,
+    /// and a crater that moves no vertex leaves the terrain as it was.
     pub fn carve_crater(&mut self, center: Vec2, radius: f32, depth: f32) {
         let rim_r = radius * 1.35;
         let gmin = ((center - rim_r - self.origin) / CELL).floor();
@@ -1097,6 +1127,7 @@ impl Terrain {
         let x1 = (gmax.x as usize).min(self.verts_x - 1);
         let z1 = (gmax.y as usize).min(self.verts_z - 1);
         let mut risen = 0.0f32;
+        let mut any_changed = false;
         for z in z0..=z1 {
             for x in x0..=x1 {
                 let p = self.origin + Vec2::new(x as f32, z as f32) * CELL;
@@ -1110,6 +1141,10 @@ impl Terrain {
                 } else {
                     continue;
                 };
+                if self.holds_stone(x, z) {
+                    continue;
+                }
+                any_changed = true;
                 self.heights[z * self.verts_x + x] += dh;
                 risen = risen.max(dh);
                 if let Some(ground) = &mut self.ground {
@@ -1117,6 +1152,10 @@ impl Terrain {
                 }
             }
         }
+        if !any_changed {
+            return;
+        }
+        self.deformed = true;
         self.ground_risen += risen;
         // Refresh the blocked mask over the touched area (one vertex of
         // margin: the slope rule reads 4-neighbors). Maps without
@@ -1254,9 +1293,10 @@ pub(crate) struct TerrainChunks {
     band_material: Option<Handle<StandardMaterial>>,
     /// Every map's textures, held so a map switch finds them loaded.
     warm: Vec<Handle<Image>>,
-    /// The map the chunks show; the chunks are rebuilt when the terrain
-    /// becomes another.
-    built_for: Option<MapKind>,
+    /// The map the chunks show and its `Terrain::generation`; the chunks
+    /// are rebuilt when the terrain becomes another, or the same map
+    /// built again.
+    built_for: Option<(MapKind, u64)>,
 }
 
 const GROUND_TEXTURES: [&str; 9] = [
@@ -1714,6 +1754,8 @@ pub(crate) fn build_terrain(kind: MapKind) -> Terrain {
         classic,
         origin,
         dirty: vec![false; chunks_x * chunks_z],
+        deformed: false,
+        generation: 0,
     };
     if kind.has_wall() {
         let t = &terrain;
@@ -1854,12 +1896,12 @@ fn rebuild_chunks(
     mut commands: Commands,
     chunk_entities: Query<Entity, With<GroundChunk>>,
 ) {
-    if chunks.built_for == Some(terrain.kind) {
+    if chunks.built_for == Some((terrain.kind, terrain.generation)) {
         return;
     }
     let kind = terrain.kind;
     let t0 = Instant::now();
-    chunks.built_for = Some(kind);
+    chunks.built_for = Some((kind, terrain.generation));
     chunks.original_heights = terrain.ground_heights().to_vec();
     let material = materials.add(GroundMaterial {
         base: ground_base(),
@@ -1909,7 +1951,7 @@ fn spawn_chunks(
         .map(|path| ground_texture(&assets, path))
         .collect();
     chunks.original_heights = terrain.ground_heights().to_vec();
-    chunks.built_for = Some(terrain.kind);
+    chunks.built_for = Some((terrain.kind, terrain.generation));
     spawn_chunk_meshes(&mut commands, &terrain, &mut meshes, &mut chunks);
 }
 
@@ -2468,6 +2510,8 @@ mod tests {
             classic: true,
             origin: Vec2::ZERO,
             dirty: vec![false; CHUNKS_X * CHUNKS_Z],
+            deformed: false,
+            generation: 0,
         }
     }
 
@@ -2655,6 +2699,70 @@ mod tests {
             assert_eq!(positions[z * 33 + 32], right_positions[z * 33]);
             assert_eq!(normals[z * 33 + 32], right_normals[z * 33]);
         }
+    }
+
+    /// A crater on the curtain wall carves the grass beside it and leaves
+    /// the ground the wall's stone stands on as it was: every vertex in a
+    /// block of the pieces keeps its height, and so does the drawn ground
+    /// under every cell of those blocks. A crater that lies on the stone
+    /// alone changes nothing and marks nothing.
+    #[test]
+    fn a_crater_leaves_the_ground_under_the_stone() {
+        let mut terrain = build_terrain(MapKind::WallDebug);
+        let fine = terrain.fine().expect("the map has the wall's pieces").clone();
+        let center = Vec2::new(0.0, crate::town_layout::WALL_Z);
+        let (radius, depth) = (10.0f32, 2.0f32);
+        let rim_r = radius * 1.35;
+        let (heights, ground) = (terrain.heights.clone(), terrain.ground_heights().to_vec());
+        let (nx, nz) = fine.dims();
+        let under_stone: Vec<(Vec2, f32)> = (0..nz)
+            .flat_map(|k| (0..nx).map(move |i| (i, k)))
+            .map(|(i, k)| fine.cell_centre(i, k))
+            .filter(|c| fine.by_a_piece(c.x, c.y) && c.distance(center) < 2.0 * radius)
+            .map(|c| (c, terrain.ground_at(c.x, c.y)))
+            .collect();
+        assert!(!under_stone.is_empty(), "the crater is on the wall");
+
+        terrain.carve_crater(center, radius, depth);
+        let (mut kept, mut carved) = (0, 0);
+        for z in 0..terrain.verts_z {
+            for x in 0..terrain.verts_x {
+                let idx = z * terrain.verts_x + x;
+                let p = terrain.origin + Vec2::new(x as f32, z as f32) * CELL;
+                let d = p.distance(center);
+                let moved = (terrain.heights[idx] - heights[idx], terrain.ground_heights()[idx] - ground[idx]);
+                if fine.by_a_piece(p.x, p.y) {
+                    assert_eq!(moved, (0.0, 0.0), "the vertex at {p} is by a piece");
+                    kept += usize::from(d < radius);
+                } else if !terrain.holds_stone(x, z) && d < rim_r {
+                    // Open grass goes down by the bowl's depth there, or
+                    // up by the rim's rise.
+                    let dh = if d < radius {
+                        let t = 1.0 - (d / radius) * (d / radius);
+                        -depth * t * t
+                    } else {
+                        let t = (d - radius) / (rim_r - radius);
+                        depth * 0.12 * (1.0 - t * t)
+                    };
+                    assert_eq!(terrain.heights[idx], heights[idx] + dh, "the vertex at {p} is open grass");
+                    assert_eq!(moved.0, moved.1);
+                    carved += usize::from(dh != 0.0);
+                }
+            }
+        }
+        assert!(kept > 0 && carved > 0, "{kept} vertices by a piece in the bowl and {carved} on open grass in the crater");
+        for (c, was) in under_stone {
+            assert_eq!(terrain.ground_at(c.x, c.y), was, "the drawn ground under the stone at {c}");
+        }
+        assert!(terrain.is_deformed());
+        assert!(terrain.dirty.iter().any(|&d| d));
+
+        let mut terrain = build_terrain(MapKind::WallDebug);
+        terrain.carve_crater(center, 1.5, depth);
+        assert!(!terrain.is_deformed(), "a crater on the stone alone carves nothing");
+        assert_eq!(terrain.heights, heights);
+        assert_eq!(terrain.ground_risen(), 0.0);
+        assert!(terrain.dirty.iter().all(|&d| !d));
     }
 
     #[test]

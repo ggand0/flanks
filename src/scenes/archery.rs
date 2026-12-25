@@ -74,7 +74,7 @@ pub(crate) fn spawn_archery_test(units: &mut Units, terrain: &Terrain, groups: &
     }
     if std::env::var("FL_ARCHERY_NOSKIRMISH").is_ok() {
         for g in [1, 2] {
-            list[g].skirmish = false;
+            list[g].skirmish.mode = false;
         }
     }
     if melee {
@@ -139,7 +139,7 @@ fn spawn_archery_blocked(
     }
     if std::env::var("FL_ARCHERY_NOSKIRMISH").is_ok() {
         for g in [1, 2] {
-            list[g].skirmish = false;
+            list[g].skirmish.mode = false;
         }
     }
     info!(
@@ -183,7 +183,7 @@ fn spawn_archery_side(
     }
     if std::env::var("FL_ARCHERY_NOSKIRMISH").is_ok() {
         for g in [1, 2] {
-            list[g].skirmish = false;
+            list[g].skirmish.mode = false;
         }
     }
     info!(
@@ -221,7 +221,7 @@ fn blocked_march_report(groups: &Groups, units: &Units, g: u32) -> String {
             melee += 1;
         }
     }
-    let place = gd.fire_place.map_or("none".to_string(), |p| {
+    let place = gd.standoff.fire_place.map_or("none".to_string(), |p| {
         format!("{:.0} m off, anchor {:.0} m off", gd.centroid.distance(p), gd.anchor.distance(p))
     });
     format!(
@@ -230,13 +230,14 @@ fn blocked_march_report(groups: &Groups, units: &Units, g: u32) -> String {
         gd.lead,
         near_t,
         if near_w < f32::MAX { format!("{near_w:.0} m") } else { "-".to_string() },
-        gd.skirmish_hold,
+        gd.skirmish.hold,
     )
 }
 
 /// FL_TEST_ARCHERY bookkeeping every 4 s: archer strength + ammo, the
 /// live arrow pool, and orange's bleed.
 pub(super) fn archery_log(
+    config: Res<crate::game_state::BattleConfig>,
     groups: Res<Groups>,
     units: Res<Units>,
     arrows: Res<crate::arrows::Arrows>,
@@ -244,7 +245,7 @@ pub(super) fn archery_log(
     clock: Res<BattleClock>,
     mut next: Local<PerBattle<f32>>,
 ) {
-    if std::env::var("FL_TEST_ARCHERY").is_err() || groups.list.len() < 6 {
+    if config.scenario != crate::game_state::Scenario::Archery || groups.list.len() < 6 {
         return;
     }
     let next = next.of(&clock);
@@ -261,13 +262,13 @@ pub(super) fn archery_log(
             "{}{}{}{}{}{}{}{}{}",
             if gd.engaged { "E" } else { "-" },
             if gd.state.is_broken() { "B" } else { "-" },
-            if gd.skirmishing { "S" } else { "-" },
+            if gd.skirmish.active { "S" } else { "-" },
             if gd.order.is_some() { "O" } else { "-" },
             if gd.firing { "F" } else { "-" },
-            if gd.standoff { "H" } else { "-" },
-            if gd.skirmish_hold.is_some() { "h" } else { "-" },
+            if gd.standoff.active { "H" } else { "-" },
+            if gd.skirmish.hold.is_some() { "h" } else { "-" },
             if gd.melee { "M" } else { "-" },
-            if gd.charging { "C" } else { "-" },
+            if gd.charge.active { "C" } else { "-" },
         )
     };
     // Men of an archer regiment drawing their bows this tick.

@@ -49,12 +49,13 @@ pub(crate) fn spawn_charge_test(units: &mut Units, terrain: &Terrain, groups: &m
 /// from spawn (does the wall hold ground?), strengths per side, and the
 /// staggered headcount (stunlock watch).
 pub(super) fn charge_test_log(
+    config: Res<crate::game_state::BattleConfig>,
     groups: Res<Groups>,
     units: Res<Units>,
     clock: Res<BattleClock>,
     mut next: Local<PerBattle<f32>>,
 ) {
-    if std::env::var("FL_TEST_CHARGE").is_err() || groups.list.len() < 4 {
+    if config.scenario != crate::game_state::Scenario::Charge || groups.list.len() < 4 {
         return;
     }
     let next = next.of(&clock);

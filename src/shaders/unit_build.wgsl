@@ -88,6 +88,16 @@ struct Regiment {
     flags: u32,
 };
 
+// Kinds the uniform, the counters and the draw arguments have room for
+// (render_units_gpu.rs MAX_KINDS), the camera's buckets, kind * NUM_LODS +
+// level, and the caster lists, cascade * MAX_KINDS + kind.
+const MAX_KINDS: u32 = 8u;
+const MAX_BUCKETS: u32 = 32u;
+const MAX_CASTER_LISTS: u32 = 32u;
+
+// A value per kind is two vec4s, four kinds each: kind k is lane k & 3 of
+// element k >> 2. A value per caster list is eight vec4s packed the same
+// way.
 struct Params {
     planes: array<vec4<f32>, 6>,
     cam_pos: vec3<f32>,
@@ -100,7 +110,7 @@ struct Params {
     n_regs: u32,
     cull: u32,
     corpse_base: u32,
-    corpse_len: vec4<u32>,
+    corpse_len: array<vec4<u32>, 2>,
     corpse_cap: u32,
     frame: u32,
     dt: f32,
@@ -108,21 +118,21 @@ struct Params {
     fighting: f32,
     // [kind * 3 + set]: set 0 fine, 1 coarse, 2 plain. xyz = squared
     // switch distances for L0/L1, L1/L2, L2/L3 (inf = switch disabled).
-    bands: array<vec4<f32>, 12>,
-    windup: vec4<f32>,
+    bands: array<vec4<f32>, 24>,
+    windup: array<vec4<f32>, 2>,
     // Per kind: its cut's wind-up ticks (0 without a cut), and the
     // seconds the cut takes to come back.
-    cut_windup: vec4<f32>,
-    cut_return: vec4<f32>,
+    cut_windup: array<vec4<f32>, 2>,
+    cut_return: array<vec4<f32>, 2>,
     // Per kind, the step clips left, right, forward and backward: the
     // ground one play covers in metres (0 without the clip, and for left
     // and right with FL_STEP_SIDE=0), and its length in seconds.
-    step_travel: array<vec4<f32>, 4>,
-    step_len: array<vec4<f32>, 4>,
+    step_travel: array<vec4<f32>, 8>,
+    step_len: array<vec4<f32>, 8>,
     // Per kind, the half steps to the left and to the right: x and y the
     // ground one play covers (0 without the clip, with FL_STEP_HALF=0 or
     // with FL_STEP_SIDE=0), z and w its length in seconds.
-    step_half: array<vec4<f32>, 4>,
+    step_half: array<vec4<f32>, 8>,
     // soldier/steer.rs STEP_FACE_SPEED, render_units.rs STEP_SETTLE_S, and in
     // z which kinds have a bow rig: bit k for kind k.
     steps: vec4<f32>,
@@ -141,7 +151,7 @@ struct Params {
     parry: vec4<f32>,
     // x = first index slot of the bucket, y = mesh corners per soldier,
     // w = soldiers per instance of its indexed draw (0: expanded).
-    buckets: array<vec4<u32>, 16>,
+    buckets: array<vec4<u32>, 32>,
     // The camera's forward axis, for view depth.
     cam_fwd: vec4<f32>,
     // Where a soldier's shadow can fall: xz = the centre of the ground his
@@ -150,10 +160,10 @@ struct Params {
     // The view depths each cascade is sampled at, blend band included.
     cascade_near: vec4<f32>,
     cascade_far: vec4<f32>,
-    // Per cascade, one entry per kind: the first slot of the cascade's
-    // caster list, and the corners per soldier of the level it casts with.
-    shadow_lists: array<vec4<u32>, 4>,
-    shadow_corners: array<vec4<u32>, 4>,
+    // Per caster list: its first slot in `index_list`, and the corners per
+    // soldier of the level it casts with.
+    shadow_lists: array<vec4<u32>, 8>,
+    shadow_corners: array<vec4<u32>, 8>,
     // Cascades to fill, 0 with shadows off.
     n_cascades: u32,
     // Detail levels that cast: a soldier farther than these casts nothing.
@@ -161,15 +171,15 @@ struct Params {
     // The first slot of the ring list in `index_list`.
     ring_base: u32,
     // Per kind: the first entry of its region in `pose_src`.
-    pose_src_base: vec4<u32>,
+    pose_src_base: array<vec4<u32>, 2>,
     // Per kind: the slots in its region of the pose sources and of its
     // pose buffer.
-    pose_cap: vec4<u32>,
+    pose_cap: array<vec4<u32>, 2>,
     // 1 with the pose pass on.
     pose_pass: u32,
-    // Per cascade and kind: soldiers per instance of the level the caster
-    // list draws with (0: expanded).
-    shadow_groups: array<vec4<u32>, 4>,
+    // Per caster list: soldiers per instance of the level it draws with
+    // (0: expanded).
+    shadow_groups: array<vec4<u32>, 8>,
     // Depth bins per unit of log2 of the squared camera distance (0: every
     // soldier in bin 0, the camera's lists in the order the build found
     // them).
@@ -185,10 +195,10 @@ struct Params {
     occlude_view: vec4<f32>,
     // Per kind, the box the test projects: forward, back, sideways, up,
     // standing and then dying or fallen, and how far down each reaches.
-    bound_live: array<vec4<f32>, 4>,
-    bound_fall: array<vec4<f32>, 4>,
-    bound_down_live: vec4<f32>,
-    bound_down_fall: vec4<f32>,
+    bound_live: array<vec4<f32>, 8>,
+    bound_fall: array<vec4<f32>, 8>,
+    bound_down_live: array<vec4<f32>, 2>,
+    bound_down_fall: array<vec4<f32>, 2>,
     // FL_LOD_HIDDEN (render_units_occlusion.rs): x the mode (0 off, 1 the
     // held level 2, 2 also level 1, 3 also level 0), y the hold
     // (`body_state`), w the frames since the last frame with a pyramid, the
@@ -202,21 +212,21 @@ struct Params {
     body_box: vec4<f32>,
     // Per kind, half the standing height: his feet lie that far below his
     // record position.
-    half_height: vec4<f32>,
+    half_height: array<vec4<f32>, 2>,
     // The box of a settled body (a corpse record), two entries per kind
     // and way he fell ((kind * 4 + fall) * 2): forward, back, right, left,
     // then up and down (`fall_way`).
-    bound_settled: array<vec4<f32>, 32>,
+    bound_settled: array<vec4<f32>, 64>,
     // FL_SPRITE (render_units_gpu.rs `BuildParams::sprite`): x 1 when the
     // last level is a card, y 1 when the cards cast (FL_SPRITE_SHADOW). Per
     // kind, the dying and fallen draw at that level: corners per soldier,
     // soldiers per instance, vertices per soldier; and the level a card
     // that casts is posed for.
     sprite: vec4<u32>,
-    sprite_corners: vec4<u32>,
-    sprite_groups: vec4<u32>,
-    sprite_verts: vec4<u32>,
-    sprite_cast_lod: vec4<u32>,
+    sprite_corners: array<vec4<u32>, 2>,
+    sprite_groups: array<vec4<u32>, 2>,
+    sprite_verts: array<vec4<u32>, 2>,
+    sprite_cast_lod: array<vec4<u32>, 2>,
 };
 
 struct DrawArgs {
@@ -232,32 +242,34 @@ struct DrawArgs {
 @group(0) @binding(3) var<storage, read_write> smoothing: array<Smooth>;
 @group(0) @binding(4) var<storage, read_write> records: array<Record>;
 @group(0) @binding(5) var<storage, read_write> index_list: array<u32>;
-// 0..16 soldiers per bucket (living and fallen), 16..32 the fallen alone,
-// 32..48 the casters per cascade and kind (cascade * 4 + kind), 48 the
-// selection rings, 49..53 the pose slots taken per kind, then per bucket
-// and depth bin (`BIN_COUNTER`) the soldiers in it, which `finalize` turns
-// into the bin's first slot in the bucket's list, then the far levels'
-// pose slots per kind, then per bucket the soldiers the occlusion test hid
-// (`HIDDEN_COUNTER`), then per bucket of his held level the soldiers drawn
-// a level coarser because his body was hidden (`COARSER_COUNTER`), then the
-// drawn soldiers the rule sent coarser or back this frame (`FLIP_COUNTER`).
-@group(0) @binding(6) var<storage, read_write> counts: array<atomic<u32>, 2138>;
-// 0..16 the camera's buckets, 16..32 the casters as in `counts`, 32 the
-// selection rings, 33..37 the pose pass's dispatch per kind (x, y, z).
-@group(0) @binding(7) var<storage, read_write> args: array<DrawArgs, 37>;
-// Copied back to the CPU by Bevy's readback plugin: the 32 counts, the
-// frame stamp and the soldier count, 1 if the occlusion test ran, one
-// spare, the 16 caster counts, the 16 hidden counts, the 16 counts of the
-// soldiers drawn a level coarser per bucket of their held level, the
-// rule's flips.
-@group(0) @binding(8) var<storage, read_write> readback: array<u32, 85>;
+// 0..32 soldiers per bucket (living and fallen), 32..64 the fallen alone
+// (`FALLEN_COUNTER`), 64..96 the casters per caster list
+// (`CASTER_COUNTER`), 96 the selection rings, 97..105 the pose slots taken
+// per kind, then per bucket and depth bin (`BIN_COUNTER`) the soldiers in
+// it, which `finalize` turns into the bin's first slot in the bucket's
+// list, then the far levels' pose slots per kind, then per bucket the
+// soldiers the occlusion test hid (`HIDDEN_COUNTER`), then per bucket of
+// his held level the soldiers drawn a level coarser because his body was
+// hidden (`COARSER_COUNTER`), then the drawn soldiers the rule sent coarser
+// or back this frame (`FLIP_COUNTER`).
+@group(0) @binding(6) var<storage, read_write> counts: array<atomic<u32>, 4274>;
+// 0..32 the camera's buckets, 32..64 the casters as in `counts`, 64 the
+// selection rings, 65..73 the pose pass's dispatch per kind (x, y, z).
+@group(0) @binding(7) var<storage, read_write> args: array<DrawArgs, 73>;
+// Copied back to the CPU by Bevy's readback plugin: the 32 bucket counts,
+// the 32 fallen counts (`RB_FALLEN`), the frame stamp and the soldier
+// count, 1 if the occlusion test ran, one spare (`RB_META`), the 32 caster
+// counts (`RB_CASTERS`), the 32 hidden counts (`RB_HIDDEN`), the 32 counts
+// of the soldiers drawn a level coarser per bucket of their held level
+// (`RB_COARSER`), the rule's flips (`RB_FLIPS`).
+@group(0) @binding(8) var<storage, read_write> readback: array<u32, 165>;
 // Per pose slot, the record it poses, in one region per kind.
 @group(0) @binding(9) var<storage, read_write> pose_src: array<u32>;
-// Five words per list, 0..16 the camera's buckets and 16..32 the casters as
+// Five words per list, 0..32 the camera's buckets and 32..64 the casters as
 // in `counts`: the arguments of its draw when its level is indexed. Then
-// 32..36 per kind, under FL_SPRITE, the dying and fallen draw at the card's
-// level (`finish_sprite`).
-@group(0) @binding(10) var<storage, read_write> indexed_args: array<u32, 180>;
+// 64..72 per kind, under FL_SPRITE, the dying and fallen draw at the card's
+// level (`SPRITE_FALLEN_ARGS`, `finish_sprite`).
+@group(0) @binding(10) var<storage, read_write> indexed_args: array<u32, 360>;
 
 // Where a build thread's soldier or body goes on the camera's lists, for
 // `scatter` to place once `finalize` knows where every bin starts.
@@ -318,23 +330,30 @@ const REG_HOVER_OWN: u32 = 8u;
 const RING_SELECTED: u32 = 0u;
 const RING_HOVER_OWN: u32 = 1u;
 const RING_HOVER_ENEMY: u32 = 2u;
+// The fallen and the caster counts in `counts`.
+const FALLEN_COUNTER: u32 = MAX_BUCKETS;
+const CASTER_COUNTER: u32 = FALLEN_COUNTER + MAX_BUCKETS;
 // The ring count in `counts`, and the rings' entry in `args`.
-const RING_COUNTER: u32 = 48u;
-const RING_ARG: u32 = 32u;
+const RING_COUNTER: u32 = CASTER_COUNTER + MAX_CASTER_LISTS;
+const RING_ARG: u32 = MAX_BUCKETS + MAX_CASTER_LISTS;
+// A ring entry holds the record in its low 27 bits, the ring style in the
+// two above and the kind in the top three (unit_rings.wgsl).
+const RING_STYLE_SHIFT: u32 = 27u;
+const RING_KIND_SHIFT: u32 = 29u;
 // The pose slot counters in `counts`, and the pose dispatches in `args`.
 // Per kind, the near levels' slots count up from the front of the kind's
 // region and the far levels' down from its back (`list_entry`).
-const POSE_COUNTER: u32 = 49u;
-const POSE_ARG: u32 = 33u;
+const POSE_COUNTER: u32 = RING_COUNTER + 1u;
+const POSE_ARG: u32 = RING_ARG + 1u;
 // Depth bins per bucket, and where their counters start in `counts`.
 const DEPTH_BINS: u32 = 128u;
-const BIN_COUNTER: u32 = 53u;
-const POSE_FAR_COUNTER: u32 = BIN_COUNTER + 16u * DEPTH_BINS;
+const BIN_COUNTER: u32 = POSE_COUNTER + MAX_KINDS;
+const POSE_FAR_COUNTER: u32 = BIN_COUNTER + MAX_BUCKETS * DEPTH_BINS;
 // Per bucket, the soldiers in the frustum the occlusion test hid.
-const HIDDEN_COUNTER: u32 = POSE_FAR_COUNTER + 4u;
+const HIDDEN_COUNTER: u32 = POSE_FAR_COUNTER + MAX_KINDS;
 // Per bucket of his held level, the soldiers drawn a level coarser
 // (`body_state`).
-const COARSER_COUNTER: u32 = HIDDEN_COUNTER + 16u;
+const COARSER_COUNTER: u32 = HIDDEN_COUNTER + MAX_BUCKETS;
 // `Smooth::lod` holds the held level in its low byte and, under
 // FL_LOD_HIDDEN, his body count in the ten bits above it and his coarse
 // latch in the bit above those (`body_state`).
@@ -344,7 +363,16 @@ const BODY_MASK: u32 = 0x3ffu;
 const BODY_COARSE: u32 = 0x400u;
 const COARSER_BIT: u32 = BODY_COARSE << BODY_SHIFT;
 // The soldiers whose drawn level the rule changed this frame, either way.
-const FLIP_COUNTER: u32 = COARSER_COUNTER + 16u;
+const FLIP_COUNTER: u32 = COARSER_COUNTER + MAX_BUCKETS;
+// Where each run of `readback` starts.
+const RB_FALLEN: u32 = MAX_BUCKETS;
+const RB_META: u32 = RB_FALLEN + MAX_BUCKETS;
+const RB_CASTERS: u32 = RB_META + 4u;
+const RB_HIDDEN: u32 = RB_CASTERS + MAX_CASTER_LISTS;
+const RB_COARSER: u32 = RB_HIDDEN + MAX_BUCKETS;
+const RB_FLIPS: u32 = RB_COARSER + MAX_BUCKETS;
+// The dying and fallen draws of the card buckets in `indexed_args`.
+const SPRITE_FALLEN_ARGS: u32 = MAX_BUCKETS + MAX_CASTER_LISTS;
 // Texels per axis the occlusion test reads at most: it reads the finest
 // level where the box spans this many.
 const OCCLUDE_SPAN: u32 = 8u;
@@ -404,10 +432,10 @@ fn occluded(p: vec3<f32>, yaw: f32, kind: u32, state: u32) -> bool {
         return box_hidden(p, yaw, params.bound_settled[k], v.x, v.y);
     }
     var b = params.bound_live[kind];
-    var down = params.bound_down_live[kind];
+    var down = params.bound_down_live[kind >> 2u][kind & 3u];
     if state == FALLING {
         b = params.bound_fall[kind];
-        down = params.bound_down_fall[kind];
+        down = params.bound_down_fall[kind >> 2u][kind & 3u];
     }
     return box_hidden(p, yaw, b.xyzz, b.w, down);
 }
@@ -534,7 +562,7 @@ fn body_state(prev: u32, lod: u32, p: vec3<f32>, yaw: f32, kind: u32, occl: u32,
     var hidden = occl == HIDDEN;
     if !hidden {
         let bb = params.body_box;
-        let feet = params.half_height[kind];
+        let feet = params.half_height[kind >> 2u][kind & 3u];
         hidden = box_hidden(p, yaw, vec4<f32>(bb.x), bb.y - feet, feet - bb.z);
     }
     // The step is the frames since the last frame with a pyramid: 1 while
@@ -609,9 +637,9 @@ fn list_entry(kind: u32, r: u32, lod: u32) -> u32 {
     if lod < SKEL_LODS {
         slot = atomicAdd(&counts[POSE_COUNTER + kind], 1u);
     } else {
-        slot = params.pose_cap[kind] - 1u - atomicAdd(&counts[POSE_FAR_COUNTER + kind], 1u);
+        slot = params.pose_cap[kind >> 2u][kind & 3u] - 1u - atomicAdd(&counts[POSE_FAR_COUNTER + kind], 1u);
     }
-    pose_src[params.pose_src_base[kind] + slot] = r | (lod << 30u);
+    pose_src[params.pose_src_base[kind >> 2u][kind & 3u] + slot] = r | (lod << 30u);
     return slot;
 }
 
@@ -648,8 +676,9 @@ fn cascade_mask(p: vec3<f32>) -> u32 {
 fn append_casters(mask: u32, kind: u32, entry: u32) {
     for (var c = 0u; c < params.n_cascades; c++) {
         if (mask & (1u << c)) != 0u {
-            let slot = atomicAdd(&counts[32u + c * 4u + kind], 1u);
-            index_list[params.shadow_lists[c][kind] + slot] = entry;
+            let s = c * MAX_KINDS + kind;
+            let slot = atomicAdd(&counts[CASTER_COUNTER + s], 1u);
+            index_list[params.shadow_lists[s >> 2u][s & 3u] + slot] = entry;
         }
     }
 }
@@ -657,7 +686,7 @@ fn append_casters(mask: u32, kind: u32, entry: u32) {
 // Whether a swing byte's blow is this kind's slow cut, as
 // unit_types.rs `UnitTypeParams::is_cut`.
 fn is_cut(kind: u32, swing: u32) -> bool {
-    return params.cut_windup[kind] > 0.0
+    return params.cut_windup[kind >> 2u][kind & 3u] > 0.0
         && (swing & SWING_RANGED) == 0u
         && (swing & SWING_STYLE_MASK) == (1u << SWING_STYLE_SHIFT);
 }
@@ -756,7 +785,7 @@ fn step_len_of(kind: u32, c: u32) -> f32 {
 // render_units.rs `follow_s`.
 fn follow_s(kind: u32, swing: u32) -> f32 {
     if is_cut(kind, swing) {
-        return params.cut_return[kind];
+        return params.cut_return[kind >> 2u][kind & 3u];
     }
     return params.attack.x;
 }
@@ -800,11 +829,11 @@ fn build_soldier(i: u32) {
         if (sm.swing & SM_WINDING) == 0u && (swing & SWING_RANGED) != 0u {
             flags = select(flags & ~SM_UP, flags | SM_UP, (flags & SM_DRAWN) != 0u);
         }
-        var w = params.windup[kind];
+        var w = params.windup[kind >> 2u][kind & 3u];
         if (swing & SWING_RANGED) != 0u {
             w = params.consts.x;
         } else if is_cut(kind, swing) {
-            w = params.cut_windup[kind];
+            w = params.cut_windup[kind >> 2u][kind & 3u];
         }
         sm.atk = clamp((w - swing_t + params.alpha) / (w + 1.0), 0.0, 1.0);
         sm.swing = swing;
@@ -1039,7 +1068,7 @@ fn build_soldier(i: u32) {
             }
         }
         if casts != 0u {
-            append_casters(casts, kind, list_entry(kind, i, params.sprite_cast_lod[kind]));
+            append_casters(casts, kind, list_entry(kind, i, params.sprite_cast_lod[kind >> 2u][kind & 3u]));
         }
         return;
     }
@@ -1065,7 +1094,7 @@ fn append_ring(i: u32, flags: u32, kind: u32) {
         style = RING_SELECTED;
     }
     let slot = atomicAdd(&counts[RING_COUNTER], 1u);
-    index_list[params.ring_base + slot] = i | (style << 28u) | (kind << 30u);
+    index_list[params.ring_base + slot] = i | (style << RING_STYLE_SHIFT) | (kind << RING_KIND_SHIFT);
 }
 
 // The fallen: a frozen record in the corpse region of `records`. A cull,
@@ -1074,8 +1103,8 @@ fn append_ring(i: u32, flags: u32, kind: u32) {
 fn build_corpse(j: u32, t: u32) {
     var kind = 0u;
     var start = 0u;
-    for (var k = 0u; k < 4u; k++) {
-        let len = params.corpse_len[k];
+    for (var k = 0u; k < MAX_KINDS; k++) {
+        let len = params.corpse_len[k >> 2u][k & 3u];
         if j < start + len {
             kind = k;
             break;
@@ -1118,7 +1147,7 @@ fn build_corpse(j: u32, t: u32) {
     let entry = list_entry(kind, ridx, select(draw_lod, lod, casts != 0u));
     if visible {
         let bucket = kind * NUM_LODS + draw_lod;
-        atomicAdd(&counts[16u + bucket], 1u);
+        atomicAdd(&counts[FALLEN_COUNTER + bucket], 1u);
         queue_draw(t, bucket, entry, draw_lod, dot(d, d), occl == MARKED, true);
     }
     append_casters(casts, kind, entry);
@@ -1140,7 +1169,8 @@ fn build(@builtin(global_invocation_id) gid: vec3<u32>) {
 
 // The living, then the fallen of every kind.
 fn build_threads() -> u32 {
-    return params.n + params.corpse_len.x + params.corpse_len.y + params.corpse_len.z + params.corpse_len.w;
+    let fallen = params.corpse_len[0] + params.corpse_len[1];
+    return params.n + fallen.x + fallen.y + fallen.z + fallen.w;
 }
 
 // After `finalize`: each soldier or body on the camera's lists goes to his
@@ -1189,15 +1219,15 @@ fn finish_indexed(b: u32, first: u32, count: u32, corners: u32, group: u32) {
 fn finish_sprite(b: u32, bucket: vec4<u32>, count: u32, standing: u32) {
     args[b] = DrawArgs(standing * bucket.y, 1u, 0u, 0u);
     let kind = b / NUM_LODS;
-    let corners = params.sprite_corners[kind];
-    let group = max(params.sprite_groups[kind], 1u);
+    let corners = params.sprite_corners[kind >> 2u][kind & 3u];
+    let group = max(params.sprite_groups[kind >> 2u][kind & 3u], 1u);
     let down = count - standing;
     let instances = (down + group - 1u) / group;
-    let a = (32u + kind) * 5u;
+    let a = (SPRITE_FALLEN_ARGS + kind) * 5u;
     indexed_args[a] = corners * group;
     indexed_args[a + 1u] = instances;
     indexed_args[a + 2u] = 0u;
-    indexed_args[a + 3u] = standing * params.sprite_verts[kind];
+    indexed_args[a + 3u] = standing * params.sprite_verts[kind >> 2u][kind & 3u];
     indexed_args[a + 4u] = 0u;
     for (var k = count; k < standing + instances * group; k++) {
         index_list[bucket.x + k] = EMPTY_SLOT;
@@ -1208,20 +1238,20 @@ fn finish_sprite(b: u32, bucket: vec4<u32>, count: u32, standing: u32) {
 // the corner count of the expanded draw and the groups of the indexed one.
 // A camera bucket's thread also turns its depth bin counts into the first
 // slot of each bin. `counts` was cleared before `build` ran.
-@compute @workgroup_size(32)
+@compute @workgroup_size(64)
 fn finalize(@builtin(local_invocation_index) b: u32) {
-    if b >= 16u {
-        // A caster list: cascade * 4 + kind.
-        let s = b - 16u;
-        let count = atomicLoad(&counts[32u + s]);
-        let corners = params.shadow_corners[s / 4u][s % 4u];
+    if b >= MAX_BUCKETS {
+        // A caster list: cascade * MAX_KINDS + kind.
+        let s = b - MAX_BUCKETS;
+        let count = atomicLoad(&counts[CASTER_COUNTER + s]);
+        let corners = params.shadow_corners[s >> 2u][s & 3u];
         args[b] = DrawArgs(count * corners, 1u, 0u, 0u);
-        finish_indexed(b, params.shadow_lists[s / 4u][s % 4u], count, corners, params.shadow_groups[s / 4u][s % 4u]);
-        readback[36u + s] = count;
+        finish_indexed(b, params.shadow_lists[s >> 2u][s & 3u], count, corners, params.shadow_groups[s >> 2u][s & 3u]);
+        readback[RB_CASTERS + s] = count;
         return;
     }
     let count = atomicLoad(&counts[b]);
-    let fallen = atomicLoad(&counts[16u + b]);
+    let fallen = atomicLoad(&counts[FALLEN_COUNTER + b]);
     let standing = atomicLoad(&counts[BIN_COUNTER + b * DEPTH_BINS]);
     var first = 0u;
     for (var k = b * DEPTH_BINS; k < (b + 1u) * DEPTH_BINS; k++) {
@@ -1237,19 +1267,19 @@ fn finalize(@builtin(local_invocation_index) b: u32) {
         finish_indexed(b, bucket.x, count, bucket.y, bucket.w);
     }
     readback[b] = count;
-    readback[16u + b] = fallen;
-    readback[52u + b] = atomicLoad(&counts[HIDDEN_COUNTER + b]);
-    readback[68u + b] = atomicLoad(&counts[COARSER_COUNTER + b]);
-    if b < 4u {
+    readback[RB_FALLEN + b] = fallen;
+    readback[RB_HIDDEN + b] = atomicLoad(&counts[HIDDEN_COUNTER + b]);
+    readback[RB_COARSER + b] = atomicLoad(&counts[COARSER_COUNTER + b]);
+    if b < MAX_KINDS {
         let posed = atomicLoad(&counts[POSE_COUNTER + b]) + atomicLoad(&counts[POSE_FAR_COUNTER + b]);
         args[POSE_ARG + b] = DrawArgs((posed + 63u) / 64u, 1u, 1u, 0u);
     }
     if b == 0u {
-        readback[32u] = params.frame;
-        readback[33u] = params.n;
+        readback[RB_META] = params.frame;
+        readback[RB_META + 1u] = params.n;
         // Whether the occlusion test ran this frame.
-        readback[34u] = select(0u, 1u, params.occlude.y != 0u);
-        readback[84u] = atomicLoad(&counts[FLIP_COUNTER]);
+        readback[RB_META + 2u] = select(0u, 1u, params.occlude.y != 0u);
+        readback[RB_FLIPS] = atomicLoad(&counts[FLIP_COUNTER]);
         // Six corners per ring (two triangles).
         args[RING_ARG] = DrawArgs(atomicLoad(&counts[RING_COUNTER]) * 6u, 1u, 0u, 0u);
     }

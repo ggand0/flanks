@@ -149,10 +149,8 @@ pub(super) fn scan<const W: bool>(f: &Field, s: &mut Soldier, st: &mut Step, out
     let widths = widths();
     let pose_lv = pose_level(*s.pose);
     let my_level = width_level(*s.pose);
-    let friction = friction_contact();
-    let fall_on = fall();
-    let mut contact = Contact::new(f, s, st, my_level, pose_lv, friction, fall_on);
-    let mut crowd = Crowd::new::<W>(f, i, st, wish_dir, friction);
+    let mut contact = Contact::new(f, s, st, my_level, pose_lv);
+    let mut crowd = Crowd::new::<W>(f, i, st, wish_dir);
     let mut reach = Reach::new(params, *s.target);
     let mut spear = Spear::new(f, s, dying);
     let mut obstacles = Obstacles::new(f, s, st, wish_dir, widths[pose_lv].body, widths);
@@ -226,8 +224,10 @@ pub(super) fn scan<const W: bool>(f: &Field, s: &mut Soldier, st: &mut Step, out
     }
     spear.impale(f, i, out);
     mark_foe_in_reach(s, dying, reach.best_idx);
-    recall_foe::<W>(f, s, st, i, reach.best_idx, reach.prev_target);
-    ramp_stance(f, s, st, friction, fall_on, reach.best_idx);
+    if recall_foe::<W>(f, s, st, i, reach.best_idx, reach.prev_target) {
+        reach.prev_target = u32::MAX;
+    }
+    ramp_stance(f, s, st, reach.best_idx);
     let mine = &widths[my_level];
     st.scan.brake = (mine.slow, mine.stop);
     draw_knife(f, s, st, reach.best_idx);
@@ -321,6 +321,13 @@ impl Levels {
         Levels { on, y: f.pos_prev[i].y, hh }
     }
 
+    /// `new` on a map with the wall (`W`), where a look that reads no
+    /// level elsewhere reads it; on any other map nobody is apart.
+    #[inline(always)]
+    pub(super) fn walled<const W: bool>(f: &Field, i: usize) -> Self {
+        if W { Self::new(f, i) } else { Levels { on: false, y: 0.0, hh: 0.0 } }
+    }
+
     /// Whether man `o` stands on another level from this one.
     #[inline(always)]
     pub(super) fn apart(&self, f: &Field, o: u32) -> bool {
@@ -406,17 +413,15 @@ fn gather_candidates(
 }
 
 /// The contact between bodies (`scan`): every neighbour within the pair's
-/// spring rest pushes him away by their masses, every body that overlaps
-/// his sets him back by the overlap correction, by their masses or under
-/// the friction contact by how braced each man is, and the bodies he
-/// overlaps give the velocity and his share by weight of the shared speed.
-/// Under the friction contact the shared speed is taken body by body: what
-/// he gives up of the closing speed he shares with each overlapping body
-/// (`overlap`).
+/// spring rest pushes him away by their masses (read only for the side a
+/// jammed soldier tries, `try_a_side`), and every body that overlaps his
+/// sets him back by the overlap correction, by how braced each man is.
+/// The shared speed is taken body by body: what he gives up of the closing
+/// speed he shares with each overlapping body (`overlap`).
 struct Contact<'a> {
     pairs: &'a [PairWidth; WIDTH_LEVELS],
     masses: &'a [(f32, f32); crate::unit_types::NUM_KINDS],
-    braces: Option<&'a BraceRow>,
+    braces: &'a BraceRow,
     moving: &'a [bool],
     my_level: usize,
     my_share: f32,
@@ -424,12 +429,8 @@ struct Contact<'a> {
     my_brace_same: usize,
     my_brace_cross: usize,
     dying: bool,
-    fall_on: bool,
     push: Vec2,
     corr: Vec2,
-    overlap_vel: Vec2,
-    overlap_share: f32,
-    overlap: f32,
     share_on: bool,
     share_hit: f32,
     my_vel: Vec2,
@@ -446,42 +447,28 @@ impl<'a> Contact<'a> {
     /// His side of every pair: his width level, his share of his body, his
     /// wall stance and his brace levels.
     #[inline(always)]
-    fn new(
-        f: &Field<'a>,
-        s: &Soldier,
-        st: &mut Step,
-        my_level: usize,
-        pose_lv: usize,
-        friction: bool,
-        fall_on: bool,
-    ) -> Self {
+    fn new(f: &Field<'a>, s: &Soldier, st: &mut Step, my_level: usize, pose_lv: usize) -> Self {
         let Field { wall, moving, .. } = *f;
         let gi = st.gi;
         let dying = st.dying;
-        // Under the friction contact the setting apart weighs each man by how
-        // braced he is (`brace_pairs`): his own level from his pose and his
-        // stood bit at the tick's start, the ones the grid carries for him, and
-        // each neighbour's from the grid, so both men of a pair read the same
-        // two levels. The walking bracing counts only against the other side
+        // The setting apart weighs each man by how braced he is
+        // (`brace_pairs`): his own level from his pose and his stood bit at
+        // the tick's start, the ones the grid carries for him, and each
+        // neighbour's from the grid, so both men of a pair read the same two
+        // levels. The walking bracing counts only against the other side
         // (`brace_level`), so his level against a friend and against a foe are
         // kept apart.
         // A falling soldier's own share of his body, from his clock at the
         // tick's start as the grid carries it (his own column has already
         // counted down this tick, `begin`).
-        let my_share = if fall_on { fall_share(f.death_snap[s.i]) } else { 1.0 };
+        let my_share = fall_share(f.death_snap[s.i]);
         let my_stood = *s.stood;
-        let (my_brace_same, my_brace_cross) = if friction {
-            (
-                brace_level(pose_lv, my_stood, dying, fall_on, false, || moving[gi]),
-                brace_level(pose_lv, my_stood, dying, fall_on, true, || moving[gi]),
-            )
-        } else {
-            (0, 0)
-        };
+        let my_brace_same = brace_level(pose_lv, my_stood, false, || moving[gi]);
+        let my_brace_cross = brace_level(pose_lv, my_stood, true, || moving[gi]);
         Contact {
             pairs: &pair_widths()[my_level],
             masses: &mass_pairs()[st.my_kind],
-            braces: if friction { Some(&brace_pairs()[st.my_kind]) } else { None },
+            braces: &brace_pairs()[st.my_kind],
             moving,
             my_level,
             my_share,
@@ -489,13 +476,9 @@ impl<'a> Contact<'a> {
             my_brace_same,
             my_brace_cross,
             dying,
-            fall_on,
             push: Vec2::ZERO,
             corr: Vec2::ZERO,
-            overlap_vel: Vec2::ZERO,
-            overlap_share: 0.0,
-            overlap: 0.0,
-            share_on: friction && friction_share(),
+            share_on: friction_share(),
             share_hit: share_hit(),
             // His speed at the tick's start, the one the grid carries for
             // him, so both soldiers of a pair read the same two speeds.
@@ -523,10 +506,10 @@ impl<'a> Contact<'a> {
         // seams the intermix needs: a pressed front's gaps shrank to about
         // 1.05 m against 0.95 m bodies and symmetric fights collapsed to a
         // two-rank duel line. It must not come back.
-        // A pair with a falling soldier in it (`fall`) is as far apart as
+        // A pair with a falling soldier in it (`fall_share`) is as far apart as
         // what is left of his body: each man's body and rest by his share,
         // a wall pair's rest too. Two living soldiers read the table.
-        let falling = self.fall_on && (self.dying | n.o_dying);
+        let falling = self.dying | n.o_dying;
         let fallen;
         let (pair, wall_rest) = if falling {
             let o_share = fall_share(crate::spatial::meta_fall(o.meta));
@@ -552,8 +535,8 @@ impl<'a> Contact<'a> {
     }
 
     /// A neighbour whose body overlaps his, `len` from him, under the
-    /// pair's overlap distance `hard`: the correction and the overlap's
-    /// velocity and share.
+    /// pair's overlap distance `hard`: the correction and the shared
+    /// speed.
     #[inline(always)]
     fn overlap(&mut self, n: &Near, len: f32, inv_len: f32, hard: f32) {
         let o = n.o;
@@ -564,27 +547,17 @@ impl<'a> Contact<'a> {
         // here as well made packed crowds oscillate at the
         // acceleration cap, two solvers fighting over the same
         // overlap, every frame.
-        let back = (hard - len) * CORR_GAIN * mw;
-        // The friction contact sets him apart by the braced
-        // weights; what the contact speed reads below stays by
-        // the plain ones.
-        let set = match self.braces {
-            Some(braces) => {
-                // `moving` is read only for a walking foe
-                // (`brace_level`).
-                let o_brace = brace_level(
-                    crate::spatial::meta_pose(o.meta),
-                    (o.meta & crate::spatial::META_STOOD) != 0,
-                    n.o_dying,
-                    self.fall_on,
-                    cross,
-                    || self.moving[crate::spatial::meta_group(o.meta)],
-                );
-                let my_brace = if cross { self.my_brace_cross } else { self.my_brace_same };
-                braced_set(hard - len, braces[crate::spatial::meta_kind(o.meta)][my_brace][o_brace], mw)
-            }
-            None => back,
-        };
+        // He is set apart by the braced weights; the shared speed below
+        // goes by the plain ones. `moving` is read only for a walking foe
+        // (`brace_level`).
+        let o_brace = brace_level(
+            crate::spatial::meta_pose(o.meta),
+            (o.meta & crate::spatial::META_STOOD) != 0,
+            cross,
+            || self.moving[crate::spatial::meta_group(o.meta)],
+        );
+        let my_brace = if cross { self.my_brace_cross } else { self.my_brace_same };
+        let set = braced_set(hard - len, self.braces[crate::spatial::meta_kind(o.meta)][my_brace][o_brace], mw);
         self.corr += d * (set * inv_len);
         if let Some(tr) = self.tr.as_deref_mut() {
             // `d` points from the body to him: a body ahead of his facing
@@ -599,10 +572,7 @@ impl<'a> Contact<'a> {
                 tr.deep_behind = tr.deep_behind.max(hard - len);
             }
         }
-        self.overlap_vel += n.o_vel * back;
-        self.overlap_share += share * back;
-        self.overlap += back;
-        // The shared speed under the friction contact: the two close on
+        // The shared speed: the two close on
         // each other along the line between them. When they close faster
         // than `share_hit` they share all of it by weight, each giving
         // up his part away from the other, and nothing when slower. With
@@ -617,8 +587,7 @@ impl<'a> Contact<'a> {
         }
     }
 
-    /// The push and the correction, and the overlap's velocity and share as
-    /// means over the overlap.
+    /// The push, the correction and the shared speed.
     #[inline]
     fn hand_on(&mut self, st: &mut Step) {
         st.scan.push = self.push;
@@ -627,10 +596,6 @@ impl<'a> Contact<'a> {
             tr.corr_raw = self.corr;
             tr.brace = self.my_brace_same;
             st.tr = Some(tr);
-        }
-        if self.overlap > 0.0 {
-            st.scan.overlap_vel = self.overlap_vel / self.overlap;
-            st.scan.overlap_share = self.overlap_share / self.overlap;
         }
         // The mean over the bodies whose closing speed he shares this
         // tick (`overlap`), so the count of bodies does not multiply it.
@@ -661,14 +626,13 @@ struct Crowd {
 
 impl Crowd {
     #[inline]
-    fn new<const W: bool>(f: &Field, i: usize, st: &Step, wish_dir: Vec2, friction: bool) -> Self {
-        // The still men ahead are read only for the friction contact's brake,
-        // and only by a man who wishes to go somewhere.
+    fn new<const W: bool>(f: &Field, i: usize, st: &Step, wish_dir: Vec2) -> Self {
+        // The still men ahead are read only for the still brake, and only
+        // by a man who wishes to go somewhere.
         let still_on = still_brake() && st.desired.length_squared() >= 1e-12;
-        // The sides pressed against him, for the crowd walk under the
-        // friction contact: only a soldier who wishes to go somewhere has sides
-        // about his wish.
-        let sides_on = friction && st.desired.length_squared() >= 1e-12;
+        // The sides pressed against him, for the crowd walk: only a soldier
+        // who wishes to go somewhere has sides about his wish.
+        let sides_on = st.desired.length_squared() >= 1e-12;
         Crowd {
             wish_dir,
             still_on,
@@ -855,7 +819,7 @@ impl Spear {
         // reach, not just mine. A man already run through (flash; a twitch
         // code of 16 up is a render cue, not a wound) or reeling is not
         // re-impaled every tick: a spear is a point, not an aura.
-        let spear_reach = TYPES[crate::unit_types::KIND_SPEAR as usize].reach;
+        let spear_reach = crate::unit_types::SPEARWALL_REACH;
         let cs = speed[i] * CHARGE_SPEED_FRAC;
         let at_charge_speed = faces_spearwall[team[i] as usize]
             && !dying
@@ -900,8 +864,7 @@ impl Spear {
         if self.at_charge_speed
             && n.enemy
             && (o.meta & crate::spatial::META_WALL) != 0
-            && crate::spatial::meta_kind(o.meta)
-                == crate::unit_types::KIND_SPEAR as usize
+            && TYPES[crate::spatial::meta_kind(o.meta)].formation.spearwall
         {
             let ys = yaw_snap[o.idx as usize];
             let f = Vec2::new(ys.sin(), ys.cos());
@@ -1047,7 +1010,7 @@ impl<'a> Obstacles<'a> {
         let (pref, coin) = side_pref(s.i, *s.stuck);
         let (p, wd) = (st.p, self.wish_dir);
         let perp = Vec2::new(-wd.y, wd.x);
-        let free = |lat: f32, along: f32| way_free(self.terrain, p, wd * along + perp * lat);
+        let free = |lat: f32, along: f32| way_free(self.terrain, p, wd * along + perp * lat, st.body_r);
         let (aim_lat, aim_along, fit, span) =
             openings(&self.row, self.row_at, OPEN_SEE, self.body0, SQUEEZE_DEPTH, false, pref, coin, free);
         st.open.near = (aim_lat, aim_along, fit);
@@ -1096,12 +1059,14 @@ fn mark_foe_in_reach(s: &mut Soldier, dying: bool, best_idx: u32) {
 
 /// The enemy he remembers (`remembered_foe`), read when he has nobody in
 /// reach or is a formed man of a fighting regiment. One who stands on
-/// another floor of a drum tower than his own, with no way on the floors
-/// between them that he could walk to him straight (fight.rs `acquire`'s
-/// look), he forgets: he neither goes to him nor stands facing him through
-/// the floor.
+/// another level than his own (`Levels`: on the wall's walk above him, at
+/// its foot below, on another floor of a drum tower), with no way between
+/// them that he could walk to him straight (fight.rs `acquire`'s look,
+/// over the whole line), he forgets: he neither goes to him nor stands
+/// facing him through the stone. Returns whether he forgot him; the tick
+/// then reads nobody as remembered.
 #[inline]
-fn recall_foe<const W: bool>(f: &Field, s: &mut Soldier, st: &mut Step, i: usize, best_idx: u32, prev_target: u32) {
+fn recall_foe<const W: bool>(f: &Field, s: &mut Soldier, st: &mut Step, i: usize, best_idx: u32, prev_target: u32) -> bool {
     // The enemy he remembers, if still in sight: he tracks him while he has
     // no enemy in reach, and seeing him is what makes a man still in
     // formation react. A man fighting someone in reach out of formation needs
@@ -1112,24 +1077,21 @@ fn recall_foe<const W: bool>(f: &Field, s: &mut Soldier, st: &mut Step, i: usize
     // rather than in `look_around` so that his stance below knows whether
     // he is on his way to his place (`on_his_way`).
     let memo = prev_target as usize;
-    if W
+    let forgot = W
         && memo < f.pos_prev.len()
         && f.team[memo] != f.team[i]
         && Levels::new(f, i).apart(f, prev_target)
-        && let Some(nav) = f.paths.nav
-    {
-        let q = f.pos_prev[memo];
-        let in_drum = |x: Vec2| nav.towers().iter().any(|t| t.holds(x));
-        if in_drum(st.p) || in_drum(q.xz()) {
+        && f.paths.nav.is_some_and(|nav| {
+            let q = f.pos_prev[memo];
             let feet = f.pos_prev[i].y - crate::unit_types::half_height(f.kind[i] as usize);
             let o_feet = q.y - crate::unit_types::half_height(f.kind[memo] as usize);
-            if !nav.walk_line_on(st.p, feet, q.xz(), Some(o_feet)) {
-                *s.target = u32::MAX;
-            }
-        }
+            !nav.walk_line_whole_floors(st.p, feet, q.xz(), Some(o_feet))
+        });
+    if forgot {
+        *s.target = u32::MAX;
     }
-    let (memo_d2, memo_valid) = if (best_idx == u32::MAX && !st.dying && !st.routed)
-        || (st.fight.in_melee && !st.fight.committed)
+    let (memo_d2, memo_valid) = if !forgot
+        && ((best_idx == u32::MAX && !st.dying && !st.routed) || (st.fight.in_melee && !st.fight.committed))
     {
         remembered_foe(f, i, st.p, st.gi, memo)
     } else {
@@ -1138,19 +1100,19 @@ fn recall_foe<const W: bool>(f: &Field, s: &mut Soldier, st: &mut Step, i: usize
     st.foe.memo_valid = memo_valid;
     st.foe.memo_d2 = memo_d2;
     st.foe.best_idx = best_idx;
+    forgot
 }
 
 /// His stance for the next tick, a step of the ramp toward ready or back
 /// at ease.
 #[inline]
-fn ramp_stance(f: &Field, s: &mut Soldier, st: &Step, friction: bool, fall_on: bool, best_idx: u32) {
+fn ramp_stance(f: &Field, s: &mut Soldier, st: &Step, best_idx: u32) {
     // His stance for the next tick, as he is drawn: into the ready stance
     // while his regiment fights, while it stands ready and he stands (the
-    // pose pass's guard, below the speed of his steps; under the friction
-    // contact a push does not count, only his own wish to walk, `stands`),
-    // or with an enemy in his reach; else back at ease, walking or
-    // running. A step of the ramp a tick. Under the friction contact a
-    // soldier on the walk to his place with nothing else to do who was a
+    // pose pass's guard, below the speed of his steps; a push does not
+    // count, only his own wish to walk, `stands`), or with an enemy in his
+    // reach; else back at ease, walking or running. A step of the ramp a
+    // tick. A soldier on the walk to his place with nothing else to do who was a
     // walker last tick (`steer` keeps it in `stood` until he arrives,
     // `still_stands`) is on his way and stays at ease, whatever his wish
     // this tick. In a fighting regiment (STANCE_FIGHT) every soldier is
@@ -1159,13 +1121,11 @@ fn ramp_stance(f: &Field, s: &mut Soldier, st: &Step, friction: bool, fall_on: b
     // the other side.
     let ready = match f.stance[st.gi] {
         STANCE_FIGHT => true,
-        STANCE_READY => {
-            stands(friction, s.vel.xz(), st.desired) && !(friction && !*s.stood && on_his_way(s, st))
-        }
+        STANCE_READY => stands(st.desired) && (*s.stood || !on_his_way(s, st)),
         _ => false,
     };
-    // A falling soldier keeps the stance he was struck in (`fall`).
-    if !(st.dying && fall_on) {
+    // A falling soldier keeps the stance he was struck in (`fall_share`).
+    if !st.dying {
         let stance_ramp = *s.pose & POSE_STANCE;
         let stance_ramp = if ready || best_idx != u32::MAX {
             (stance_ramp + 1).min(POSE_READY)
@@ -1185,7 +1145,7 @@ fn draw_knife(f: &Field, s: &mut Soldier, st: &Step, best_idx: u32) {
     // for a few seconds after an enemy came close to him, one in his
     // reach, an enemy block's edge within KNIFE_EDGE of him, or with his
     // quiver empty an enemy block in his regiment's bow range.
-    if !st.dying && st.my_kind == crate::unit_types::KIND_ARCHER as usize {
+    if !st.dying && TYPES[st.my_kind].missile.is_some_and(|m| m.sidearm) {
         let arm = &f.sidearm[gi];
         let close = best_idx != u32::MAX
             || (*s.ammo == 0 && arm.foe_in_range)
@@ -1238,6 +1198,42 @@ mod tests {
         assert!(between[0] > 0.4 && between[0] < 0.7);
         assert_eq!(between[1], 0.0);
         assert!((between[2] + between[3] - between[0]).abs() < 1e-6);
+    }
+
+    /// A soldier on the plain 2 m out from the curtain wall who remembers
+    /// an enemy standing `up` metres above the ground, 6 m from him toward
+    /// the wall (`toward` 1) or away from it (-1), with nobody in his
+    /// reach: whether he forgot him, his target after, and whether he
+    /// counts as remembered this tick.
+    fn recalls(up: f32, toward: f32) -> (bool, u32, bool) {
+        use super::super::bed::{Bed, Man, Row};
+        use crate::town_layout::{WALL_HALF, WALL_Z};
+        let terrain = crate::terrain::build_terrain(crate::terrain::MapKind::WallDebug);
+        let at = Vec2::new(-110.0, WALL_Z + WALL_HALF + 2.0);
+        let foe = at - Vec2::Y * 6.0 * toward;
+        let man = |team: u8, p: Vec2, up: f32| Man {
+            team,
+            kind: crate::unit_types::KIND_LIGHT,
+            group: team as u32,
+            feet: Vec3::new(p.x, terrain.ground_at(p.x, p.y) + up, p.y),
+        };
+        let mut bed = Bed::new(crate::terrain::MapKind::WallDebug, 2, &[man(0, at, 0.0), man(1, foe, up)]);
+        bed.units.target[0] = 1;
+        let mut row = Row::of(&bed, 0);
+        let f = bed.field();
+        let mut s = row.soldier();
+        let mut st = super::super::begin(&f, &mut s);
+        let forgot = recall_foe::<true>(&f, &mut s, &mut st, 0, u32::MAX, 1);
+        (forgot, row.target, st.foe.memo_valid)
+    }
+
+    /// A soldier at the foot of the curtain wall forgets the enemy he
+    /// remembers on the walk above him the same tick: he has no target and
+    /// remembers nobody. An enemy on the plain beside him he keeps.
+    #[test]
+    fn he_forgets_an_enemy_on_the_walk_above_him() {
+        assert_eq!(recalls(crate::town_layout::WALK, 1.0), (true, u32::MAX, false));
+        assert_eq!(recalls(0.0, -1.0), (false, 1, true));
     }
 
     /// A man ahead who stood or came at the reader counts in full, one who

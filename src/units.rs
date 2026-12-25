@@ -122,9 +122,12 @@ pub struct Units {
     /// read when his own counter warns its target.
     pub chain: Column<u8>,
     /// Where he last chose to walk on his regiment's route (sim/route.rs
-    /// `man_target`): NaN when his regiment has no route, infinite when
-    /// his way to his slot was clear. He reads his route every few ticks,
-    /// not every tick, and walks on what he chose.
+    /// `man_target`), or with no route on a map with blocked ground
+    /// (sim/soldier/motion.rs `off_route`): NaN with no choice made, an
+    /// infinite mark when he goes to his slot (tagged so `on_route` and
+    /// `off_route` do not reuse each other's mark), or a finite waypoint.
+    /// He reads his way every few ticks, not every tick, and walks on what
+    /// he chose.
     pub way: Column<Vec2>,
     /// How far he is into his ready stance, 0 at ease to POSE_READY (the
     /// low four bits), and how far he has turned his shoulders to squeeze
@@ -141,16 +144,14 @@ pub struct Units {
     /// `choose_opening`), a point on the ground; NaN when he has none. He
     /// looks wide only every few ticks and keeps what he found between.
     pub aim: Column<Vec2>,
-    /// Under the friction contact (sim/soldier/ `friction_contact`,
-    /// `steer`, `integrate`): the speed the contacts have put into him
-    /// that his feet have not yet taken back. Zero otherwise.
+    /// The speed the contacts have put into him that his feet have not yet
+    /// taken back (sim/soldier/ `steer`, `integrate`).
     pub imposed: Column<Vec2>,
-    /// Under the friction contact: he stood last tick (sim/soldier/steer.rs
-    /// `steer`): his own wish to move was under the speed of a step. On the
-    /// walk to his place with nothing else to do (`on_his_way`), once he has
-    /// set off, he stands again only after he has arrived there
-    /// (`still_stands`); walking to the fight, once the soldiers ahead have
-    /// stopped him. A standing soldier is braced against any body
+    /// He stood last tick (sim/soldier/steer.rs `steer`): his own wish to
+    /// move was under the speed of a step. On the walk to his place with
+    /// nothing else to do (`on_his_way`), once he has set off, he stands
+    /// again only after he has arrived there (`still_stands`); walking to
+    /// the fight, once the soldiers ahead have stopped him. A standing soldier is braced against any body
     /// (sim/soldier/body.rs `BRACE`), a walking one only against the other side
     /// (`BRACE_BASIC`).
     pub stood: Column<bool>,
@@ -320,11 +321,7 @@ pub fn push_unit(
     units.death_t.push(0);
     units.home.push(Vec2::new(x, z) - anchor);
     units.place.push(Vec3::NAN);
-    units.ammo.push(if kind == crate::unit_types::KIND_ARCHER {
-        crate::unit_types::missile::AMMO
-    } else {
-        0
-    });
+    units.ammo.push(crate::unit_types::missile_of(kind).map_or(0, |m| m.ammo));
     units.out_form.push(false);
     units.sight.push(0);
     units.chain.push(0);
