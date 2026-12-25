@@ -448,6 +448,7 @@ impl GroupData {
         self.charge.active = false;
         self.charge.crashing = false;
         self.charge.crash_ticks = 0;
+        self.charge.spent_on = None;
         self.charge.refused = false;
         self.lane.clear();
     }
@@ -470,9 +471,31 @@ impl GroupData {
         self.order = None;
         self.auto_order = false;
         self.retarget = false;
+        self.contact.clear();
+        self.charge.active = false;
+        self.charge.refused = false;
         self.lane.fill = None;
         self.standoff.clear();
         self.skirmish.clear();
+    }
+
+    /// Nobody in the regiment lives: every live combat, march and lane
+    /// state goes down so logs, snapshots and routes hold nothing stale.
+    pub fn on_wipeout(&mut self) {
+        self.engaged = false;
+        self.engage_hold = 0;
+        self.melee_ticks = 0;
+        self.fight_point = None;
+        self.fight_line = f32::NAN;
+        self.order = None;
+        self.auto_order = false;
+        self.retarget = false;
+        self.firing = false;
+        self.contact.clear();
+        self.charge = ChargeState::default();
+        self.skirmish.clear();
+        self.standoff.clear();
+        self.lane.clear();
     }
 
     pub fn new(team: u8, kind: u8, anchor: Vec2, count: usize) -> Self {
@@ -1055,9 +1078,9 @@ pub fn line_place(gd: &mut GroupData, anchor: Vec2, facing: f32, files: u32) {
     gd.order = Some(Order::Move(anchor));
     gd.auto_order = false;
     gd.reform = true;
-    // A new order ends a fill of the lane; the lane order starts its own
-    // after this.
-    gd.lane.fill = None;
+    // A plain line order leaves the walk; a lane order sets its own lane
+    // fields right after this (`apply_line_order`).
+    gd.lane.clear();
 }
 
 /// One line of the order log: every order the player gives, with the
@@ -1210,6 +1233,9 @@ enum Take {
 /// them. None for a regiment with no spots or spots laid at another
 /// spacing.
 fn kept_spots(gd: &GroupData, taken: &SpotsTaken, c: f32) -> Option<Placed> {
+    if !gd.lane.active {
+        return None;
+    }
     let w = gd.lane.walk.as_ref()?;
     if w.spacing != gd.chosen_spacing() || w.offs.is_empty() {
         return None;
@@ -1673,7 +1699,7 @@ fn deploy_move(
         gd.anchor = clamp_anchor(target + (gd.centroid - centroid), he, terrain, nav, open_sides);
         gd.order = None;
         gd.auto_order = false;
-        gd.lane.active = false;
+        gd.lane.clear();
         crate::formation::snap_to_slots(units, terrain, g as u32, gd);
     }
     info!("deployment: moved {} regiments", picked.len());
@@ -2728,5 +2754,35 @@ mod tests {
         assert!(walk_taken(&groups, &lane, 0, &[1]).is_empty(), "a broken regiment holds no spots on the walk");
         assert!(lane_order(&mut groups, &lane, 1, 1.0, 1.0));
         assert_eq!(spots_of(&groups.list[1]), first_spots, "the fresh regiment takes the freed spots");
+    }
+
+    /// Moving a regiment deployed in spots on the walk onto the grass and
+    /// then onto another stretch of the walk drops the old spots, so its
+    /// men stand about the new anchor instead of the old stretch.
+    #[test]
+    fn deploy_move_off_the_walk_forgets_the_old_spots() {
+        let terrain = crate::terrain::build_terrain(crate::terrain::MapKind::WallDebug);
+        let mut units = Units::default();
+        let mut groups = Groups::default();
+        let west = Vec2::new(-60.0, crate::town_layout::WALL_Z);
+        let grass = Vec2::new(-60.0, crate::town_layout::WALL_Z - 60.0);
+        let east = Vec2::new(60.0, crate::town_layout::WALL_Z);
+        crate::regiments::spawn_regiment(&mut units, &terrain, &mut groups.list, 0, crate::unit_types::KIND_ARCHER, grass, 40, -1.0);
+        let layout = line_layout(&groups, &terrain, &[0], west, west, Vec2::ZERO, false);
+        assert!(layout.len() == 1 && layout[0].lane);
+        deploy_place_line(&mut groups, &mut units, &terrain, layout);
+        assert!(groups.list[0].lane.walk.is_some());
+
+        groups.list[0].centroid = groups.list[0].anchor;
+        deploy_move(&mut groups, &mut units, &terrain, None, &[0], grass, false);
+        assert!(!groups.list[0].lane.active && groups.list[0].lane.walk.is_none());
+
+        groups.list[0].centroid = groups.list[0].anchor;
+        deploy_move(&mut groups, &mut units, &terrain, None, &[0], east, false);
+        let anchor = groups.list[0].anchor;
+        assert!((anchor.x - east.x).abs() < 20.0, "anchor moved east to {anchor}");
+        for i in 0..units.len() {
+            assert!((units.pos[i].x - anchor.x).abs() < 30.0, "soldier {i} at {} stayed near {anchor}", units.pos[i]);
+        }
     }
 }

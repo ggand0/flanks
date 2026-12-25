@@ -805,9 +805,7 @@ fn take_sums(g: usize, group: &mut crate::orders::GroupData, tk: &GroupsTick) ->
     group.count = counts[g];
     group.frame_past = frame_lines[g].map(|(k, _, _)| (k, sums[g].past, sums[g].living));
     if counts[g] == 0 {
-        group.engaged = false;
-        group.engage_hold = 0;
-        group.charge.active = false;
+        group.on_wipeout();
         return false;
     }
     group.centroid = cents[g];

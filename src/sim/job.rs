@@ -1676,8 +1676,9 @@ fn stand_off(groups: &mut Groups, g: usize, tracks: &crate::arrows::RegTracks, t
                 in_bow_range(gd, td, t_vel, terrain)
             );
         }
+        let hold_walk = crate::formation::walk_of(gd).is_some();
         let gd = &mut groups.list[g];
-        if (fresh || !gd.standoff.active) && gd.lane.walk.is_none() && gd.anchor.distance(gd.centroid) > 2.0 {
+        if (fresh || !gd.standoff.active) && !hold_walk && gd.anchor.distance(gd.centroid) > 2.0 {
             gd.anchor = gd.centroid;
         }
         gd.standoff.target = Some(target);
@@ -2630,9 +2631,11 @@ mod tests {
     fn archers_in_their_spots_on_the_walk_keep_their_frame_when_told_to_shoot() {
         let terrain = build_terrain(MapKind::WallDebug);
         let at = Vec2::new(60.0, crate::town_layout::WALL_Z);
-        let stand = |spots: bool| {
+        let stand = |spots: bool, active_lane: bool| {
             let mut archers = holder(at, at + Vec2::new(5.0, 0.0));
             archers.order = Some(crate::orders::Order::Attack(1));
+            archers.lane.active = active_lane;
+            archers.facing = crate::formation::walk_facing();
             if spots {
                 let kind = crate::unit_types::KIND_ARCHER;
                 let spacing = crate::formation::FormSpacing::Normal;
@@ -2648,11 +2651,13 @@ mod tests {
             stand_off(&mut groups, 0, &crate::arrows::RegTracks::default(), &terrain, true);
             groups.list.swap_remove(0)
         };
-        let in_spots = stand(true);
+        let in_spots = stand(true, true);
         assert!(in_spots.standoff.active && in_spots.standoff.target == Some(1));
         assert_eq!(in_spots.anchor, in_spots.lane.walk.as_ref().expect("spots").at);
-        let loose = stand(false);
+        let loose = stand(false, true);
         assert!(loose.standoff.active);
         assert_eq!(loose.anchor, loose.centroid);
+        let stale_spots = stand(true, false);
+        assert_eq!(stale_spots.anchor, stale_spots.centroid, "spots off the lane do not hold the frame");
     }
 }

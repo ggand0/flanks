@@ -1378,6 +1378,8 @@ fn fill_lane_slots(mut units: ResMut<Units>, mut groups: ResMut<Groups>, terrain
                         w.rebase(at);
                     }
                 }
+            } else {
+                groups.list[g].lane.clear();
             }
             let gd = &mut groups.list[g];
             gd.lane.active = on;
