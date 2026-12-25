@@ -655,9 +655,14 @@ fn gap_within(a: &GroupData, b: &GroupData, limit: f32) -> Option<f32> {
 /// first metres of the line are open.
 fn walks_to(nav: Option<&crate::nav::NavGrid>, from: &GroupData, to: &GroupData) -> bool {
     let Some(nav) = nav else { return true };
+    if (from.over - to.over).abs() >= 3.0 {
+        return false;
+    }
     let (a, b) = (crate::formation::block_rect(from), crate::formation::block_rect(to));
     let at = b.closest(a.centre);
-    nav.walk_line_whole_floors(a.closest(at), from.floor, at, Some(to.floor))
+    let start = a.closest(at);
+    let floor_at = |p: Vec2, gd: &GroupData| nav.drawn_ground(p).map_or(gd.floor, |g| g + gd.over);
+    nav.walk_line_whole_floors(start, floor_at(start, from), at, Some(floor_at(at, to)))
 }
 
 /// How far the men of block `from` walk to block `to` (m), within `max`
@@ -1275,6 +1280,7 @@ fn retreat_point(
         }
     }
     let (_, nearest) = nearest?;
+    let away_nearest = (gd.centroid - groups.list[nearest].centroid).normalize_or_zero();
     // The headings, best first; of two alike the lower one.
     let mut headings: Vec<(f32, f32)> = (0..RETREAT_HEADINGS)
         .map(|k| {
@@ -1291,25 +1297,38 @@ fn retreat_point(
         })
         .collect();
     headings.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let best_dir = Vec2::new(headings[0].1.cos(), headings[0].1.sin());
     let their = tracks.vel.get(nearest).copied().unwrap_or(Vec2::ZERO).length();
     let ours = crate::unit_types::TYPES[gd.kind as usize].speed;
     let ratio = if their > 0.1 { (their / ours).min(1.0) } else { 0.0 };
     let dist = crate::unit_types::bow_range(gd.kind) * (1.0 + ratio);
     let (mn, mx) = (terrain.min() + 12.0, terrain.max() - 12.0);
     let from = gd.centroid;
+    let arrive = crate::orders::ARRIVE_CLEAR;
     let at = |h: f32, share: f32| (from + Vec2::new(h.cos(), h.sin()) * (dist * share)).clamp(mn, mx);
     let walks = |to: Vec2| nav.is_none_or(|nav| nav.walk_line_whole_floors(from, gd.floor, to, None));
     let dest = if walks(from) {
-        [1.0, 0.75, 0.5, 0.25]
-            .into_iter()
-            .find_map(|share| headings.iter().map(|&(_, h)| at(h, share)).find(|&to| walks(to)))?
+        // Only headings in the away hemisphere from both the best multi-enemy
+        // bearing and the nearest threat count as a retreat: a blocked back
+        // takes a shorter clear step away or stands and shoots, never a run
+        // into the enemy.
+        headings
+            .iter()
+            .filter(|&&(_, h)| {
+                let dir = Vec2::new(h.cos(), h.sin());
+                dir.dot(best_dir) > 0.2 && dir.dot(away_nearest) > 0.2
+            })
+            .flat_map(|&(cost, h)| {
+                [1.0, 0.75, 0.5, 0.25].into_iter().map(move |share| (cost + (1.0 - share) * 0.6, at(h, share)))
+            })
+            .filter(|&(_, to)| to.distance_squared(from) > arrive * arrive && walks(to))
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .map(|(_, to)| to)?
     } else {
-        at(headings[0].1, 1.0)
+        let to = at(headings[0].1, 1.0);
+        (to.distance_squared(from) > arrive * arrive).then_some(to)?
     };
-    // A point the regiment has as good as reached (orders.rs arrival)
-    // is no run.
-    let arrive = crate::orders::ARRIVE_CLEAR;
-    (dest.distance_squared(gd.centroid) > arrive * arrive).then_some(dest)
+    Some(dest)
 }
 
 /// The run ends where the regiment stands: its own order comes back, or
@@ -1497,13 +1516,18 @@ fn skirmish_look(
             run_from = Some((gap, e as u32));
             continue;
         }
-        // A block in its path is one on its level (`on_level_of`): a
+        // A block in its path is one on its level (`GroupData::over`): a
         // unit marching along the foot of the wall does not stand for
-        // one on the walk above its way.
+        // one on the walk above its way, while a slope over 50 m on the
+        // ground stays one level.
         if let Some(dir) = own_dir
             && let Some(s) = path_hit(gl, g, dir, ahead, e)
             && hold.is_none_or(|(hs, _)| s < hs)
-            && on_level_of(terrain, gd, ed)
+            && !crate::sim::soldier::levels_apart(
+                ed.over - gd.over,
+                crate::unit_types::half_height(gd.kind as usize),
+                crate::unit_types::half_height(ed.kind as usize),
+            )
         {
             hold = Some((s, e as u32));
         }
@@ -2690,5 +2714,59 @@ mod tests {
         assert_eq!(loose.anchor, loose.centroid);
         let stale_spots = stand(true, false);
         assert_eq!(stale_spots.anchor, stale_spots.centroid, "spots off the lane do not hold the frame");
+    }
+
+    /// Archers backed up near the curtain wall with an enemy block closing
+    /// on them from the plain never pick a retreat point toward the enemy,
+    /// and stand and shoot (`None`) when boxed close against the wall.
+    #[test]
+    fn cornered_archers_by_the_wall_never_retreat_into_the_enemy() {
+        use crate::town_layout::{WALK, WALL_HALF, WALL_Z};
+        let terrain = build_terrain(MapKind::WallDebug);
+        let nav = crate::nav::NavGrid::build(&terrain).expect("a wall map has a grid");
+        // 25 m out from the wall, enemy 45 m further out: a shorter retreat
+        // away from the enemy stays in the away hemisphere.
+        let archers_at = Vec2::new(-105.0, WALL_Z + WALL_HALF + 25.0);
+        let enemy_at = archers_at + Vec2::new(0.0, 45.0);
+        let make = |a_pos: Vec2, foes: &[Vec2]| {
+            let mut archers = GroupData::new(0, crate::unit_types::KIND_ARCHER, a_pos, 100);
+            archers.centroid = a_pos;
+            archers.floor = terrain.height_at(a_pos.x, a_pos.y);
+            let mut list = vec![archers];
+            for &f_pos in foes {
+                let mut e = GroupData::new(1, crate::unit_types::KIND_HEAVY, f_pos, 200);
+                e.centroid = f_pos;
+                e.floor = terrain.height_at(f_pos.x, f_pos.y);
+                list.push(e);
+            }
+            Groups { list }
+        };
+        let groups = make(archers_at, &[enemy_at]);
+        if let Some(dest) = retreat_point(&groups, 0, &crate::arrows::RegTracks::default(), &terrain, Some(&nav)) {
+            assert!(
+                (dest - archers_at).dot(archers_at - enemy_at) >= 0.0,
+                "retreat {dest} went toward enemy {enemy_at} from {archers_at}"
+            );
+        }
+        // Boxed 4 m out from the wall with enemies in front and on both
+        // flanks: no clear retreat away exists, so they stand and shoot.
+        let boxed = Vec2::new(-105.0, WALL_Z + WALL_HALF + 4.0);
+        let groups = make(boxed, &[boxed + Vec2::new(0.0, 20.0), boxed + Vec2::new(-20.0, 8.0), boxed + Vec2::new(20.0, 8.0)]);
+        assert_eq!(retreat_point(&groups, 0, &crate::arrows::RegTracks::default(), &terrain, Some(&nav)), None);
+
+        // An overhanging block on the walk above cannot be walked straight
+        // to from a block on the ground below (`walks_to`).
+        let mut on_walk = GroupData::new(0, crate::unit_types::KIND_ARCHER, Vec2::new(-105.0, WALL_Z), 200);
+        (on_walk.shape, on_walk.files, on_walk.facing) = (FormShape::Rect, 20, crate::formation::walk_facing());
+        on_walk.centroid = Vec2::new(-105.0, WALL_Z);
+        on_walk.floor = terrain.ground_at(-105.0, WALL_Z) + WALK;
+        on_walk.over = WALK;
+        let mut below = GroupData::new(1, crate::unit_types::KIND_HEAVY, Vec2::new(-105.0, WALL_Z + WALL_HALF + 2.0), 200);
+        (below.shape, below.files, below.facing) = (FormShape::Rect, 20, facing_of(-Vec2::Y));
+        below.centroid = below.anchor;
+        below.floor = terrain.ground_at(below.centroid.x, below.centroid.y);
+        below.over = 0.0;
+        assert!(!walks_to(Some(&nav), &below, &on_walk));
+        assert!(!walks_to(Some(&nav), &on_walk, &below));
     }
 }

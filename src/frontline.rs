@@ -799,14 +799,15 @@ struct GroupsTick<'a> {
 }
 
 /// Whether the men of a regiment centred at `a` with their feet at
-/// `floor_a` walk straight to one centred at `b` on `floor_b`: the whole
-/// line between the centres is open on the grid and ends on that floor
-/// (`NavGrid::walk_line_whole_floors`). A regiment on the wall's walk or
-/// in a drum and one on the ground below, or two with a wall or a house
-/// between them, do not, however near in plan. Always where no ground
-/// blocks (no grid), and where a centre lies on ground nobody stands on
-/// (a block wrapped round a corner), since the line from there tells
-/// nothing.
+/// `floor_a` walk straight to one centred at `b` on `floor_b`: on a wall
+/// map both floors must stand within 3 m of the same height over the
+/// drawn ground, and the whole line between the centres must be open on
+/// the grid and end on that floor (`NavGrid::walk_line_whole_floors`). A
+/// regiment on the wall's walk or in a drum and one on the ground below,
+/// or two with a wall or a house between them, do not, however near in
+/// plan. Always where no ground blocks (no grid), and on the same level
+/// where a centre lies on ground nobody stands on (a block wrapped round
+/// a corner), since the line from there tells nothing.
 pub(crate) fn meets(nav: Option<&crate::nav::NavGrid>, (a, floor_a): (Vec2, f32), (b, floor_b): (Vec2, f32)) -> bool {
     let Some(nav) = nav else { return true };
     if let (Some(ga), Some(gb)) = (nav.drawn_ground(a), nav.drawn_ground(b))
@@ -1582,7 +1583,7 @@ mod tests {
             attack_target: &[Some(1), None],
             open: &[Vec::new(), Vec::new()],
             frame_lines: &[None, None],
-            floors: &[floor, floor],
+            floors: &[floor, nav.and_then(|n| n.drawn_ground(target)).unwrap_or(floor)],
             nav,
         };
         let e = Engagement { engaged: true, lock_threshold: 1, fight_n: 3, line_sum: 0.0, line_n: 0, moving: false };

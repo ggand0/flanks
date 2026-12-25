@@ -343,7 +343,13 @@ pub fn select_along_line(
 ) {
     let plan: Vec<Vec2> = line.iter().map(|p| p.xz()).collect();
     let walled = terrain.fine().is_some();
-    let loop_over = line.iter().map(|p| over_ground(terrain, p.xz(), p.y)).sum::<f32>() / line.len().max(1) as f32;
+    let loop_over = if walled && !line.is_empty() {
+        let mut overs: Vec<f32> = line.iter().map(|p| over_ground(terrain, p.xz(), p.y)).collect();
+        overs.sort_by(f32::total_cmp);
+        overs[overs.len() / 2]
+    } else {
+        0.0
+    };
     selection.regiments.clear();
     selection.regiments.resize(groups.list.len(), false);
     selection.count_units = 0;

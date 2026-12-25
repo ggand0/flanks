@@ -442,6 +442,12 @@ fn follow_route<const W: bool>(f: &Field, s: &mut Soldier, st: &Step, goal: Vec2
     }
 }
 
+/// `off_route`'s mark in `Units::way` for a soldier walking straight to his
+/// slot `(goal, false)`. `y` is finite (`0.0`), unlike `on_route`'s
+/// `Vec2::INFINITY` / `Vec2::NEG_INFINITY`, so gaining or dropping a route
+/// re-reads on the very first tick instead of reusing the other mode's mark.
+const OFF_ROUTE_SLOT: Vec2 = Vec2::new(f32::INFINITY, 0.0);
+
 /// `follow_route` for a man whose regiment has a route `route` on the
 /// planner's grid `nav`. He reads the route every LOOK_TICKS, when he
 /// reaches the point he chose, or when he has none, and walks on what he
@@ -464,7 +470,7 @@ fn on_route(
     let through;
     let frame = orders[gi].unwrap_or(anchors[gi]);
     let way = *s.way;
-    let kept = !way.x.is_nan();
+    let kept = !way.x.is_nan() && (!way.x.is_infinite() || way.y.is_infinite());
     let at_way = kept && way.x.is_finite() && p.distance_squared(way) < 4.0;
     if !kept || at_way || (i as u32).wrapping_add(f.tick).is_multiple_of(LOOK_TICKS) {
         let feet = f.pos_prev[i].y - crate::unit_types::half_height(f.kind[i] as usize);
@@ -496,9 +502,10 @@ fn on_route(
 /// edge of his rank. With none, through a drum toward the frame, or to
 /// his slot as on a map with no grid.
 ///
-/// Read every LOOK_TICKS, on reaching a drum's point he chose, or with
-/// none; he walks on what he chose between reads (`Units::way`: infinite
-/// for his slot, a point for any other, NaN for none).
+/// Read every LOOK_TICKS, on reaching a drum's point he chose, when a
+/// cached point no longer matches his rank edge or a drum, or when no
+/// `off_route` choice is stored (`OFF_ROUTE_SLOT` for his slot, a finite
+/// point for a rank edge or drum way).
 #[inline(never)]
 fn off_route<const W: bool>(f: &Field, s: &mut Soldier, st: &Step, goal: Vec2, nav: &crate::nav::NavGrid) -> (Vec2, bool) {
     let i = s.i;
@@ -507,19 +514,28 @@ fn off_route<const W: bool>(f: &Field, s: &mut Soldier, st: &Step, goal: Vec2, n
     let look = (i as u32).wrapping_add(f.tick).is_multiple_of(LOOK_TICKS);
     let frame = f.orders[st.gi].unwrap_or(f.anchors[st.gi]);
     if !look && !way.x.is_nan() {
-        if way.x.is_infinite() {
+        if way == OFF_ROUTE_SLOT {
             return (goal, false);
         }
-        // The edge of his rank is where he stands; a point of a drum's
-        // way he walks through, and reads again on reaching it.
-        let edge = !W || RANK_EDGES.iter().any(|&t| frame.lerp(goal, t).distance_squared(way) < 0.25);
-        if edge || p.distance_squared(way) >= 1.0 {
-            return (way, !edge);
+        if way.x.is_finite() {
+            // The edge of his rank is where he stands; a point of a drum's
+            // way he walks through, and reads again on reaching it. Any
+            // other finite point (a waypoint from a dropped route or an old
+            // order) falls through and is read afresh.
+            if RANK_EDGES.iter().any(|&t| frame.lerp(goal, t).distance_squared(way) < 0.25) {
+                return (way, false);
+            }
+            if W
+                && p.distance_squared(way) >= 1.0
+                && nav.towers().iter().any(|t| way.distance_squared(t.centre) <= (t.radius + 4.0) * (t.radius + 4.0))
+            {
+                return (way, true);
+            }
         }
     }
     let feet = f.pos_prev[i].y - crate::unit_types::half_height(f.kind[i] as usize);
     if nav.walk_line_on(p, feet, goal, None) {
-        *s.way = Vec2::INFINITY;
+        *s.way = OFF_ROUTE_SLOT;
         return (goal, false);
     }
     if W
@@ -538,7 +554,7 @@ fn off_route<const W: bool>(f: &Field, s: &mut Soldier, st: &Step, goal: Vec2, n
         *s.way = q;
         return (q, true);
     }
-    *s.way = Vec2::NEG_INFINITY;
+    *s.way = OFF_ROUTE_SLOT;
     (goal, false)
 }
 
@@ -1212,6 +1228,35 @@ mod tests {
             assert!(at.y < -296.0, "{what}: {at} is not south of the wall");
             assert!(nav.walk_line_whole(p, at) && nav.walk_line_whole(at, frame), "{what}: {at} is cut off");
         }
+    }
+
+    /// Dropping a route or moving the regiment's frame re-reads `off_route`
+    /// on the very next tick instead of keeping a stale route waypoint, and
+    /// `OFF_ROUTE_SLOT` is not treated as kept by `on_route`.
+    #[test]
+    fn off_route_drops_stale_route_waypoints_and_tags_its_slot_mark() {
+        use super::super::bed::{Bed, Man, Row};
+        let frame = Vec2::new(100.0, -306.0);
+        let p = Vec2::new(108.0, -302.0);
+        let man = Man { team: 0, kind: crate::unit_types::KIND_LIGHT, group: 0, feet: Vec3::new(p.x, 0.0, p.y) };
+        let mut bed = Bed::new(crate::terrain::MapKind::Obstacles, 1, &[man]);
+        bed.anchors[0] = frame;
+        bed.units.home[0] = Vec2::new(10.0, 2.0);
+        // Non-look tick (tick = 1, i = 0), carrying a stale route waypoint
+        // far off to the west.
+        bed.tick = 1;
+        bed.units.way[0] = Vec2::new(-50.0, -310.0);
+        let goal = frame + bed.units.home[0];
+        let mut row = Row::of(&bed, 0);
+        let (at, through) = {
+            let f = bed.field();
+            let mut s = row.soldier();
+            let st = super::super::begin(&f, &mut s);
+            off_route::<false>(&f, &mut s, &st, goal, f.paths.nav.expect("grid"))
+        };
+        assert_eq!((at, through), (goal, false), "stale route waypoint is dropped at once");
+        assert_eq!(row.way, OFF_ROUTE_SLOT);
+        assert!(!row.way.y.is_infinite(), "on_route distinguishes OFF_ROUTE_SLOT from its own infinite marks");
     }
 
     /// A soldier with no crowding does not move off; with crowding he moves

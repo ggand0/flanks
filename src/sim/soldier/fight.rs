@@ -1460,7 +1460,10 @@ fn close_target(f: &Field, s: &Soldier, st: &Step) -> (u32, bool) {
     // soldier's walk to the enemy he remembers comes from `drive`
     // (`join_goal`), and this does not run for him.
     let swing_state = *s.swing & crate::units::SWING_STATE_MASK;
-    let melee_swing = (*s.swing & crate::units::SWING_RANGED == 0)
+    let bow_in_hand = st.my_kind == crate::unit_types::KIND_ARCHER as usize
+        && (*s.sight & SIGHT_KNIFE == 0);
+    let melee_swing = !bow_in_hand
+        && (*s.swing & crate::units::SWING_RANGED == 0)
         && swing_state != crate::units::SWING_READY;
     let near = if swing_state == crate::units::SWING_WINDUP {
         WIDE_ACQUIRE_R + 1.0

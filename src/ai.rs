@@ -237,9 +237,9 @@ fn auto_engage(
         let Some((tg, d2)) = snapshot
             .iter()
             .enumerate()
-            .filter(|(_, (tt, count, _, broken))| *tt != team && *count > 0 && !broken)
+            .filter(|(_, (tt, count, c, broken))| *tt != team && *count > 0 && !broken && near(*c))
             .filter(|(tg, _)| groups.front_on_outline(g, *tg).is_none())
-            .filter(|(tg, (_, _, c, _))| !near(*c) || crate::frontline::meets(nav, (from, gd.floor), (*c, groups.list[*tg].floor)))
+            .filter(|(tg, (_, _, c, _))| crate::frontline::meets(nav, (from, gd.floor), (*c, groups.list[*tg].floor)))
             .map(|(tg, (_, _, c, _))| (tg, c.distance_squared(from)))
             .min_by(|a, b| a.1.total_cmp(&b.1))
         else {

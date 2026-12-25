@@ -56,6 +56,8 @@ impl Bed {
     /// and ready, in `groups` regiments anchored at the origin with no
     /// order.
     pub fn new(map: MapKind, groups: usize, men: &[Man]) -> Self {
+        bevy::tasks::ComputeTaskPool::get_or_init(bevy::tasks::TaskPool::default);
+        bevy::tasks::AsyncComputeTaskPool::get_or_init(bevy::tasks::TaskPool::default);
         let terrain = build_terrain(map);
         let nav = crate::nav::NavGrid::build(&terrain);
         let mut units = Units::default();

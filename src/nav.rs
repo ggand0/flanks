@@ -1096,9 +1096,9 @@ impl NavGrid {
     /// grid's ground there. None where the line is not walked.
     fn walk_line_end(&self, a: Vec2, b: Vec2, mut floors: Option<(f32, Option<f32>)>, reach: f32) -> Option<f32> {
         let d = b - a;
-        let len = d.length();
-        let dir = if len > 1e-4 { d / len } else { Vec2::ZERO };
-        let len = len.min(reach);
+        let full_len = d.length();
+        let dir = if full_len > 1e-4 { d / full_len } else { Vec2::ZERO };
+        let len = full_len.min(reach);
         // A point is within half a cell's diagonal of its vertex, and an
         // unwalkable cell reaches as far from its own: the free radius
         // around a point is its vertex's clearance less a full diagonal.
@@ -1113,7 +1113,7 @@ impl NavGrid {
         // cliff between two blocks both, town_layout.rs), so his height is
         // tested only where the line comes off a drum's floor.
         let mut on_drum = false;
-        // His height has been read on the fine ground before this read.
+        // His height has been read before this read.
         let mut carried = false;
         let mut t = 0.0f32;
         loop {
@@ -1138,7 +1138,7 @@ impl NavGrid {
                 *feet = g.h;
                 (on_drum, carried) = (true, true);
                 if t >= len {
-                    return floor_b.is_none_or(|h| crate::town_fill::steps(h, g.h)).then_some(g.h);
+                    return (t < full_len || floor_b.is_none_or(|h| crate::town_fill::steps(h, g.h))).then_some(g.h);
                 }
                 t += (g.clear - crate::town_layout::FINE * std::f32::consts::SQRT_2).max(crate::town_layout::FINE * 0.25);
                 continue;
@@ -1147,16 +1147,21 @@ impl NavGrid {
                 && let Some(step) = fine.line_step(q)
             {
                 let step = step?;
-                if let Some((feet, _)) = floors.as_mut() {
+                if let Some((feet, floor_b)) = floors.as_mut() {
                     let h = self.fine_height(fine, q);
+                    if std::mem::replace(&mut first, false) && (*feet - h).abs() > 3.0 {
+                        return None;
+                    }
                     if std::mem::replace(&mut on_drum, false) && !crate::town_fill::steps(*feet, h) {
                         return None;
                     }
                     *feet = h;
                     carried = true;
-                }
-                if t >= len {
-                    return Some(floors.map_or(0.0, |(feet, _)| feet));
+                    if t >= len {
+                        return (t < full_len || floor_b.is_none_or(|fb| (h - fb).abs() <= 3.0)).then_some(h);
+                    }
+                } else if t >= len {
+                    return Some(0.0);
                 }
                 t += step;
                 continue;
@@ -1165,9 +1170,26 @@ impl NavGrid {
             if !self.walk[i] {
                 return None;
             }
-            on_drum = false;
-            if t >= len {
-                return Some(self.heights[i]);
+            if let Some((feet, floor_b)) = floors.as_mut()
+                && let Some(g_q) = self.drawn_ground(q)
+            {
+                if std::mem::replace(&mut first, false) && (*feet - g_q).abs() > 3.0 {
+                    return None;
+                }
+                if std::mem::replace(&mut on_drum, false) && !crate::town_fill::steps(*feet, g_q) {
+                    return None;
+                }
+                *feet = g_q;
+                carried = true;
+                if t >= len {
+                    return (t < full_len || floor_b.is_none_or(|fb| (g_q - fb).abs() <= 3.0)).then_some(self.heights[i]);
+                }
+            } else {
+                first = false;
+                on_drum = false;
+                if t >= len {
+                    return Some(self.heights[i]);
+                }
             }
             t += (self.clear[i] - slack).max(CELL * 0.25);
         }

@@ -123,9 +123,11 @@ pub struct Units {
     pub chain: Column<u8>,
     /// Where he last chose to walk on his regiment's route (sim/route.rs
     /// `man_target`), or with no route on a map with blocked ground
-    /// (sim/soldier/motion.rs `off_route`): NaN with no choice made,
-    /// infinite when his way to his slot was clear. He reads his way
-    /// every few ticks, not every tick, and walks on what he chose.
+    /// (sim/soldier/motion.rs `off_route`): NaN with no choice made, an
+    /// infinite mark when he goes to his slot (tagged so `on_route` and
+    /// `off_route` do not reuse each other's mark), or a finite waypoint.
+    /// He reads his way every few ticks, not every tick, and walks on what
+    /// he chose.
     pub way: Column<Vec2>,
     /// How far he is into his ready stance, 0 at ease to POSE_READY (the
     /// low four bits), and how far he has turned his shoulders to squeeze
