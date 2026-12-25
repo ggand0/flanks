@@ -809,6 +809,11 @@ struct GroupsTick<'a> {
 /// nothing.
 pub(crate) fn meets(nav: Option<&crate::nav::NavGrid>, (a, floor_a): (Vec2, f32), (b, floor_b): (Vec2, f32)) -> bool {
     let Some(nav) = nav else { return true };
+    if let (Some(ga), Some(gb)) = (nav.drawn_ground(a), nav.drawn_ground(b))
+        && ((floor_a - ga) - (floor_b - gb)).abs() >= 3.0
+    {
+        return false;
+    }
     let stood_on = |p: Vec2, floor: f32| nav.walk_line_whole_floors(p, floor, p, Some(floor));
     nav.walk_line_whole_floors(a, floor_a, b, Some(floor_b)) || !stood_on(a, floor_a) || !stood_on(b, floor_b)
 }
@@ -1680,6 +1685,12 @@ mod tests {
         use crate::town_layout::{WALK, WALL_HALF, WALL_Z};
         let on_walk = Vec2::new(-105.0, WALL_Z);
         assert_eq!(looks_at(on_walk, WALK), (None, true));
+        // A drum tower's garrison has its centre in the drum's stair core,
+        // where nobody stands, and its floor on the roof above: it is on
+        // another level and gives no fight point on the ground either.
+        let terrain = crate::terrain::build_terrain(crate::terrain::MapKind::WallDebug);
+        let drum = &terrain.fine().expect("wall pieces").towers()[0];
+        assert_eq!(looks_at(drum.centre, drum.roof - terrain.ground_at(drum.centre.x, drum.centre.y)), (None, true));
         let on_plain = Vec2::new(-105.0, WALL_Z + WALL_HALF + 45.0);
         assert_eq!(looks_at(on_plain, 0.0), (Some(on_plain), true));
     }

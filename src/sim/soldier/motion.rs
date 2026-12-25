@@ -506,13 +506,13 @@ fn off_route<const W: bool>(f: &Field, s: &mut Soldier, st: &Step, goal: Vec2, n
     let way = *s.way;
     let look = (i as u32).wrapping_add(f.tick).is_multiple_of(LOOK_TICKS);
     let frame = f.orders[st.gi].unwrap_or(f.anchors[st.gi]);
-    if !look {
-        if !way.x.is_finite() {
+    if !look && !way.x.is_nan() {
+        if way.x.is_infinite() {
             return (goal, false);
         }
         // The edge of his rank is where he stands; a point of a drum's
         // way he walks through, and reads again on reaching it.
-        let edge = RANK_EDGES.iter().any(|&t| frame.lerp(goal, t) == way);
+        let edge = !W || RANK_EDGES.iter().any(|&t| frame.lerp(goal, t).distance_squared(way) < 0.25);
         if edge || p.distance_squared(way) >= 1.0 {
             return (way, !edge);
         }
@@ -538,7 +538,7 @@ fn off_route<const W: bool>(f: &Field, s: &mut Soldier, st: &Step, goal: Vec2, n
         *s.way = q;
         return (q, true);
     }
-    *s.way = Vec2::NAN;
+    *s.way = Vec2::NEG_INFINITY;
     (goal, false)
 }
 

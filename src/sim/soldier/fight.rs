@@ -1459,8 +1459,15 @@ fn close_target(f: &Field, s: &Soldier, st: &Step) -> (u32, bool) {
     // against the chase. Under the friction contact's brake a joining
     // soldier's walk to the enemy he remembers comes from `drive`
     // (`join_goal`), and this does not run for him.
-    let swinging = *s.swing & crate::units::SWING_STATE_MASK != crate::units::SWING_READY;
-    let locked = swinging && lock_stands(f, s.i, st.p, *s.target);
+    let swing_state = *s.swing & crate::units::SWING_STATE_MASK;
+    let melee_swing = (*s.swing & crate::units::SWING_RANGED == 0)
+        && swing_state != crate::units::SWING_READY;
+    let near = if swing_state == crate::units::SWING_WINDUP {
+        WIDE_ACQUIRE_R + 1.0
+    } else {
+        TYPES[st.my_kind].reach * 1.15 + 0.5
+    };
+    let locked = melee_swing && lock_stands(f, s.i, st.p, *s.target, near);
     let remembers = !joins_as_walker() && crowd < st.scan.brake.0 && committed;
     close_choice(locked, *s.target, best_idx, remembers)
 }
@@ -1481,12 +1488,13 @@ fn close_choice(locked: bool, target: u32, best_idx: u32, remembers: bool) -> (u
 }
 
 /// Whether soldier `i` at `p` can keep closing on the man in row `t`, the
-/// target of his swing: a living enemy on his level (`Levels`) within
-/// the short look and a metre. The row is read as it is this tick, so a
-/// comrade or a far enemy moved into it by a death sweep does not count.
+/// target of his melee swing: a living enemy on his level (`Levels`)
+/// within `near` (the short look and a metre while winding up, weapon
+/// reach and half a metre while recovering or defending). The row is read
+/// as it is this tick, so a comrade or a far enemy moved into it by a
+/// death sweep does not count.
 #[inline]
-fn lock_stands(f: &Field, i: usize, p: Vec2, t: u32) -> bool {
-    let near = WIDE_ACQUIRE_R + 1.0;
+fn lock_stands(f: &Field, i: usize, p: Vec2, t: u32, near: f32) -> bool {
     (t as usize) < f.pos_prev.len()
         && f.death_snap[t as usize] == 0
         && f.team[t as usize] != f.team[i]
@@ -1684,12 +1692,19 @@ mod tests {
             ],
         );
         let p = at.xz();
-        assert!(lock_stands(&bed.field(), 0, p, 1));
-        assert!(!lock_stands(&bed.field(), 0, p, 2), "a comrade");
-        assert!(!lock_stands(&bed.field(), 0, p, 3), "an enemy 30 m away");
-        assert!(!lock_stands(&bed.field(), 0, p, 9), "no such row");
+        let windup_near = WIDE_ACQUIRE_R + 1.0;
+        let recover_near = TYPES[KIND_LIGHT as usize].reach * 1.15 + 0.5;
+        assert!(lock_stands(&bed.field(), 0, p, 1, windup_near));
+        assert!(lock_stands(&bed.field(), 0, p, 1, recover_near));
+        assert!(!lock_stands(&bed.field(), 0, p, 2, windup_near), "a comrade");
+        assert!(!lock_stands(&bed.field(), 0, p, 3, windup_near), "an enemy 30 m away");
+        assert!(!lock_stands(&bed.field(), 0, p, 9, windup_near), "no such row");
+        bed.units.pos_prev[1] = at + Vec3::new(0.0, 0.0, 4.5);
+        assert!(lock_stands(&bed.field(), 0, p, 1, windup_near), "within wind-up reach");
+        assert!(!lock_stands(&bed.field(), 0, p, 1, recover_near), "out of melee reach during recovery");
+        bed.units.pos_prev[1] = at + Vec3::new(0.0, 0.0, 1.0);
         bed.units.death_t[1] = 5;
-        assert!(!lock_stands(&bed.field(), 0, p, 1), "a dying man");
+        assert!(!lock_stands(&bed.field(), 0, p, 1, windup_near), "a dying man");
     }
 
     /// At the foot of the wall a soldier's lock does not stand on an
@@ -1704,7 +1719,8 @@ mod tests {
             &[man(0, foot), man(1, foot + Vec3::new(0.0, WALK, 1.0)), man(1, foot + Vec3::new(1.0, 0.0, 0.0))],
         );
         let f = bed.field();
-        assert!(!lock_stands(&f, 0, foot.xz(), 1), "the man on the walk");
-        assert!(lock_stands(&f, 0, foot.xz(), 2), "the man beside him");
+        let near = WIDE_ACQUIRE_R + 1.0;
+        assert!(!lock_stands(&f, 0, foot.xz(), 1, near), "the man on the walk");
+        assert!(lock_stands(&f, 0, foot.xz(), 2, near), "the man beside him");
     }
 }
