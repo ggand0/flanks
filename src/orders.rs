@@ -788,8 +788,13 @@ struct LinePlacement {
 /// RMB press/drag state for order issuing.
 #[derive(Resource, Default)]
 struct OrderDrag {
-    /// Ground point at RMB press (None = no press in flight).
+    /// The point of the RMB press in plan (None = no press in flight):
+    /// where the cursor's ray met the map, stone included.
     start: Option<Vec2>,
+    /// That point with its height (`selection::cursor_hit`), None where
+    /// the ray met no map: what tells a press on the walk from one on the
+    /// ground at the wall's foot.
+    start_hit: Option<Vec3>,
     cur: Vec2,
     /// Travel exceeded ORDER_DRAG_MIN: this is a formation drag.
     active: bool,
@@ -950,8 +955,10 @@ pub fn attack_regiments(groups: &mut Groups, selected: &[usize], target: u32) {
     }
 }
 
-fn enemy_regiment_at(groups: &Groups, p: Vec2) -> Option<u32> {
-    crate::selection::regiment_at(groups, p, true)
+/// The enemy regiment a press that met the map at `hit` means
+/// (`selection::regiment_at_hit`).
+fn enemy_regiment_at(groups: &Groups, terrain: &Terrain, hit: Vec3) -> Option<u32> {
+    crate::selection::regiment_at_hit(groups, terrain, hit, true)
 }
 
 /// Lay `selected` regiments out along the ground line a -> b: the drawn
@@ -1766,6 +1773,7 @@ fn issue_order(
 ) {
     if selection.count_units == 0 {
         drag.start = None;
+        drag.start_hit = None;
         drag.active = false;
         drag.layout.clear();
         return;
@@ -1789,19 +1797,34 @@ fn issue_order(
     if buttons.just_pressed(MouseButton::Right)
         && !crate::unit_cards::pointer_over_ui(ui.iter())
     {
-        // A press on a tower's roof or face, read from the models' stone
-        // the ray meets, gives no order: the towers are their garrisons'
-        // (garrison.rs).
-        let on_tower = crate::selection::cursor_hit(window, camera, cam_tf, &terrain).is_some_and(|h| tower_pick(&terrain, h).is_some());
-        drag.start = if on_tower { None } else { ground };
+        // The press is where the ray meets the map, the models' stone
+        // included: a press on the walk seen from the side is on the walk,
+        // not on the ground behind the wall. A press on a tower's roof or
+        // face gives no order, the towers being their garrisons'
+        // (garrison.rs), unless an enemy garrison holds it: that one is
+        // attacked.
+        let hit = crate::selection::cursor_hit(window, camera, cam_tf, &terrain);
+        let on_tower = hit.is_some_and(|h| tower_pick(&terrain, h).is_some());
+        let enemy = if deploy.active { None } else { hit.and_then(|h| enemy_regiment_at(&groups, &terrain, h)) };
+        (drag.start, drag.start_hit) = if on_tower && enemy.is_none() { (None, None) } else { (hit.map(|h| h.xz()).or(ground), hit) };
         drag.active = false;
         drag.layout.clear();
     }
+    // A drag that began on the walk follows the walk's stone; any other
+    // follows the ground, so a line drawn on the ground does not jump
+    // onto a roof the cursor passes over.
+    let cur = if drag.start.is_some_and(|start| lane_at(&terrain, start).is_some()) {
+        crate::selection::cursor_hit(window, camera, cam_tf, &terrain).map(|h| h.xz()).or(ground)
+    } else {
+        ground
+    };
     if buttons.pressed(MouseButton::Right)
-        && let (Some(start), Some(cur)) = (drag.start, ground)
+        && let (Some(start), Some(cur)) = (drag.start, cur)
     {
         drag.cur = cur;
-        if !drag.active && start.distance(cur) >= ORDER_DRAG_MIN {
+        // A press on a tower is its garrison's: no line is drawn from it.
+        let on_tower = drag.start_hit.is_some_and(|h| tower_pick(&terrain, h).is_some());
+        if !drag.active && !on_tower && start.distance(cur) >= ORDER_DRAG_MIN {
             drag.active = true;
         }
         if drag.active {
@@ -1828,12 +1851,14 @@ fn issue_order(
         return;
     }
     let Some(start) = drag.start.take() else { return };
+    // The press with its height: the map's own where the ray gave none.
+    let start_hit = drag.start_hit.take().unwrap_or_else(|| Vec3::new(start.x, terrain.height_at(start.x, start.y), start.y));
     let t = time.elapsed_secs();
 
     if drag.active {
         drag_release(&mut groups, &mut units, &terrain, &mut drag, &selected, deploy.active, start, &mut cues, t);
     } else {
-        click_release(&mut groups, &mut units, &terrain, &routes, &selection, &selected, &deploy, start, &mut cues, t);
+        click_release(&mut groups, &mut units, &terrain, &routes, &selection, &selected, &deploy, start_hit, &mut cues, t);
     }
     drag.active = false;
     drag.layout.clear();
@@ -1886,8 +1911,9 @@ fn drag_release(
     }
 }
 
-/// A click let go: a placement while deploying, an attack on the enemy
-/// regiment under it, or a move.
+/// A click let go at `hit`, where the press met the map: a placement
+/// while deploying, an attack on the enemy regiment there on the hit's
+/// level (`enemy_regiment_at`), or a move.
 #[allow(clippy::too_many_arguments)]
 #[inline]
 fn click_release(
@@ -1898,10 +1924,11 @@ fn click_release(
     selection: &Selection,
     selected: &[usize],
     deploy: &crate::game_state::Deployment,
-    start: Vec2,
+    hit: Vec3,
     cues: &mut MessageWriter<crate::audio::UiCue>,
     t: f32,
 ) {
+    let start = hit.xz();
     if deploy.active {
         // No attack targets while deploying: every click is a placement,
         // on a lane the lane's places about the click, as in battle
@@ -1920,7 +1947,7 @@ fn click_release(
             deploy_move(groups, units, terrain, routes.grid(), &picked, start, deploy.open_sides);
         }
         cues.write(crate::audio::UiCue::Deploy);
-    } else if let Some(e) = enemy_regiment_at(groups, start) {
+    } else if let Some(e) = enemy_regiment_at(groups, terrain, hit) {
         attack_regiments(groups, selected, e);
         cues.write(crate::audio::UiCue::Attack);
         info!(
