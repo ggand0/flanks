@@ -225,7 +225,7 @@ mod tests {
     use super::*;
 
     /// The smallest nearest-neighbour distance the audit finds among these
-    /// men, `f32::MAX` when no man has a neighbour.
+    /// men, the square root of `f32::MAX` when no man has a neighbour.
     fn nn_min(pos: &[Vec3], death_t: &[u8]) -> f32 {
         bevy::tasks::ComputeTaskPool::get_or_init(bevy::tasks::TaskPool::default);
         bevy::tasks::AsyncComputeTaskPool::get_or_init(bevy::tasks::TaskPool::default);

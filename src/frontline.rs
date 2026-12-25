@@ -298,10 +298,12 @@ fn init_field(mut commands: Commands, terrain: Res<Terrain>) {
 
 /// The density field of this tick's start positions. The taken job
 /// built it on the worker and `take_tick` swapped it in; with no job
-/// taken it is rebuilt here, inline, from the same positions.
+/// taken it is rebuilt here, inline, from the same positions, over the
+/// map the battle is on: a battle may follow one on a map of another size.
 pub(crate) fn update_field(
     field: Option<ResMut<InfluenceField>>,
     units: Res<Units>,
+    terrain: Res<Terrain>,
     pipeline: Res<crate::sim::TickPipeline>,
     mut stats: ResMut<crate::sim::SimStats>,
 ) {
@@ -313,6 +315,7 @@ pub(crate) fn update_field(
     let t0 = std::time::Instant::now();
     {
         let _span = info_span!("density_field").entered();
+        field.size_to(terrain.min(), terrain.max());
         field.rebuild(&units.pos[..], &units.team[..]);
     }
     stats.field_ms = t0.elapsed().as_secs_f32() * 1000.0;
@@ -1403,6 +1406,42 @@ fn draw_front_gizmos(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A battle on a map of another size than the one the field was made
+    /// for: the field built on the battle's first tick, before any job
+    /// brings one, covers the new map.
+    #[test]
+    fn the_field_built_inline_covers_the_battles_map() {
+        use crate::terrain::{build_terrain, MapKind};
+        bevy::tasks::ComputeTaskPool::get_or_init(bevy::tasks::TaskPool::default);
+        bevy::tasks::AsyncComputeTaskPool::get_or_init(bevy::tasks::TaskPool::default);
+        let (small, big) = (build_terrain(MapKind::Grassland), build_terrain(MapKind::BigGrassland));
+        assert!(big.max().x > small.max().x + 100.0, "the maps differ in size");
+        // A man of each team near the big map's corner, off the small map.
+        let mut units = Units::default();
+        let corner = big.max() - Vec2::splat(40.0);
+        crate::units::push_unit(&mut units, &big, 0, 0, crate::unit_types::KIND_LIGHT, 0, corner.x, corner.y, corner);
+        crate::units::push_unit(&mut units, &big, 1, 1, crate::unit_types::KIND_LIGHT, 1, corner.x + 2.0, corner.y, corner);
+        let want = {
+            let mut field = InfluenceField::new(big.min(), big.max());
+            field.rebuild(&units.pos[..], &units.team[..]);
+            field
+        };
+        assert!(want.d[0].iter().any(|&d| d > 0.0), "the men are on the field");
+
+        let mut world = World::new();
+        world.insert_resource(InfluenceField::new(small.min(), small.max()));
+        world.insert_resource(big);
+        world.insert_resource(units);
+        world.insert_resource(crate::sim::TickPipeline::default());
+        world.insert_resource(crate::sim::SimStats::default());
+        let mut system = IntoSystem::into_system(update_field);
+        system.initialize(&mut world);
+        system.run((), &mut world).expect("the field system runs");
+        let field = world.resource::<InfluenceField>();
+        assert_eq!((field.origin, field.w, field.h), (want.origin, want.w, want.h));
+        assert!(field.d == want.d, "the densities are the big map's");
+    }
 
     /// With a route frame waiting at a waypoint, the sums count the
     /// living men beyond the line through it across the next leg, and the

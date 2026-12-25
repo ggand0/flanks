@@ -223,6 +223,21 @@ impl TickPipeline {
         drop(tick_log_wait);
         Some(job)
     }
+
+    /// Start over for a new battle. The job the worker computes on the
+    /// last battle's world is waited for and dropped, so nothing reads the
+    /// columns while the battle is set up, and its buffers are kept for
+    /// the next job. The tick count goes back to zero: the per-tick
+    /// hashes, the staggered looks and the audit's ticks all read it.
+    pub fn reset_for_battle(&mut self) {
+        if let Some(mut job) = self.take_in_flight().or_else(|| self.taken.take()) {
+            job.release_inputs();
+            self.scratch = Some(job);
+        }
+        self.tick = 0;
+        self.field_from_job = false;
+        self.sweep_candidates.clear();
+    }
 }
 
 /// The head of the fixed tick: take the finished job and hand its
@@ -1007,6 +1022,48 @@ mod tests {
         job.sums_wanted = false;
         run_tick_job(job);
         install_job(job, units);
+    }
+
+    /// A job kept from another battle brings none of that battle's archer
+    /// looks or knife reasons into the next one's first ticks, where most
+    /// regiments have not looked yet and keep what the last run found.
+    #[test]
+    fn a_job_of_another_battle_forgets_its_regiments() {
+        use crate::unit_types::KIND_ARCHER;
+        bevy::tasks::ComputeTaskPool::get_or_init(bevy::tasks::TaskPool::default);
+        bevy::tasks::AsyncComputeTaskPool::get_or_init(bevy::tasks::TaskPool::default);
+        let terrain = std::sync::Arc::new(build_terrain(MapKind::Grassland));
+        let (archers_at, foe_at) = (Vec2::new(0.0, 0.0), Vec2::new(0.0, 300.0));
+        let mut units = Units { generation: 2, ..default() };
+        for k in 0..10u32 {
+            crate::units::push_unit(&mut units, &terrain, k, 0, KIND_ARCHER, 0, k as f32 * 1.4, 0.0, archers_at);
+            crate::units::push_unit(&mut units, &terrain, 100 + k, 1, KIND_LIGHT, 1, k as f32 * 1.4, 300.0, foe_at);
+        }
+        let groups = || Groups { list: vec![GroupData::new(0, KIND_ARCHER, archers_at, 10), GroupData::new(1, KIND_LIGHT, foe_at, 10)] };
+        let tracks = crate::arrows::RegTracks::default();
+        // A tick on which neither regiment looks about.
+        let tick = (1..).find(|t: &u32| !t.is_multiple_of(job::ARCHER_LOOK) && !(t + 1).is_multiple_of(job::ARCHER_LOOK)).unwrap();
+        let prepared = |mut job: TickJob| {
+            prepare_tick(&mut job, &units, &mut groups(), &tracks, &mut route::Routes::default(), &terrain, 1.0 / 30.0, 1.0, false, tick);
+            job
+        };
+        let fresh = prepared(TickJob::default());
+
+        // The last battle's job: its archers had a foe in bow range and
+        // had looked on tick 3, and both blocks were searched.
+        let mut kept = TickJob { generation: 1, ..default() };
+        kept.sidearm = vec![job::Sidearm { swords: false, foe_in_range: true, blocks: Vec::new() }; 2];
+        kept.archer_scans = vec![job::ArcherScan { tick: 3, best_free: Some((1.0, 1)), ..default() }; 2];
+        kept.searched = vec![true; 2];
+        kept.clear_members = vec![vec![0]; 2];
+        kept.clear_blocks = vec![Vec::new(); 2];
+        let kept = prepared(kept);
+
+        assert!(!fresh.sidearm[0].foe_in_range, "the foe stands 300 m off");
+        assert!(!kept.sidearm[0].foe_in_range, "the knife reason of the last battle");
+        assert_eq!(kept.archer_scans[0].tick, fresh.archer_scans[0].tick, "the archers' last look");
+        assert_eq!(kept.archer_scans[0].best_free, fresh.archer_scans[0].best_free);
+        assert_eq!(kept.searched, fresh.searched);
     }
 
     /// The bracing scene under the friction contact: a holding line of 8

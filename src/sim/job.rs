@@ -427,6 +427,16 @@ pub(crate) fn prepare_tick(
     engage_near: bool,
     tick: u32,
 ) {
+    // A job kept from another battle remembers that battle's regiments:
+    // what each archer regiment saw on its last look, the blocks searched
+    // and found clear, and why its men had their knives out.
+    if job.generation != units.generation {
+        job.archer_scans.clear();
+        job.searched.clear();
+        job.clear_members.clear();
+        job.clear_blocks.clear();
+        job.sidearm.clear();
+    }
     job.generation = units.generation;
     job.pack = None;
     job.dt = dt;

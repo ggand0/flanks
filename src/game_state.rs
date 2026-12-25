@@ -495,7 +495,11 @@ impl Plugin for GameShellPlugin {
                             .and_then(not(time_paused))
                             .and_then(crate::settings::settings_closed),
                     ),
-                    transition_to_results.run_if(in_state(GameState::Battle)),
+                    // Before the pause menu's buttons: a Quit to Menu press
+                    // lifts the pause, and the count must not then reach
+                    // three seconds in the same frame and send the game to
+                    // the results.
+                    transition_to_results.before(pause_buttons).run_if(in_state(GameState::Battle)),
                     results_buttons.run_if(in_state(GameState::Results)),
                     button_hover_style,
                 ),
@@ -1039,7 +1043,7 @@ pub fn setup_battle(
     mut deploy: ResMut<Deployment>,
     mut script: ResMut<crate::battle_setup::SetupScript>,
     config: Res<BattleConfig>,
-    mut routes: ResMut<crate::sim::route::Routes>,
+    (mut routes, mut pipeline): (ResMut<crate::sim::route::Routes>, ResMut<crate::sim::TickPipeline>),
     (mut arrows, mut arrow_spawns, mut stuck): (
         ResMut<crate::arrows::Arrows>,
         ResMut<crate::arrows::ArrowSpawns>,
@@ -1049,11 +1053,13 @@ pub fn setup_battle(
 ) {
     clock.tick = 0;
     clock.battle = clock.battle.wrapping_add(1);
-    // A new world: any sim tick job still computing on the old one is
-    // recognized as stale by the generation and dropped.
+    // A new world. The sim tick job computing on the old one is waited
+    // for and dropped first, and the tick count starts again.
+    pipeline.reset_for_battle();
     let generation = units.generation.wrapping_add(1);
     *units = Units::default();
     units.generation = generation;
+    routes.reset_for_battle(generation);
     *stats = CombatStats::default();
     *dir_stats = DirTestStats::for_scenario(config.scenario);
     *selection = Selection::default();
@@ -1071,7 +1077,6 @@ pub fn setup_battle(
     if terrain.is_deformed() {
         *terrain = terrain.rebuilt();
     }
-    routes.forget_grounds();
     // The walkability grid first: the layout keeps regiments off blocked
     // ground, and the first tick then finds the grid built.
     if crate::sim::route::enabled() {
@@ -1213,9 +1218,11 @@ fn transition_to_results(
     outcome: Res<BattleOutcome>,
     time: Res<Time<Real>>,
     virt_time: Res<Time<Virtual>>,
+    clock: Res<BattleClock>,
     mut next: ResMut<NextState<GameState>>,
-    mut delay: Local<Option<f32>>,
+    mut delay: Local<PerBattle<Option<f32>>>,
 ) {
+    let delay = delay.of(&clock);
     if outcome.0.is_some() {
         let elapsed = delay.get_or_insert(0.0);
         if !virt_time.is_paused() {
@@ -1504,6 +1511,7 @@ mod tests {
         app.add_plugins((MinimalPlugins, bevy::state::app::StatesPlugin))
             .insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(std::time::Duration::from_millis(500)))
             .insert_resource(BattleOutcome(Some(0)))
+            .insert_resource(BattleClock::default())
             .init_state::<GameState>()
             .add_systems(Update, transition_to_results.run_if(in_state(GameState::Battle)))
             .add_systems(OnExit(GameState::Battle), unpause_after_battle);
@@ -1550,15 +1558,34 @@ mod tests {
         assert!(!app.world().resource::<Time<Virtual>>().is_paused());
     }
 
+    /// Each enemy regiment 14 m before the player's regiment of the same
+    /// place in its army, and every regiment ordered to attack the one it
+    /// faces: the battle is a melee from its first seconds.
+    fn close_in(mut units: ResMut<Units>, mut groups: ResMut<Groups>, terrain: Res<Terrain>) {
+        let of_team = |team: u8| -> Vec<usize> {
+            (0..groups.list.len()).filter(|&g| groups.list[g].team == team).collect()
+        };
+        for (p, e) in of_team(0).into_iter().zip(of_team(1)) {
+            let (ours, theirs) = (groups.list[p].anchor, groups.list[e].anchor);
+            let gd = &mut groups.list[e];
+            gd.anchor = ours + (theirs - ours).normalize() * 14.0;
+            gd.order = Some(crate::orders::Order::Attack(p as u32));
+            crate::formation::snap_to_slots(&mut units, &terrain, e as u32, gd);
+            groups.list[p].order = Some(crate::orders::Order::Attack(e as u32));
+        }
+    }
+
     /// The sim as the headless run loads it, one tick per update, with a
-    /// small battle of foot regiments that shoot nothing.
+    /// small battle of foot regiments that shoot nothing and start in
+    /// reach of each other (`close_in`).
     fn small_battle_app() -> App {
         let mut app = App::new();
         app.add_plugins((MinimalPlugins, bevy::state::app::StatesPlugin))
             .insert_resource(LaunchPlan { autostart: false, deployment: false })
             .add_plugins(crate::shells::SimPlugins)
             .insert_resource(crate::shells::fixed_time())
-            .insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(crate::shells::fixed_time().timestep()));
+            .insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(crate::shells::fixed_time().timestep()))
+            .add_systems(OnEnter(GameState::Battle), close_in.after(setup_battle));
         let mut config = app.world_mut().resource_mut::<BattleConfig>();
         config.units_per_team = 400;
         config.reg_size = 100;
@@ -1572,11 +1599,21 @@ mod tests {
         app
     }
 
-    /// Start a battle and run it to its `ticks`th tick. `losses` adds that
-    /// many deaths to every regiment's tally on each of the first 30
-    /// ticks, as the damage pass counts them.
-    fn run_battle(app: &mut App, ticks: u32, losses: u32) {
+    /// Start a battle on `map`; its first tick runs in the same update.
+    fn start_battle(app: &mut App, map: MapKind) {
+        // The map as the menu's Map row picks it, built before the battle.
+        app.world_mut().resource_mut::<BattleConfig>().map = map;
+        app.world_mut().write_message(MapChanged(map));
+        app.update();
+        assert!(app.world().resource::<Terrain>().kind == map);
         app.world_mut().resource_mut::<NextState<GameState>>().set(GameState::Battle);
+        app.update();
+    }
+
+    /// Run the battle to its `ticks`th tick. `losses` adds that many
+    /// deaths to every regiment's tally on each of the first 30 ticks, as
+    /// the damage pass counts them.
+    fn run_to(app: &mut App, ticks: u32, losses: u32) {
         for _ in 0..ticks + 20 {
             let tick = app.world().resource::<BattleClock>().tick;
             if tick == ticks {
@@ -1592,6 +1629,45 @@ mod tests {
         panic!("the battle did not reach tick {ticks}");
     }
 
+    /// The nearest point along one of eight directions from `from` that
+    /// lies 30 m past blocked ground: a straight walk there is barred.
+    fn behind_blocked_ground(terrain: &Terrain, from: Vec2) -> Vec2 {
+        let (lo, hi) = (terrain.min() + Vec2::splat(40.0), terrain.max() - Vec2::splat(40.0));
+        let mut best: Option<(f32, Vec2)> = None;
+        for dir in (0..8).map(|k| Vec2::from_angle(k as f32 * std::f32::consts::FRAC_PI_4)) {
+            let mut barred = false;
+            let mut clear = 0.0;
+            for step in 1..300 {
+                let d = step as f32 * 4.0;
+                let p = from + dir * d;
+                if p.cmplt(lo).any() || p.cmpgt(hi).any() {
+                    break;
+                }
+                if terrain.blocked_at(p.x, p.y) {
+                    barred = true;
+                    clear = 0.0;
+                } else if barred {
+                    clear += 4.0;
+                    if clear >= 30.0 {
+                        if best.is_none_or(|(b, _)| d < b) {
+                            best = Some((d, p));
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        best.expect("the map has blocked ground").1
+    }
+
+    /// How many men have died or are dying.
+    fn losses(app: &App) -> usize {
+        let world = app.world();
+        let units = world.resource::<Units>();
+        let spawned: usize = world.resource::<Groups>().list.iter().map(|g| g.initial_count).sum();
+        spawned - units.pos.len() + units.death_t.iter().filter(|&&t| t > 0).count()
+    }
+
     /// The state hash, every regiment's morale and the ground's heights.
     fn battle_state(app: &App) -> (u64, Vec<u32>, Vec<u32>) {
         let world = app.world();
@@ -1603,18 +1679,42 @@ mod tests {
     }
 
     /// A second battle of one session plays as the first battle of a new
-    /// session does: nothing of the first one's losses, craters or tick
-    /// counts reaches it.
+    /// session does: nothing of the first one's losses, craters, tick
+    /// counts, routes or map reaches it. The first battle is on the 2048 m
+    /// town map and is left on an odd tick with the player's regiments on
+    /// routes round the houses; the second is a melee on the smaller field
+    /// of blocks.
     #[test]
     fn a_second_battle_plays_as_a_first() {
+        const TICKS: u32 = 240;
         let mut fresh = small_battle_app();
-        run_battle(&mut fresh, 60, 0);
+        start_battle(&mut fresh, MapKind::Obstacles);
+        run_to(&mut fresh, TICKS, 0);
         let want = battle_state(&fresh);
         assert!(app_men(&fresh) > 0, "the battle has men");
+        assert!(losses(&fresh) > 0, "the battle is a melee");
 
         let mut app = small_battle_app();
         app.insert_resource(crate::selection::ControlGroups(vec![vec![true, false]]));
-        run_battle(&mut app, 60, 20);
+        start_battle(&mut app, MapKind::Town);
+        run_to(&mut app, 30, 20);
+        // The player's regiments are sent to the far side of the town, so
+        // the battle is left with routes of several waypoints.
+        let terrain = app.world().resource::<Terrain>().clone();
+        for g in app.world_mut().resource_mut::<Groups>().list.iter_mut().filter(|g| g.team == 0) {
+            g.order = Some(crate::orders::Order::Move(behind_blocked_ground(&terrain, g.centroid)));
+        }
+        // Not a multiple of the eight ticks between two looks of a
+        // regiment, nor of the audit's sixty.
+        run_to(&mut app, 157, 0);
+        {
+            let routes = app.world().resource::<crate::sim::route::Routes>();
+            let n = app.world().resource::<Groups>().list.len();
+            assert!(
+                (0..n).any(|g| routes.route_of(g).is_some_and(|(points, k)| k + 1 < points.len())),
+                "the first battle is left with a regiment on a route of several waypoints"
+            );
+        }
         assert!(app.world().resource::<crate::selection::ControlGroups>().0.is_empty(), "control groups cleared on battle setup");
         app.world_mut().resource_mut::<crate::selection::ControlGroups>().0.push(vec![true]);
         {
@@ -1628,7 +1728,8 @@ mod tests {
         assert_ne!(first.2, want.2, "the first battle carved the ground");
         app.world_mut().resource_mut::<NextState<GameState>>().set(GameState::Results);
         app.update();
-        run_battle(&mut app, 60, 0);
+        start_battle(&mut app, MapKind::Obstacles);
+        run_to(&mut app, TICKS, 0);
         let second = battle_state(&app);
         assert_eq!(second.0, want.0, "state hash");
         assert_eq!(second.1, want.1, "regiment morale");

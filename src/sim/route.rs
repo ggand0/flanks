@@ -270,10 +270,20 @@ impl Routes {
         self.nav.as_deref()
     }
 
-    /// Drop the ground found about each regiment's frame: a new battle's
-    /// regiments are other ones.
-    pub fn forget_grounds(&mut self) {
+    /// Start over for the battle of this `Units::generation`: every route,
+    /// search and ask is of the last battle's regiments. The grid stays.
+    pub fn reset_for_battle(&mut self, generation: u64) {
+        self.generation = generation;
+        self.serial = 0;
         self.grounds.clear();
+        self.per.clear();
+        self.queue.clear();
+        self.outgoing.clear();
+        self.incoming.clear();
+        self.unfinished.clear();
+        self.ways.clear();
+        self.way_queue.clear();
+        self.asks.clear();
     }
 
     /// Bring the grid in step with `terrain`: built at the battle's setup
@@ -482,16 +492,7 @@ pub fn update_routes(
         routes.prepare(&terrain);
     }
     if units.generation != routes.generation {
-        routes.generation = units.generation;
-        routes.grounds.clear();
-        routes.per.clear();
-        routes.queue.clear();
-        routes.outgoing.clear();
-        routes.incoming.clear();
-        routes.unfinished.clear();
-        routes.ways.clear();
-        routes.way_queue.clear();
-        routes.asks.clear();
+        routes.reset_for_battle(units.generation);
     }
     let n = groups.list.len();
     routes.per.resize_with(n, RegRoute::default);
