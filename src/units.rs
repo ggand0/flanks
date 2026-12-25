@@ -321,11 +321,7 @@ pub fn push_unit(
     units.death_t.push(0);
     units.home.push(Vec2::new(x, z) - anchor);
     units.place.push(Vec3::NAN);
-    units.ammo.push(if kind == crate::unit_types::KIND_ARCHER {
-        crate::unit_types::missile::AMMO
-    } else {
-        0
-    });
+    units.ammo.push(crate::unit_types::missile_of(kind).map_or(0, |m| m.ammo));
     units.out_form.push(false);
     units.sight.push(0);
     units.chain.push(0);

@@ -29,7 +29,7 @@ use passing::*;
 use steer::*;
 
 pub(crate) use body::{
-    body_distance, crowd_brake, physics_line, pose_level, ready_body, sep_ease, turn_level,
+    body_distance, crowd_brake, physics_line, pose_level, ready_body, sep_ease, stone_radius, turn_level,
     width_level, widths,
     POSE_READY, SEP_RADIUS, STANCE_EASE, STANCE_FIGHT, STANCE_READY,
 };
@@ -244,6 +244,9 @@ struct Step {
     /// His regiment.
     gi: usize,
     my_kind: usize,
+    /// The radius his body keeps off blocked ground
+    /// (`Terrain::body_radius_of`), 0 on a map with none.
+    body_r: f32,
     dying: bool,
     routed: bool,
     /// Where he wants to go, as a velocity; stages add to it and scale it.
@@ -622,6 +625,7 @@ fn begin(f: &Field, s: &mut Soldier) -> Step {
         p,
         gi,
         my_kind,
+        body_r: f.terrain.body_radius_of(kind[i]),
         dying,
         routed,
         desired: Vec2::ZERO,

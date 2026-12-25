@@ -1370,7 +1370,7 @@ fn wall_archers(groups: &Groups, terrain: &Terrain) -> Vec<bool> {
         .list
         .iter()
         .map(|gd| {
-            walled && gd.kind == crate::unit_types::KIND_ARCHER && gd.count > 0 && {
+            walled && crate::unit_types::has_missile(gd.kind) && gd.count > 0 && {
                 let c = gd.centroid;
                 let over = gd.floor - terrain.ground_at(c.x, c.y);
                 let half = crate::unit_types::half_height(gd.kind as usize);
@@ -1404,7 +1404,7 @@ fn skirmish_reactions(
 ) {
     for (g, &up) in on_wall.iter().enumerate() {
         let gd = &groups.list[g];
-        let bows = gd.kind == crate::unit_types::KIND_ARCHER
+        let bows = crate::unit_types::has_missile(gd.kind)
             && !gd.melee
             && gd.count > 0
             && !gd.state.is_broken()
@@ -1694,7 +1694,7 @@ fn stand_off(groups: &mut Groups, g: usize, tracks: &crate::arrows::RegTracks, t
     let vel = |t: usize| tracks.vel.get(t).copied().unwrap_or(Vec2::ZERO);
     let gd = &groups.list[g];
     // With swords out the order is a charge like any infantry's.
-    let archer = gd.kind == crate::unit_types::KIND_ARCHER
+    let archer = crate::unit_types::has_missile(gd.kind)
         && !gd.melee
         && gd.count > 0
         && !gd.state.is_broken();
@@ -1814,7 +1814,7 @@ fn bows_target(
     let n_groups = gl.list.len();
     let vel = |t: usize| tracks.vel.get(t).copied().unwrap_or(Vec2::ZERO);
     let gd = &gl.list[g];
-    if gd.kind != crate::unit_types::KIND_ARCHER
+    if !crate::unit_types::has_missile(gd.kind)
         || gd.melee
         || gd.count == 0
         || gd.state.is_broken()
@@ -2079,14 +2079,16 @@ fn loft_blocks(groups: &Groups, terrain: &Terrain) -> [Vec<crate::arrows::LoftBl
 }
 
 /// How far a shaft aimed at a man he sees whole can come down from him:
-/// the bow's widest miss (`missile::AIM_ERR`) at the farthest a man
-/// shoots (`bow_reach`), across and along the line, plus the ground a
+/// the widest miss of a bow (`MissileSpec::aim_err`) at the farthest a man
+/// shoots with it (`bow_reach`), for the kind where that is most, across
+/// and along the line, plus the ground a
 /// shaft falling at 45 degrees covers while it crosses the strike band
 /// (arrows.rs). A man with no man of the shooters' side within it is one
 /// a shaft can be aimed at without landing on a friend of the shooter.
 pub(crate) fn clear_reach() -> f32 {
-    crate::unit_types::missile::AIM_ERR
-        * crate::unit_types::bow_reach(crate::unit_types::KIND_ARCHER)
+    (0..crate::unit_types::NUM_KINDS as u8)
+        .filter_map(|kind| crate::unit_types::missile_of(kind).map(|m| m.aim_err * crate::unit_types::bow_reach(kind)))
+        .fold(0.0, f32::max)
         * std::f32::consts::SQRT_2
         + crate::unit_types::tallest()
         + crate::arrows::STRIKE_MARGIN
@@ -2152,7 +2154,7 @@ fn sidearm_reasons(
         .enumerate()
         .map(|(g, gd)| {
             let mut arm = Sidearm::default();
-            if gd.kind != crate::unit_types::KIND_ARCHER || gd.count == 0 {
+            if !crate::unit_types::missile_of(gd.kind).is_some_and(|m| m.sidearm) || gd.count == 0 {
                 return arm;
             }
             // The look at the blocks about, every ARCHER_LOOK ticks; the

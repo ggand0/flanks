@@ -558,12 +558,11 @@ impl GroupData {
             slots_dealt: 0,
             fire_at_will: true,
             melee: false,
-            skirmish: SkirmishState { mode: kind == crate::unit_types::KIND_ARCHER, ..Default::default() },
-            ammo_left: if kind == crate::unit_types::KIND_ARCHER {
-                count as u32 * crate::unit_types::missile::AMMO as u32
-            } else {
-                0
+            skirmish: SkirmishState {
+                mode: crate::unit_types::missile_of(kind).is_some_and(|m| m.skirmish_default),
+                ..Default::default()
             },
+            ammo_left: crate::unit_types::missile_of(kind).map_or(0, |m| count as u32 * m.ammo as u32),
             firing: false,
             standoff: StandoffState::default(),
             lead: 0.0,
@@ -942,7 +941,7 @@ pub fn attack_regiments(groups: &mut Groups, selected: &[usize], target: u32) {
         // An archer regiment with its bows turns and dresses only when it
         // has to march (sim/job.rs): in range it shoots where it stands.
         // With swords out its order is a charge like any other.
-        if group.kind == crate::unit_types::KIND_ARCHER && !group.melee {
+        if crate::unit_types::has_missile(group.kind) && !group.melee {
             continue;
         }
         let dir = target_c - group.centroid;

@@ -536,22 +536,22 @@ impl Terrain {
     }
 
     /// The room a man whose feet are at `feet` has at `(x, z)` on a drum's
-    /// floor: how far his body (`body_radius`) is from the stone and drops
-    /// he meets there (`body_touch_on`), the body's radius where it meets
-    /// none. None off the drums' floor cells.
+    /// floor: how far his body of radius `r` (`body_radius_of`) is from the
+    /// stone and drops he meets there (`body_touch_on`), the body's radius
+    /// where it meets none. None off the drums' floor cells.
     #[inline]
-    pub fn room_on(&self, x: f32, z: f32, feet: f32) -> Option<f32> {
+    pub fn room_on_r(&self, x: f32, z: f32, feet: f32, r: f32) -> Option<f32> {
         self.floor_cell(x, z)?;
-        let r = self.body_radius();
         Some(self.touch(Vec2::new(x, z), r, Some(feet)).map_or(r, |(deep, _)| r - deep))
     }
 
-    /// The way a man whose feet are at `feet` at `(x, z)` gets more room on
-    /// his floor (`room_on`): the way his body is moved off the stone and
-    /// drops he meets (`body_touch_on`). Zero where it meets none.
+    /// The way a man of body radius `r` whose feet are at `feet` at
+    /// `(x, z)` gets more room on his floor (`room_on_r`): the way his body
+    /// is moved off the stone and drops he meets (`body_touch_on`). Zero
+    /// where it meets none.
     #[inline]
-    pub fn room_way(&self, x: f32, z: f32, feet: f32) -> Vec2 {
-        self.touch(Vec2::new(x, z), self.body_radius(), Some(feet)).map_or(Vec2::ZERO, |(_, out)| out)
+    pub fn room_way_r(&self, x: f32, z: f32, feet: f32, r: f32) -> Vec2 {
+        self.touch(Vec2::new(x, z), r, Some(feet)).map_or(Vec2::ZERO, |(_, out)| out)
     }
 
     /// `slope_at` for a man whose feet are at `feet`: on a drum's floor
@@ -1068,6 +1068,14 @@ impl Terrain {
     #[inline]
     pub fn body_radius(&self) -> f32 {
         if self.kind.has_blocked_ground() { crate::sim::soldier::ready_body() * 0.5 } else { 0.0 }
+    }
+
+    /// `body_radius` for a soldier of `kind`: the radius his own body keeps
+    /// off blocked ground (unit_types.rs `body_radius`). The regiment's
+    /// lanes and places on a walk are laid out with `body_radius`.
+    #[inline]
+    pub fn body_radius_of(&self, kind: u8) -> f32 {
+        if self.kind.has_blocked_ground() { crate::sim::soldier::stone_radius(kind as usize) } else { 0.0 }
     }
 
     /// Wading slow multiplier: WADE_SLOW inside the channel, 1.0 on

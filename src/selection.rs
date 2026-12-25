@@ -516,28 +516,22 @@ fn select_class_keys(
     if !keys.pressed(KeyCode::ControlLeft) && !keys.pressed(KeyCode::ControlRight) {
         return;
     }
-    let wanted: &[u8] = if keys.just_pressed(KeyCode::KeyA) {
-        &[
-            crate::unit_types::KIND_HEAVY,
-            crate::unit_types::KIND_LIGHT,
-            crate::unit_types::KIND_SPEAR,
-            crate::unit_types::KIND_ARCHER,
-        ]
+    // Whether the key's class takes a kind that shoots, and one that
+    // does not.
+    let (missile, infantry) = if keys.just_pressed(KeyCode::KeyA) {
+        (true, true)
     } else if keys.just_pressed(KeyCode::KeyI) {
-        &[
-            crate::unit_types::KIND_HEAVY,
-            crate::unit_types::KIND_LIGHT,
-            crate::unit_types::KIND_SPEAR,
-        ]
+        (false, true)
     } else if keys.just_pressed(KeyCode::KeyM) {
-        &[crate::unit_types::KIND_ARCHER]
+        (true, false)
     } else {
         return;
     };
+    let wanted = |kind: u8| if crate::unit_types::has_missile(kind) { missile } else { infantry };
     selection.regiments.clear();
     selection.regiments.resize(groups.list.len(), false);
     for (g, gd) in groups.list.iter().enumerate() {
-        if gd.commanded() && gd.count > 0 && wanted.contains(&gd.kind) {
+        if gd.commanded() && gd.count > 0 && wanted(gd.kind) {
             selection.regiments[g] = true;
         }
     }

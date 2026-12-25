@@ -13,7 +13,7 @@ use bevy::prelude::*;
 use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
 
 use crate::formation::{
-    FormCmd, FormSpacing, apply_formation_cmd, is_spearwall_kind,
+    FormCmd, FormSpacing, apply_formation_cmd,
 };
 use crate::game_state::{
     BTN_HOVER, BTN_NORMAL, BTN_PRESSED, CustomStyled, GameState, HudInputSet,
@@ -764,7 +764,7 @@ fn spawn_card(strip: &mut ChildSpawnerCommands, g: usize, kind: u8, icon: Handle
                 BackgroundColor(fatigue_color(0.0)),
                 CardFatigue(g),
             ));
-            if kind == KIND_ARCHER {
+            if crate::unit_types::has_missile(kind) {
                 card.spawn((
                     Node {
                         position_type: PositionType::Absolute,
@@ -1129,7 +1129,7 @@ fn refresh_cards(
             bg.set_if_neq(BackgroundColor(Color::NONE));
             continue;
         }
-        let full = gd.initial_count as u32 * crate::unit_types::missile::AMMO as u32;
+        let full = crate::unit_types::missile_of(gd.kind).map_or(0, |m| gd.initial_count as u32 * m.ammo as u32);
         let pct = (gd.ammo_left as f32 / full.max(1) as f32 * 100.0)
             .clamp(0.0, 100.0)
             .round();
@@ -1205,16 +1205,17 @@ fn refresh_control_buttons(
     for g in selection.picked_controllable(&groups) {
         let gd = &groups.list[g];
         any = true;
-        // Archers form no wall: the Wall button reads the other kinds.
-        if gd.kind == KIND_ARCHER {
+        if crate::unit_types::has_missile(gd.kind) {
             any_archer = true;
             all_faw &= gd.fire_at_will;
             all_skirm &= gd.skirmish.mode;
             all_melee &= gd.melee;
-        } else {
+        }
+        // The Wall button reads the kinds that form one.
+        if crate::unit_types::can_wall(gd.kind) {
             any_wall = true;
             all_wall &= gd.chosen_spacing() == FormSpacing::Wall;
-            all_spear &= is_spearwall_kind(gd.kind);
+            all_spear &= crate::unit_types::is_spearwall(gd.kind);
         }
         all_loose &= gd.chosen_spacing() == FormSpacing::Loose;
         all_hold &= gd.hold;

@@ -156,7 +156,7 @@ pub(super) fn acquire<const W: bool>(f: &Field, s: &mut Soldier, st: &mut Step) 
     // of the walk or below it, nor after a comrade running. With his
     // knife out he fights like any man.
     let keeps_place = wall_archers[gi]
-        && st.my_kind == crate::unit_types::KIND_ARCHER as usize
+        && TYPES[st.my_kind].missile.is_some()
         && *s.sight & SIGHT_KNIFE == 0;
     if best_idx == u32::MAX
         && !dying
@@ -391,7 +391,7 @@ pub(super) fn swing<const W: bool>(f: &Field, s: &mut Soldier, st: &mut Step, ou
         }
         // A reloading archer contacted in melee drops the reload: he defends
         // at knife tempo instead of standing through the 8 s bow cycle.
-        if st.my_kind == crate::unit_types::KIND_ARCHER as usize
+        if params.missile.is_some()
             && st.foe.best_idx != u32::MAX
             && *s.swing & crate::units::SWING_STATE_MASK
                 == crate::units::SWING_RECOVER
@@ -429,7 +429,7 @@ fn draw(f: &Field, s: &mut Soldier, st: &Step, out: &mut ChunkOut, desired: &mut
         // Target gone mid-draw, or the knife out: ease off and
         // reassess shortly.
         *s.swing = crate::units::SWING_RECOVER;
-        *s.swing_t = crate::unit_types::missile::CANCEL_TICKS;
+        *s.swing_t = TYPES[st.my_kind].missile.map_or(0, |m| m.cancel_ticks);
     }
     face_target
 }
@@ -443,6 +443,11 @@ fn loose(f: &Field, s: &mut Soldier, st: &Step, out: &mut ChunkOut, shot: &crate
     use crate::unit_types::missile;
     let Field { terrain, pos_prev, team, group, kind, target_members, blocks, tick_seed, .. } = *f;
     let i = s.i;
+    // Only a kind with a bow draws.
+    let Some(bow) = TYPES[st.my_kind].missile else {
+        *s.swing = crate::units::SWING_RECOVER;
+        return;
+    };
     let p = st.p;
     let h = |k: u32| {
         crate::units::hash01(
@@ -498,7 +503,7 @@ fn loose(f: &Field, s: &mut Soldier, st: &Step, out: &mut ChunkOut, shot: &crate
     // The bow's miss for how much of the man he sees: no shot whose
     // typical miss would end in the stone he stands on
     // (`arrows::solve_shot`).
-    let err = missile::AIM_ERR * missile::SIGHT_ERR[sees as usize];
+    let err = bow.aim_err * missile::SIGHT_ERR[sees as usize];
     // The launch at the point `base`, led for the drift. The floor under
     // the point aimed at: the man's own where it is a man's point, read at
     // his feet, so a man on a roof or in a room is aimed at where he
@@ -520,7 +525,7 @@ fn loose(f: &Field, s: &mut Soldier, st: &Step, out: &mut ChunkOut, shot: &crate
     let Some((vel, lob)) = solved else {
         *s.quarry = u32::MAX;
         *s.swing = crate::units::SWING_RECOVER;
-        *s.swing_t = crate::unit_types::missile::CANCEL_TICKS;
+        *s.swing_t = bow.cancel_ticks;
         return;
     };
     // The bow's miss: the shaft leaves turned off the solved launch in
@@ -537,7 +542,7 @@ fn loose(f: &Field, s: &mut Soldier, st: &Step, out: &mut ChunkOut, shot: &crate
     // Reload: the M2TW volley cycle is animation-bound at
     // ~10 s; the jitter keeps later volleys ragged.
     *s.swing_t =
-        (crate::unit_types::missile::RELOAD_TICKS as f32
+        (bow.reload_ticks as f32
             * (0.8 + 0.25 * h(0x77F1)))
             .min(255.0)
             as u8;
@@ -773,7 +778,6 @@ fn start_a_swing<const W: bool>(f: &Field, s: &mut Soldier, st: &Step, out: &mut
     let sticky = st.foe.sticky;
     let prev_target = st.foe.prev_target;
     let best_idx = st.foe.best_idx;
-    let my_kind = st.my_kind;
     // Ready: pick a target from the scan. Stick with the previous
     // one when still in reach (duels), else nearest. Routing
     // units never start attacks (they still defend nothing —
@@ -814,8 +818,7 @@ fn start_a_swing<const W: bool>(f: &Field, s: &mut Soldier, st: &Step, out: &mut
         // a slow cut at a run carries him into the man before it
         // lands.
         let charge = v2 > cs * cs;
-        let style = if my_kind
-            == crate::unit_types::KIND_SPEAR as usize
+        let style = if params.weapon == crate::unit_types::Weapon::Spear
             || (charge && params.cut_windup_ticks > 0)
         {
             0
@@ -845,7 +848,7 @@ fn start_a_swing<const W: bool>(f: &Field, s: &mut Soldier, st: &Step, out: &mut
             warn: *s.swing_t,
             chain: 0,
         });
-    } else if my_kind == crate::unit_types::KIND_ARCHER as usize
+    } else if let Some(bow) = &params.missile
         && !routed
         && *s.ammo > 0
         && *s.sight & SIGHT_KNIFE == 0
@@ -864,7 +867,7 @@ fn start_a_swing<const W: bool>(f: &Field, s: &mut Soldier, st: &Step, out: &mut
         *s.quarry = q;
         *s.swing = crate::units::SWING_WINDUP
             | crate::units::SWING_RANGED;
-        *s.swing_t = crate::unit_types::missile::DRAW_TICKS
+        *s.swing_t = bow.draw_ticks
             + (crate::units::hash01(
                 tick_seed ^ (i as u32).wrapping_mul(0x2C9F),
             ) * 20.0) as u8;
@@ -965,7 +968,7 @@ fn step_ticks(from: Vec2, to: Vec2) -> u8 {
 #[inline]
 fn step_out_of_cover(f: &Field, s: &mut Soldier, st: &Step) {
     let i = s.i;
-    if st.my_kind != crate::unit_types::KIND_ARCHER as usize
+    if TYPES[st.my_kind].missile.is_none()
         || *s.swing & crate::units::SWING_STATE_MASK != crate::units::SWING_RECOVER
         || !s.bay.x.is_nan()
         || st.routed
@@ -1037,9 +1040,10 @@ fn bay_for(f: &Field, i: usize, place: Vec2) -> Option<Vec2> {
         }
     });
     // The point nearest the middle outside every shut stretch, where his
-    // body stands clear of the stone (on a drum's floors, `Terrain::room_on`):
+    // body stands clear of the stone (on a drum's floors, `Terrain::room_on_r`):
     // the middle itself, or an end of a shut stretch.
-    let clear = |q: Vec2| f.terrain.room_on(q.x, q.y, feet).is_none_or(|room| room >= f.terrain.body_radius() - crate::terrain::ROOM_EPS);
+    let r = f.terrain.body_radius_of(f.kind[i]);
+    let clear = |q: Vec2| f.terrain.room_on_r(q.x, q.y, feet, r).is_none_or(|room| room >= r - crate::terrain::ROOM_EPS);
     let free = |t: f32| t.abs() <= reach && shut.iter().all(|&(a, b)| t <= a || t >= b) && clear(at + side * t);
     let best = std::iter::once(0.0)
         .chain(shut.iter().flat_map(|&(a, b)| [a, b]))
@@ -1381,7 +1385,8 @@ fn can_hit(f: &Field, i: usize, p: Vec2, m: u32, sees: u8) -> Option<bool> {
     let to_floor = terrain.floor_at(at.x, at.y, feet_of(f, m).y);
     let to = Vec3::new(at.x, to_floor + crate::arrows::AIM_HEIGHT * crate::unit_types::tallest(), at.y);
     use crate::unit_types::missile;
-    let sd = missile::AIM_ERR * missile::SIGHT_ERR[sees as usize] * missile::MISS_SD;
+    let aim_err = TYPES[f.kind[i] as usize].missile.map_or(0.0, |m| m.aim_err);
+    let sd = aim_err * missile::SIGHT_ERR[sees as usize] * missile::MISS_SD;
     crate::arrows::solve_shot(from, own_floor(f, i, p), to, to_floor, start, sd, &blocks[team[i] as usize], terrain).map(|(_, lob)| lob)
 }
 
@@ -1460,7 +1465,7 @@ fn close_target(f: &Field, s: &Soldier, st: &Step) -> (u32, bool) {
     // soldier's walk to the enemy he remembers comes from `drive`
     // (`join_goal`), and this does not run for him.
     let swing_state = *s.swing & crate::units::SWING_STATE_MASK;
-    let bow_in_hand = st.my_kind == crate::unit_types::KIND_ARCHER as usize
+    let bow_in_hand = TYPES[st.my_kind].missile.is_some()
         && (*s.sight & SIGHT_KNIFE == 0);
     let melee_swing = !bow_in_hand
         && (*s.swing & crate::units::SWING_RANGED == 0)

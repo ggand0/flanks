@@ -146,13 +146,13 @@ fn squeeze_log(units: &Units, terrain: &Terrain, secs: f32, tick: u32, sq: &mut 
     if !*ON.get_or_init(|| std::env::var("FL_LOG_TOWER").is_ok()) || terrain.fine().is_none() {
         return;
     }
-    let r = terrain.body_radius();
     sq.ticks.resize(units.len(), 0);
     let mut now = 0;
     for i in 0..units.len() {
         let p = units.pos[i];
         let feet = p.y - crate::unit_types::half_height(units.kind[i] as usize);
-        let under = units.death_t[i] == 0 && terrain.room_on(p.x, p.z, feet).is_some_and(|s| s < r - crate::terrain::ROOM_EPS);
+        let r = terrain.body_radius_of(units.kind[i]);
+        let under = units.death_t[i] == 0 && terrain.room_on_r(p.x, p.z, feet, r).is_some_and(|s| s < r - crate::terrain::ROOM_EPS);
         if under {
             now += 1;
             sq.ticks[i] += 1;

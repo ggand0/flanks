@@ -28,6 +28,14 @@ pub(crate) fn ready_body() -> f32 {
     static D: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
     *D.get_or_init(|| ready_body_of(crate::util::env_or("FL_BODY_EASE", BODY_EASE)))
 }
+/// The radius a soldier of `kind` keeps off stone (terrain.rs
+/// `body_radius_of`): his kind's (unit_types.rs `body_radius`), wider or
+/// narrower by as much as FL_BODY_EASE makes the ready body.
+#[inline]
+pub(crate) fn stone_radius(kind: usize) -> f32 {
+    static SCALE: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    crate::unit_types::TYPES[kind].body_radius * *SCALE.get_or_init(|| ready_body() / BODY_EASE)
+}
 /// `ready_body` from the body at ease.
 fn ready_body_of(ease: f32) -> f32 {
     ease.clamp(0.5, SEP_RADIUS)

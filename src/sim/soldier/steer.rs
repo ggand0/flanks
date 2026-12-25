@@ -591,7 +591,7 @@ pub(super) fn slide<const W: bool>(f: &Field, i: usize, st: &mut Step) {
         .clamp(bounds_min.x, bounds_max.x);
     let mut nz = (pos_prev[i].z + new_v.y * dt + corr.y)
         .clamp(bounds_min.y, bounds_max.y);
-    let r = terrain.body_radius();
+    let r = st.body_r;
     if r > 0.0 {
         // On the floor at his own feet: in a drum's hall, on its stair and
         // its roof, the model's stone round him on that floor. With no

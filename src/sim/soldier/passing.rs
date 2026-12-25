@@ -268,7 +268,7 @@ fn read_the_ring<const W: bool>(f: &Field, s: &mut Soldier, st: &Step, p: Vec2, 
             }
             let off = (wd.x * point.y - wd.y * point.x).atan2(point.dot(wd)).abs();
             let cost = off + if wf == 1 { SQUEEZE_DETOUR } else { 0.0 };
-            if cost < best && way_free(terrain, p, point) {
+            if cost < best && way_free(terrain, p, point, st.body_r) {
                 best = cost;
                 best_point = point;
                 best_fit = wf;
@@ -350,7 +350,7 @@ fn wide_look<const W: bool>(f: &Field, s: &mut Soldier, st: &Step, p: Vec2, wd: 
             }
         }
     }
-    let free = |lat: f32, along: f32| way_free(terrain, p, wd * along + perp * lat);
+    let free = |lat: f32, along: f32| way_free(terrain, p, wd * along + perp * lat, st.body_r);
     let (w_lat, w_along, w_fit, _) =
         openings(&wide, wide_at, OPEN_FAR, st.open.body0, SQUEEZE_DEPTH, true, pref, coin, free);
     *s.aim = if w_fit > 0 { p + wd * w_along + perp * w_lat } else { Vec2::NAN };
@@ -434,7 +434,7 @@ pub(super) fn opening_ahead(f: &Field, i: usize, st: &Step, wd: Vec2, body: f32)
     }
     let perp = Vec2::new(-wd.y, wd.x);
     let coin = side_pref(i, 0).1;
-    let free = |lat: f32, along: f32| way_free(f.terrain, p, wd * along + perp * lat);
+    let free = |lat: f32, along: f32| way_free(f.terrain, p, wd * along + perp * lat, st.body_r);
     let fit_w = if let Some(r) = room_fit(st) { 2.0 * r - body } else { body + JOIN_OPEN_ELBOW };
     let (aim_lat, aim_along, fit, _) = openings(&row, row_at, see, fit_w, f32::INFINITY, true, 0.0, coin, free);
     let aim = p + wd * aim_along.max(OPEN_MIN_AHEAD) + perp * aim_lat;
@@ -1031,8 +1031,7 @@ pub(super) fn openings(
 /// take (`openings`, the ring read): up to 16 reads of a body's few cells
 /// for a crack 4 m off beside stone.
 #[inline]
-pub(super) fn way_free(terrain: &crate::terrain::Terrain, p: Vec2, to: Vec2) -> bool {
-    let r = terrain.body_radius();
+pub(super) fn way_free(terrain: &crate::terrain::Terrain, p: Vec2, to: Vec2, r: f32) -> bool {
     let len = to.length();
     if r == 0.0 || len < 1e-6 {
         return true;
@@ -1258,9 +1257,10 @@ mod tests {
         let out = Vec2::new(0.6, 0.8);
         let p = centre + out * 9.3;
         assert!(terrain.body_free(p.x, p.y, terrain.body_radius(), 0.0, 0.0), "he stands on open ground");
-        assert!(!way_free(&terrain, p, -out * 3.0), "the way into the drum is free");
+        let r = terrain.body_radius();
+        assert!(!way_free(&terrain, p, -out * 3.0, r), "the way into the drum is free");
         let along = Vec2::new(-out.y, out.x);
-        assert!(way_free(&terrain, p + out * 0.5, along * 2.0), "the way along the drum is blocked");
-        assert!(way_free(&terrain, p, out * 3.0), "the way out is blocked");
+        assert!(way_free(&terrain, p + out * 0.5, along * 2.0, r), "the way along the drum is blocked");
+        assert!(way_free(&terrain, p, out * 3.0, r), "the way out is blocked");
     }
 }

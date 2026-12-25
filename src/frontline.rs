@@ -510,7 +510,7 @@ pub(crate) fn sum_inputs(groups: &Groups, routes: Option<&crate::sim::route::Rou
             _ => None,
         })
         .collect();
-    let bows: Vec<bool> = groups.list.iter().map(|g| g.kind == crate::unit_types::KIND_ARCHER).collect();
+    let bows: Vec<bool> = groups.list.iter().map(|g| crate::unit_types::has_missile(g.kind)).collect();
     let slots: Vec<u32> = groups.list.iter().map(|g| g.slots_dealt).collect();
     // Every regiment counts its men inside each open friend's block that
     // one of them could be in: the friend within the regiment's reach
@@ -1202,7 +1202,7 @@ fn charge_phase(
             || hostile_reach;
         let start = counts[t] > 0
             && near
-            && !(group.kind == crate::unit_types::KIND_ARCHER
+            && !(crate::unit_types::has_missile(group.kind)
                 && group.ammo_left > 0
                 && !group.melee)
             && running;

@@ -27,9 +27,10 @@ pub enum Weapon {
 /// so a man-at-arms still falls to five sword blows and a knight to nine.
 pub const BASE_DMG: [f32; 2] = [18.0, 20.0];
 
-/// Ranged stats, archer-only for now (a second ranged kind needs the
-/// spatial META widen first, so these stay consts instead of a TYPES
-/// column). All values M2TW-evidenced unless noted.
+/// Ranged stats shared by every kind that shoots. A kind's own numbers are
+/// its `MissileSpec` row in `TYPES`, filled from the values here that an
+/// arrow in flight (arrows.rs) and the unit shaders' draw also read:
+/// `ATTACK`, the speed band, `DRAW_TICKS` and `CANCEL_TICKS`.
 pub mod missile {
     /// EDU missile attack: Peasant Archers 5, Longbowmen 6, Yeoman 8.
     /// Plain-archer tier with a bit of punch: plain archers first.
@@ -102,6 +103,50 @@ pub mod missile {
     pub const WOUND_SHARE: f32 = 0.83;
 }
 
+/// What a kind shoots with, the row of a kind with a bow.
+#[derive(Clone, Copy)]
+pub struct MissileSpec {
+    /// The bow's range in metres. Every distance a shooting regiment
+    /// measures follows from it: the regiment's range test is the gap
+    /// between the two blocks' edges (sim/job.rs `in_bow_range`), the
+    /// attack order closes in to `sim/job.rs::CLOSE_IN` of it, a man shoots
+    /// a man within `missile::REACH_FACTOR` of it (`bow_reach`). The
+    /// archer's 120 is the vanilla `arrow` range (bodkin and composite
+    /// reach 160).
+    pub range: f32,
+    /// Missile attack points (`missile::ATTACK`).
+    pub attack: f32,
+    /// Arrows per man at the start.
+    pub ammo: u8,
+    /// Ticks of the draw before the loose, of the reload after it, and of
+    /// the pause after a draw whose target went away (`missile`).
+    pub draw_ticks: u8,
+    pub reload_ticks: u8,
+    pub cancel_ticks: u8,
+    /// Launch speed band the arc solver may use, m/s.
+    pub speed_min: f32,
+    pub speed_max: f32,
+    /// The bow's miss for a man seen whole, radians (`missile::AIM_ERR`).
+    pub aim_err: f32,
+    /// A new regiment of the kind starts in skirmish mode.
+    pub skirmish_default: bool,
+    /// He carries a knife and draws it when the enemy is close
+    /// (sim/soldier/contact.rs `draw_knife`).
+    pub sidearm: bool,
+}
+
+/// The formation orders a kind takes.
+#[derive(Clone, Copy)]
+pub struct FormationCaps {
+    /// Wall order locks shields.
+    pub shieldwall: bool,
+    /// Wall order braces a spearwall: the tight stance, and the levelled
+    /// spears a charging enemy runs onto.
+    pub spearwall: bool,
+    /// Takes loose order.
+    pub loose: bool,
+}
+
 pub struct UnitTypeParams {
     pub hp: f32,
     /// Combat stats. `attack + situational - defence` is the
@@ -160,19 +205,60 @@ pub struct UnitTypeParams {
     /// Half the soldier's height, feet to helmet top; units sit on the
     /// terrain at this Y. Every kind is 1.70 m.
     pub half_height: f32,
-    /// The bow's range in metres, 0 for a kind without one. Every
-    /// distance a shooting regiment measures follows from it: the
-    /// regiment's range test is the gap between the two blocks' edges
-    /// (sim/job.rs `in_bow_range`), the attack order closes in to
-    /// `sim/job.rs::CLOSE_IN` of it, a man shoots a man within
-    /// `missile::REACH_FACTOR` of it (`bow_reach`). The archer's 120 is
-    /// the vanilla `arrow` range (bodkin and composite reach 160).
-    pub bow_range: f32,
+    /// The radius his body keeps off stone, in metres: half the ready body
+    /// of the contact between two soldiers (sim/soldier/body.rs BODY_EASE),
+    /// so stone stops a man where another man would
+    /// (`Terrain::body_radius_of`).
+    pub body_radius: f32,
+    /// His bow, None for a kind without one.
+    pub missile: Option<MissileSpec>,
+    pub formation: FormationCaps,
 }
 
+/// The bow of a kind, None for a kind without one.
+#[inline]
+pub fn missile_of(kind: u8) -> Option<&'static MissileSpec> {
+    let types: &'static [UnitTypeParams; NUM_KINDS] = &TYPES;
+    types[kind as usize].missile.as_ref()
+}
+
+/// Whether a kind shoots.
+#[inline]
+pub fn has_missile(kind: u8) -> bool {
+    TYPES[kind as usize].missile.is_some()
+}
+
+/// Whether a kind forms a wall of either sort under Wall order.
+#[inline]
+pub fn can_wall(kind: u8) -> bool {
+    let caps = &TYPES[kind as usize].formation;
+    caps.shieldwall || caps.spearwall
+}
+
+/// Whether the wall a kind forms is a spearwall.
+#[inline]
+pub fn is_spearwall(kind: u8) -> bool {
+    TYPES[kind as usize].formation.spearwall
+}
+
+/// The longest reach of a kind that braces a spearwall, in metres: how far
+/// out a charging man looks for levelled spears.
+pub const SPEARWALL_REACH: f32 = {
+    let mut reach = 0.0;
+    let mut k = 0;
+    while k < NUM_KINDS {
+        if TYPES[k].formation.spearwall && TYPES[k].reach > reach {
+            reach = TYPES[k].reach;
+        }
+        k += 1;
+    }
+    reach
+};
+
 /// The bow's range of a kind (metres), 0 for a kind without one.
+#[inline]
 pub fn bow_range(kind: u8) -> f32 {
-    TYPES[kind as usize].bow_range
+    TYPES[kind as usize].missile.map_or(0.0, |m| m.range)
 }
 
 /// How far a man of `kind` shoots at a man (metres).
@@ -217,6 +303,39 @@ impl UnitTypeParams {
         (self.cut_windup_ticks as f32 + pause) / (self.windup_ticks as f32 + c)
     }
 }
+
+/// The foot archer's bow.
+const BOW: MissileSpec = MissileSpec {
+    range: 120.0,
+    attack: missile::ATTACK,
+    ammo: missile::AMMO,
+    draw_ticks: missile::DRAW_TICKS,
+    reload_ticks: missile::RELOAD_TICKS,
+    cancel_ticks: missile::CANCEL_TICKS,
+    speed_min: missile::SPEED_MIN,
+    speed_max: missile::SPEED_MAX,
+    aim_err: missile::AIM_ERR,
+    skirmish_default: true,
+    sidearm: true,
+};
+
+// An arrow in flight reads `missile::ATTACK` and the speed band whatever
+// kind shot it, and the unit shaders play one draw and one cancelled draw
+// for every kind: a row with another value there would shoot by one number
+// and fly or draw by the other.
+const _: () = {
+    let mut k = 0;
+    while k < NUM_KINDS {
+        if let Some(m) = &TYPES[k].missile {
+            assert!(m.attack == missile::ATTACK && m.speed_min == missile::SPEED_MIN && m.speed_max == missile::SPEED_MAX);
+            assert!(m.draw_ticks == missile::DRAW_TICKS && m.cancel_ticks == missile::CANCEL_TICKS);
+        }
+        k += 1;
+    }
+};
+
+/// Half the ready body of the contact between two soldiers, 0.9 m.
+const FOOT_BODY_RADIUS: f32 = 0.45;
 
 /// The kind's name on every screen (army picker, unit panel).
 pub fn kind_name(kind: u8) -> &'static str {
@@ -307,7 +426,9 @@ pub const TYPES: [UnitTypeParams; NUM_KINDS] = [
         discipline: 0.6,
         fatigue_rate: 1.3,
         half_height: 0.85,
-        bow_range: 0.0,
+        body_radius: FOOT_BODY_RADIUS,
+        missile: None,
+        formation: FormationCaps { shieldwall: true, spearwall: false, loose: true },
     },
     // KIND_LIGHT — men-at-arms: fast, fragile, quicker swings, spear reach.
     UnitTypeParams {
@@ -334,7 +455,9 @@ pub const TYPES: [UnitTypeParams; NUM_KINDS] = [
         discipline: 1.0,
         fatigue_rate: 1.0,
         half_height: 0.85,
-        bow_range: 0.0,
+        body_radius: FOOT_BODY_RADIUS,
+        missile: None,
+        formation: FormationCaps { shieldwall: true, spearwall: false, loose: true },
     },
     // KIND_SPEAR — spear infantry: chainmail line troops behind big
     // shields. Longest reach (first strike on contact), steadier than
@@ -363,10 +486,12 @@ pub const TYPES: [UnitTypeParams; NUM_KINDS] = [
         discipline: 0.85,
         fatigue_rate: 1.1,
         half_height: 0.85,
-        bow_range: 0.0,
+        body_radius: FOOT_BODY_RADIUS,
+        missile: None,
+        formation: FormationCaps { shieldwall: false, spearwall: true, loose: true },
     },
-    // KIND_ARCHER — levy bowmen: the ranged kind (missile stats live in
-    // `missile`); this row is their WEAK melee fallback. Flesh-tier
+    // KIND_ARCHER: levy bowmen, the ranged kind (the bow is `BOW`); the
+    // melee stats of this row are their WEAK fallback. Flesh-tier
     // protection, knife-and-buckler-less scrap, fast on their feet.
     // Scaled from the Peasant Archers / Longbowmen EDU band:
     // melee attack 2..7, armour 0..1, no shield, morale 3 untrained,
@@ -392,13 +517,37 @@ pub const TYPES: [UnitTypeParams; NUM_KINDS] = [
         discipline: 1.15,
         fatigue_rate: 0.9,
         half_height: 0.85,
-        bow_range: 120.0,
+        body_radius: FOOT_BODY_RADIUS,
+        missile: Some(BOW),
+        // No shield to lock: no wall of either sort.
+        formation: FormationCaps { shieldwall: false, spearwall: false, loose: true },
     },
 ];
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The four kinds' rows give what each kind did by its name: only the
+    /// bowmen shoot, skirmish and carry a knife, the spearmen brace a
+    /// spearwall, the knights and men-at-arms lock shields, the bowmen
+    /// form no wall, every kind takes loose order, and every body keeps
+    /// the map's radius off stone.
+    #[test]
+    fn the_rows_give_each_kind_its_orders_and_its_bow() {
+        for kind in 0..NUM_KINDS as u8 {
+            let bow = missile_of(kind);
+            assert_eq!(has_missile(kind), kind == KIND_ARCHER);
+            assert_eq!(bow.is_some_and(|m| m.skirmish_default && m.sidearm), kind == KIND_ARCHER);
+            assert_eq!(bow_range(kind), if kind == KIND_ARCHER { 120.0 } else { 0.0 });
+            assert_eq!(bow.map_or(0, |m| m.ammo), if kind == KIND_ARCHER { missile::AMMO } else { 0 });
+            assert_eq!(is_spearwall(kind), kind == KIND_SPEAR);
+            assert_eq!(can_wall(kind), kind != KIND_ARCHER);
+            assert!(TYPES[kind as usize].formation.loose);
+            assert_eq!(TYPES[kind as usize].body_radius, crate::sim::soldier::ready_body() * 0.5);
+        }
+        assert_eq!(SPEARWALL_REACH, TYPES[KIND_SPEAR as usize].reach);
+    }
 
     /// A knight's cuts and stabs deal the same damage over time: the cut's
     /// weight is the ratio of their mean cycles, the pause after a cut

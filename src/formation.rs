@@ -964,24 +964,14 @@ fn deploy_reform_snap(
 }
 
 /// Wall flavor of a regiment (spacing == Wall and still fighting):
-/// 0 = none, 1 = shieldwall (sword kinds), 2 = spearwall (spears).
-/// Shared by the sim damage model and the render wall pose.
+/// 0 = none, 1 = shieldwall, 2 = spearwall, by what its kind forms
+/// (unit_types.rs `FormationCaps`). Shared by the sim damage model and the
+/// render wall pose.
 #[inline]
-/// Which wall a unit kind forms when Wall spacing goes on: spear kinds
-/// brace a spearwall, everyone else locks shields. The HUD's wall
-/// button previews this, so the classification lives in one place.
-pub fn is_spearwall_kind(kind: u8) -> bool {
-    kind == crate::unit_types::KIND_SPEAR
-}
-
 pub fn wall_kind(gd: &GroupData) -> u8 {
-    if gd.spacing != FormSpacing::Wall
-        || gd.state.is_broken()
-        // Archers have no shields to lock: no wall of any flavor.
-        || gd.kind == crate::unit_types::KIND_ARCHER
-    {
+    if gd.spacing != FormSpacing::Wall || gd.state.is_broken() || !crate::unit_types::can_wall(gd.kind) {
         0
-    } else if is_spearwall_kind(gd.kind) {
+    } else if crate::unit_types::is_spearwall(gd.kind) {
         2
     } else {
         1
@@ -1092,7 +1082,7 @@ pub fn apply_formation_cmd(
     // The F key is one key for the whole selection: the wall on the
     // swordsmen and spearmen, the swords on the archers, who form no wall.
     if cmd == FormCmd::Wall
-        && picked.iter().any(|&g| groups.list[g].kind == crate::unit_types::KIND_ARCHER)
+        && picked.iter().any(|&g| crate::unit_types::has_missile(groups.list[g].kind))
     {
         apply_formation_cmd(FormCmd::Melee, selection, groups);
     }
@@ -1111,7 +1101,10 @@ fn toggle_spacing(cmd: FormCmd, picked: &[usize], groups: &mut Groups) {
     let picked: Vec<usize> = picked
         .iter()
         .copied()
-        .filter(|&g| !(wall && groups.list[g].kind == crate::unit_types::KIND_ARCHER))
+        .filter(|&g| {
+            let kind = groups.list[g].kind;
+            if wall { crate::unit_types::can_wall(kind) } else { crate::unit_types::TYPES[kind as usize].formation.loose }
+        })
         .collect();
     if picked.is_empty() {
         return;
@@ -1174,7 +1167,7 @@ fn toggle_archers(cmd: FormCmd, picked: Vec<usize>, groups: &mut Groups) {
     // Archer toggles; melee regiments in the selection ignore them.
     let archers: Vec<usize> = picked
         .into_iter()
-        .filter(|&g| groups.list[g].kind == crate::unit_types::KIND_ARCHER)
+        .filter(|&g| crate::unit_types::has_missile(groups.list[g].kind))
         .collect();
     if archers.is_empty() {
         return;

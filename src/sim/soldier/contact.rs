@@ -819,7 +819,7 @@ impl Spear {
         // reach, not just mine. A man already run through (flash; a twitch
         // code of 16 up is a render cue, not a wound) or reeling is not
         // re-impaled every tick: a spear is a point, not an aura.
-        let spear_reach = TYPES[crate::unit_types::KIND_SPEAR as usize].reach;
+        let spear_reach = crate::unit_types::SPEARWALL_REACH;
         let cs = speed[i] * CHARGE_SPEED_FRAC;
         let at_charge_speed = faces_spearwall[team[i] as usize]
             && !dying
@@ -864,8 +864,7 @@ impl Spear {
         if self.at_charge_speed
             && n.enemy
             && (o.meta & crate::spatial::META_WALL) != 0
-            && crate::spatial::meta_kind(o.meta)
-                == crate::unit_types::KIND_SPEAR as usize
+            && TYPES[crate::spatial::meta_kind(o.meta)].formation.spearwall
         {
             let ys = yaw_snap[o.idx as usize];
             let f = Vec2::new(ys.sin(), ys.cos());
@@ -1011,7 +1010,7 @@ impl<'a> Obstacles<'a> {
         let (pref, coin) = side_pref(s.i, *s.stuck);
         let (p, wd) = (st.p, self.wish_dir);
         let perp = Vec2::new(-wd.y, wd.x);
-        let free = |lat: f32, along: f32| way_free(self.terrain, p, wd * along + perp * lat);
+        let free = |lat: f32, along: f32| way_free(self.terrain, p, wd * along + perp * lat, st.body_r);
         let (aim_lat, aim_along, fit, span) =
             openings(&self.row, self.row_at, OPEN_SEE, self.body0, SQUEEZE_DEPTH, false, pref, coin, free);
         st.open.near = (aim_lat, aim_along, fit);
@@ -1146,7 +1145,7 @@ fn draw_knife(f: &Field, s: &mut Soldier, st: &Step, best_idx: u32) {
     // for a few seconds after an enemy came close to him, one in his
     // reach, an enemy block's edge within KNIFE_EDGE of him, or with his
     // quiver empty an enemy block in his regiment's bow range.
-    if !st.dying && st.my_kind == crate::unit_types::KIND_ARCHER as usize {
+    if !st.dying && TYPES[st.my_kind].missile.is_some_and(|m| m.sidearm) {
         let arm = &f.sidearm[gi];
         let close = best_idx != u32::MAX
             || (*s.ammo == 0 && arm.foe_in_range)

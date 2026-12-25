@@ -123,7 +123,7 @@ pub(super) fn drive<const W: bool>(f: &Field, s: &mut Soldier, st: &mut Step, as
         // is not on his way to his place yet: he steps toward more room
         // until his body fits there, then walks on as before.
         if W
-            && let Some(out) = room_out(terrain, p, feet)
+            && let Some(out) = room_out(terrain, p, feet, st.body_r)
         {
             st.walk.rounding = true;
             st.walk.parked = false;
@@ -228,17 +228,18 @@ fn slope_under<const W: bool>(f: &Field, p: Vec2, feet: f32) -> f32 {
     if W { f.terrain.slope_on(p.x, p.y, feet) } else { f.terrain.slope_at(p.x, p.y) }
 }
 
-/// For a man at `p` whose feet are at `feet` on a drum's floor with less
-/// room there than his body needs (`Terrain::room_on`): the way his room
-/// grows on his own floor (`Terrain::room_way`). None where his body fits,
-/// off the drums' floors, or with no way to more room.
+/// For a man of body radius `r` at `p` whose feet are at `feet` on a
+/// drum's floor with less room there than his body needs
+/// (`Terrain::room_on_r`): the way his room grows on his own floor
+/// (`Terrain::room_way_r`). None where his body fits, off the drums'
+/// floors, or with no way to more room.
 #[inline]
-fn room_out(terrain: &crate::terrain::Terrain, p: Vec2, feet: f32) -> Option<Vec2> {
-    let room = terrain.room_on(p.x, p.y, feet)?;
-    if room >= terrain.body_radius() - crate::terrain::ROOM_EPS {
+fn room_out(terrain: &crate::terrain::Terrain, p: Vec2, feet: f32, r: f32) -> Option<Vec2> {
+    let room = terrain.room_on_r(p.x, p.y, feet, r)?;
+    if room >= r - crate::terrain::ROOM_EPS {
         return None;
     }
-    let up = terrain.room_way(p.x, p.y, feet);
+    let up = terrain.room_way_r(p.x, p.y, feet, r);
     (up != Vec2::ZERO).then_some(up)
 }
 

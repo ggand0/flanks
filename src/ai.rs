@@ -106,7 +106,7 @@ fn ai_think(
         let gr = &groups.list[g];
         if let Some(tg) = *target
             && gr.team == AI_TEAM
-            && gr.kind == crate::unit_types::KIND_ARCHER
+            && crate::unit_types::has_missile(gr.kind)
             && gr.order == Some(crate::orders::Order::Attack(tg as u32))
             && crate::sim::job::spares(&groups, g, tg, &terrain, vel)
         {
@@ -140,7 +140,7 @@ fn ai_think(
         // so the AI's bows prefer soft targets over near ones. 12 m of
         // march per protection point trades cheaply against the 2-4x
         // damage swing.
-        let archer = gr.kind == crate::unit_types::KIND_ARCHER;
+        let archer = crate::unit_types::has_missile(gr.kind);
         let Some((best, _)) = (0..groups.list.len())
             .filter(|&tg| alive_player(&groups, tg) && !(archer && crate::sim::job::spares(&groups, g, tg, &terrain, vel)))
             .map(|tg| {
@@ -208,7 +208,7 @@ fn auto_engage(
         // fire-at-will already engages at bow range, and skirmish mode
         // handles proximity. (Out of ammo they still defend themselves
         // when reached.) With swords out they engage as infantry does.
-        if gd.kind == crate::unit_types::KIND_ARCHER && !gd.melee {
+        if crate::unit_types::has_missile(gd.kind) && !gd.melee {
             continue;
         }
         // Stand down a finished AUTO attack (target broken or wiped).
