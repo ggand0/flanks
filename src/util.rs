@@ -155,9 +155,64 @@ where
     pool.scope_with_executor(!on_sim_worker(), None, f)
 }
 
+/// A list that keeps its first `N` items in place and only the ones past
+/// them on the heap, for a list built per soldier per tick that is nearly
+/// always short. The items keep the order they were pushed in.
+pub struct Few<T, const N: usize> {
+    head: [T; N],
+    len: usize,
+    rest: Vec<T>,
+}
+
+impl<T: Copy, const N: usize> Few<T, N> {
+    /// An empty list; `fill` is what the unused places hold.
+    pub fn new(fill: T) -> Self {
+        Few { head: [fill; N], len: 0, rest: Vec::new() }
+    }
+
+    pub fn push(&mut self, item: T) {
+        if self.len < N {
+            self.head[self.len] = item;
+            self.len += 1;
+        } else {
+            self.rest.push(item);
+        }
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &T> + Clone {
+        self.head[..self.len].iter().chain(self.rest.iter())
+    }
+}
+
+/// The indices `0..n` by their keys, smallest first and equal keys in
+/// index order, as a stable sort by `f32::total_cmp` orders them; an index
+/// whose key is None is left out. No list is built: each step reads every
+/// key once, so it suits a handful of items of which the first few are
+/// taken.
+pub fn by_key(n: usize, key: impl Fn(usize) -> Option<f32>) -> impl Iterator<Item = usize> {
+    let mut last: Option<(f32, usize)> = None;
+    let mut done = false;
+    std::iter::from_fn(move || {
+        if done {
+            return None;
+        }
+        let mut best: Option<(f32, usize)> = None;
+        for j in 0..n {
+            let Some(k) = key(j) else { continue };
+            let after = last.is_none_or(|(lk, lj)| k.total_cmp(&lk).then(j.cmp(&lj)).is_gt());
+            if after && best.is_none_or(|(bk, _)| k.total_cmp(&bk).is_lt()) {
+                best = Some((k, j));
+            }
+        }
+        last = best;
+        done = best.is_none();
+        best.map(|b| b.1)
+    })
+}
+
 #[cfg(test)]
 mod tests {
-    use super::packaged_root;
+    use super::{by_key, packaged_root, Few};
     use std::path::{Path, PathBuf};
 
     /// A fresh folder under the system temp folder with the given
@@ -199,6 +254,34 @@ mod tests {
 
         for dir in [zip, app, appdir, bare] {
             std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    /// `by_key` gives the order of a stable sort by `total_cmp`, with
+    /// equal keys, both zeros and a NaN among them, and leaves out the
+    /// indices with no key.
+    #[test]
+    fn by_key_is_the_stable_sort_order() {
+        let keys = [3.0, 1.0, f32::NAN, 1.0, -0.0, 0.0, 7.5, 1.0, f32::NEG_INFINITY, 3.0];
+        for skip in [usize::MAX, 0, 3, 9] {
+            let key = |j: usize| (j != skip).then_some(keys[j]);
+            let mut sorted: Vec<usize> = (0..keys.len()).filter(|&j| j != skip).collect();
+            sorted.sort_by(|&a, &b| keys[a].total_cmp(&keys[b]));
+            assert_eq!(by_key(keys.len(), key).collect::<Vec<_>>(), sorted, "without {skip}");
+        }
+        assert_eq!(by_key(0, |_| Some(0.0)).count(), 0);
+        assert_eq!(by_key(3, |_| None).count(), 0);
+    }
+
+    /// `Few` gives its items back in the order they were pushed, the ones
+    /// past its `N` places too.
+    #[test]
+    fn few_keeps_the_push_order_past_its_places() {
+        let mut few = Few::<u32, 4>::new(0);
+        assert_eq!(few.iter().count(), 0);
+        for k in 0..10 {
+            few.push(k * 3);
+            assert_eq!(few.iter().copied().collect::<Vec<_>>(), (0..=k).map(|j| j * 3).collect::<Vec<_>>());
         }
     }
 }

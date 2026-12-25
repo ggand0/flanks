@@ -622,10 +622,15 @@ impl DrumMen {
         self.teams.iter().filter(|c| c.0 != team).fold((0, 0), |a, c| (a.0 + c.1, a.1 + c.2))
     }
 
-    /// The men not of `team` on the roof (`roof`) or in the hall, in the
-    /// grid's order, each with his distance squared from `p`.
-    fn foes_on(&self, team: u8, roof: bool, p: Vec2) -> Vec<DrumFoe> {
-        self.men.iter().filter(|m| m.team != team && m.roof == roof).map(|m| (m.at.distance_squared(p), m.at, m.feet)).collect()
+    /// The men not of `team` on the roof (`roof`) or in the hall, the
+    /// nearest to `p` first, and of two as near the earlier in the grid's
+    /// order.
+    fn foes_on(&self, team: u8, roof: bool, p: Vec2) -> impl Iterator<Item = &DrumMan> {
+        let near = move |j: usize| {
+            let m = &self.men[j];
+            (m.team != team && m.roof == roof).then(|| m.at.distance_squared(p))
+        };
+        crate::util::by_key(self.men.len(), near).map(|j| &self.men[j])
     }
 }
 
@@ -672,10 +677,6 @@ pub(crate) fn drum_men(
     out
 }
 
-/// An enemy in a drum as an attacker reads him (`assault_step`): his
-/// distance squared, where he stands and his feet.
-type DrumFoe = (f32, Vec2, f32);
-
 /// The walk of a man whose regiment is ordered to attack a regiment that
 /// holds a drum (sim/job.rs `assault`), who holds no place in a drum
 /// himself. On a floor of the drum (its hall or its roof) he goes at the
@@ -700,18 +701,18 @@ fn assault_step(f: &Field, s: &mut Soldier, st: &Step, nav: &crate::nav::NavGrid
     let feet = f.pos_prev[i].y - crate::unit_types::half_height(f.kind[i] as usize);
     let head = t.head();
     // The living enemies in the drum on its roof's floor and on its
-    // hall's: how many, and the men themselves (each with his feet and his
-    // distance from him) where he reads them.
+    // hall's: how many, and the men themselves, the nearest first, where
+    // he reads them.
     let drum = f.drum_men.get(k)?;
     let (roof, hall) = drum.foes(f.team[i]);
     let go = |at: Vec2, s: &mut Soldier| {
         *s.way = Vec2::INFINITY;
         Some((at, at.distance_squared(p) > 0.09))
     };
-    // The nearest of `men` he walks to straight on his floor.
-    let straight = |men: &mut Vec<DrumFoe>| {
-        men.sort_by(|a, b| a.0.total_cmp(&b.0));
-        men.iter().find(|m| nav.walk_line_on(p, feet, m.1, Some(m.2))).map(|m| m.1)
+    // The nearest enemy on the roof's floor (`on_roof`) or the hall's he
+    // walks to straight on his floor.
+    let straight = |on_roof: bool| {
+        drum.foes_on(f.team[i], on_roof, p).find(|m| nav.walk_line_on(p, feet, m.at, Some(m.feet))).map(|m| m.at)
     };
     let in_drum = t.holds(p);
     let mine = if in_drum && steps(feet, t.roof) {
@@ -724,8 +725,7 @@ fn assault_step(f: &Field, s: &mut Soldier, st: &Step, nav: &crate::nav::NavGrid
     if let Some((n, on_roof)) = mine
         && n > 0
     {
-        let men = &mut drum.foes_on(f.team[i], on_roof, p);
-        if let Some(q) = straight(men) {
+        if let Some(q) = straight(on_roof) {
             return go(q, s);
         }
         // Nobody on his floor in a straight line: the next step of his
@@ -735,7 +735,8 @@ fn assault_step(f: &Field, s: &mut Soldier, st: &Step, nav: &crate::nav::NavGrid
         if kept.x.is_finite() && p.distance_squared(kept) >= 0.04 && !(i as u32).wrapping_add(f.tick).is_multiple_of(LOOK_TICKS) {
             return Some((kept, true));
         }
-        let (_, q, o_feet) = men[0];
+        let nearest = drum.foes_on(f.team[i], on_roof, p).next()?;
+        let (q, o_feet) = (nearest.at, nearest.feet);
         let r = crate::sim::soldier::ready_body() * 0.5;
         let way = f.terrain.fine().and_then(|fine| fine.way_to(Vec3::new(p.x, feet, p.y), Vec3::new(q.x, o_feet, q.y), r));
         if let Some(n) = way.and_then(|mut w| w.find(|n| n.xz().distance_squared(p) > 0.25 * r * r)) {
@@ -753,7 +754,7 @@ fn assault_step(f: &Field, s: &mut Soldier, st: &Step, nav: &crate::nav::NavGrid
             return Some((q, true));
         }
         if !in_drum
-            && let Some(q) = straight(&mut drum.foes_on(f.team[i], false, p))
+            && let Some(q) = straight(false)
         {
             return go(q, s);
         }
@@ -810,24 +811,28 @@ fn give_way(f: &Field, i: usize, p: Vec2, feet: f32, nav: &crate::nav::NavGrid, 
     // wait at.
     let one_man = t.stairs[0].iter().filter(|q| q.y > t.walk + 0.1).any(|q| fine.along_at(q.x, q.z, q.y).is_some_and(|a| a.1));
     let below = one_man && up && t.holds(p) && !over_a_step(feet, t.walk) && p.distance(foot) < NARROW_SEEN;
-    // The stair's legs over the walk's floor, its treads, where a man on it
-    // stands.
-    let stair_legs: Vec<(Vec2, Vec2)> =
-        t.stairs.iter().flat_map(|st| st.windows(2).filter(|l| l[1].y > t.walk + 0.1).map(|l| (l[0].xz(), l[1].xz()))).collect();
-    // The stair's last leg on the floor below, into its first tread, from
-    // each door: where a man coming down steps off it.
-    let mouth_legs: Vec<(Vec2, Vec2)> = t
-        .stairs
-        .iter()
-        .filter_map(|st| {
-            let k = st.iter().position(|q| q.y > t.walk + 0.1)?;
-            (k > 0).then(|| (st[k - 1].xz(), st[k].xz()))
-        })
-        .collect();
-
     if !on && !below && !narrow_at(MOUTH_LOOK) && !narrow_at(2.0 * MOUTH_LOOK) {
         return (at, through);
     }
+    // Whether `q` stands within `near` of the leg from `a` to `b`.
+    let by_leg = |q: Vec2, a: Vec3, b: Vec3, near: f32| {
+        let (a, b) = (a.xz(), b.xz());
+        let ab = b - a;
+        let s = ((q - a).dot(ab) / ab.length_squared().max(1e-6)).clamp(0.0, 1.0);
+        q.distance(a + ab * s) < near
+    };
+    // Within a body of the stair's legs over the walk's floor, its treads,
+    // where a man on it stands.
+    let by_treads =
+        |q: Vec2| t.stairs.iter().any(|st| st.windows(2).filter(|l| l[1].y > t.walk + 0.1).any(|l| by_leg(q, l[0], l[1], MOUTH_LOOK)));
+    // Within half a body of the stair's last leg on the floor below, into
+    // its first tread, from either door: where a man coming down steps off
+    // it.
+    let by_mouth = |q: Vec2| {
+        t.stairs.iter().any(|st| {
+            st.iter().position(|q| q.y > t.walk + 0.1).is_some_and(|k| k > 0 && by_leg(q, st[k - 1], st[k], 0.5 * MOUTH_LOOK))
+        })
+    };
     let h = me.map_or(feet, |m| m.2);
     let my_in = if up { h - t.walk } else { t.roof - h };
     let mut back = false;
@@ -847,18 +852,8 @@ fn give_way(f: &Field, i: usize, p: Vec2, feet: f32, nav: &crate::nav::NavGrid, 
         // On the way: on the stair over the walk's floor and under the roof
         // (a body from its legs), or at its mouth (on its last leg below,
         // where a man coming down with no place in the drum steps off it).
-        let at_mouth = one_man && !f.place[j].x.is_finite() && !over_a_step(o_feet, t.walk) && mouth_legs.iter().any(|&(a, b)| {
-            let ab = b - a;
-            let s = ((oy.xz() - a).dot(ab) / ab.length_squared().max(1e-6)).clamp(0.0, 1.0);
-            oy.xz().distance(a + ab * s) < 0.5 * MOUTH_LOOK
-        });
-        let on_stair = o_feet > t.walk + 0.1
-            && o_feet < t.roof - 0.1
-            && stair_legs.iter().any(|&(a, b)| {
-                let ab = b - a;
-                let s = ((oy.xz() - a).dot(ab) / ab.length_squared().max(1e-6)).clamp(0.0, 1.0);
-                oy.xz().distance(a + ab * s) < MOUTH_LOOK
-            });
+        let at_mouth = one_man && !f.place[j].x.is_finite() && !over_a_step(o_feet, t.walk) && by_mouth(oy.xz());
+        let on_stair = o_feet > t.walk + 0.1 && o_feet < t.roof - 0.1 && by_treads(oy.xz());
         if !on_stair && !at_mouth {
             return;
         }

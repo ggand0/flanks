@@ -1016,7 +1016,7 @@ fn bay_for(f: &Field, i: usize, place: Vec2) -> Option<Vec2> {
     // ground spans and the stretches a body about each other man shuts.
     let side = Vec2::new(-g.face.y, g.face.x);
     let reach = 0.5 * body;
-    let mut shut: Vec<(f32, f32)> = Vec::new();
+    let mut shut = crate::util::Few::<(f32, f32), 32>::new((0.0, 0.0));
     let mut shut_by = |q: Vec2| {
         let d = q - at;
         let across = d.dot(g.face);
