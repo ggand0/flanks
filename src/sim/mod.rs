@@ -849,8 +849,6 @@ pub fn step_sim(
         &damage::ApplyContext {
             wall: &job.wall,
             fat_nocharge: &job.fat_nocharge,
-            bounds_min: job.bounds_min,
-            bounds_max: job.bounds_max,
             combat_scale: job.combat_scale,
             tick_seed: job.tick_seed,
             terrain: &terrain,
@@ -1079,10 +1077,6 @@ mod tests {
     #[test]
     #[ignore]
     fn bracing_scene() {
-        assert!(
-            soldier::friction_contact(),
-            "the bracing scene runs under the friction contact only: leave FL_CONTACT unset"
-        );
         bevy::tasks::ComputeTaskPool::get_or_init(bevy::tasks::TaskPool::default);
         bevy::tasks::AsyncComputeTaskPool::get_or_init(bevy::tasks::TaskPool::default);
         let terrain = std::sync::Arc::new(build_terrain(MapKind::Grassland));

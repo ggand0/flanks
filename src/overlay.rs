@@ -344,7 +344,7 @@ fn update_stats_line(
 }
 
 /// The contact overlay's numbers (sim/contact_viz.rs): the widths by
-/// pose, the spring rests, the hold deadzone, the grip, the paces, and
+/// pose, the spring rests, the hold deadzone, the paces, and
 /// per selected regiment its spacing, its open order (files to a group,
 /// the spacing within a group, the group pitch, the lane, the growth in
 /// front and behind), its passing mark, the men it counts inside open
@@ -354,9 +354,9 @@ fn contact_text(groups: &Groups, selection: &Selection, units: &Units) -> String
     let w = so::widths();
     let mut s = format!(
         "\ncontact: body {:.2} at ease / {:.2} ready, spring {:.2} / {:.2}, brake crowd {:.2}-{:.2} / {:.2}-{:.2}\n\
-         hold deadzone {:.2} m (step stop {:.2}), feet grip {:.0} m/s2 x 0.7-1.3, step {:.2} m/s, walk-up {:.2} m/s, legs {:.0} m/s2, rank pitch {:.2} m",
+         hold deadzone {:.2} m (step stop {:.2}), step {:.2} m/s, walk-up {:.2} m/s, legs {:.0} m/s2, rank pitch {:.2} m",
         w[0].body, w[3].body, w[0].sep, w[3].sep, w[0].slow, w[0].stop, w[3].slow, w[3].stop,
-        so::HOLD_DEADZONE, so::STEP_STOP, so::STAND_GRIP, so::STEP_PACE, so::ADVANCE_PACE, so::LEG_ACCEL,
+        so::HOLD_DEADZONE, so::STEP_STOP, so::STEP_PACE, so::ADVANCE_PACE, so::LEG_ACCEL,
         crate::formation::gap(0),
     );
     let mut pose_sum = vec![0u32; groups.list.len()];

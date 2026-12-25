@@ -6,7 +6,6 @@ use bevy::prelude::*;
 
 use super::*;
 
-const SEP_STRENGTH: f32 = 60.0;
 /// Whether a walker on the walk to his place has stopped walking: he is
 /// there, within STEP_STOP; he is a holding soldier parked inside the hold
 /// deadzone (`drive`); or his own rule told him to stand where he is this
@@ -25,8 +24,7 @@ fn has_arrived(place_dist: f32, parked: bool, told_to_stand: bool) -> bool {
 fn still_stands(was_stood: bool, wish_under_line: bool, arrived: bool) -> bool {
     wish_under_line && (was_stood || arrived)
 }
-/// Under the friction contact, a soldier surrounded by bodies does not
-/// sprint, he walks: with other bodies overlapping his own on all four
+/// A soldier surrounded by bodies does not sprint, he walks: with other bodies overlapping his own on all four
 /// sides his wish is this long at most (m/s, a human walk), and he goes at
 /// his full speed once a side of him is free (`steer`). How far he is
 /// surrounded is read from the side that is pressed least (`press_shares`,
@@ -77,17 +75,15 @@ fn catch_footing(v: Vec2, wish: Vec2, taken: f32, dt: f32) -> Vec2 {
     }
 }
 /// Whether a man of a regiment standing ready stands, below the speed of
-/// his steps. Under the friction contact it is where he is trying to go,
-/// so a push he gets does not take him out of the ready stance and only
-/// his own walking does; else it is how fast he moved last tick. For his
-/// bracing (`steer`) that wish leaves out the sidestep of a soldier's try
-/// at a side. It is the line a wish crosses, not yet whether he stands:
-/// on the walk to his place with nothing else to do a walker stays one
-/// until he arrives (`still_stands`).
+/// his steps: it is where he is trying to go, his wish, so a push he gets
+/// does not take him out of the ready stance and only his own walking
+/// does. For his bracing (`steer`) that wish leaves out the sidestep of a
+/// soldier's try at a side. It is the line a wish crosses, not yet whether
+/// he stands: on the walk to his place with nothing else to do a walker
+/// stays one until he arrives (`still_stands`).
 #[inline]
-pub(super) fn stands(friction: bool, kept: Vec2, wish: Vec2) -> bool {
-    let v = if friction { wish } else { kept };
-    v.length_squared() < STEP_FACE_SPEED * STEP_FACE_SPEED
+pub(super) fn stands(wish: Vec2) -> bool {
+    wish.length_squared() < STEP_FACE_SPEED * STEP_FACE_SPEED
 }
 /// Whether his wish this tick is the drive to his place and nothing else
 /// (`still_stands`): alive and not broken, his regiment not in its melee
@@ -119,17 +115,15 @@ fn held_total(imposed: Vec2, kept: Vec2, legs_v: Vec2) -> Vec2 {
     (imposed + (kept - legs_v)).clamp_length_max(STEP_PACE)
 }
 const STEER_GAIN: f32 = 3.0;
-const MAX_ACCEL: f32 = 50.0;
 /// What a man's legs can do: the steering toward his wish is capped at
 /// this acceleration (m/s^2), about what a man in armour with a shield
 /// manages from a stand. The gain alone would give 28 m/s^2, three g, at
 /// every start and stop, and a lane behind an opening gap would surge
-/// and stop as one body. The spring's push and the contact are not legs
-/// and keep MAX_ACCEL.
+/// and stop as one body.
 pub(crate) const LEG_ACCEL: f32 = 4.0;
 /// How far a lone soldier who wants no speed (a staggered man, `steer`)
-/// goes from a speed `u` before he is at rest, ticking his stopping rule
-/// under the friction contact: each tick his feet take FEET x dt off what
+/// goes from a speed `u` before he is at rest, ticking his stopping rule:
+/// each tick his feet take FEET x dt off what
 /// a contact put into his speed, which starts at `u` held to STEP_PACE
 /// (`held_total`), and then his legs brake toward zero, STEER_GAIN times
 /// his speed but LEG_ACCEL at most. Once his feet are done and his legs
@@ -149,9 +143,8 @@ fn rest_distance(u: f32, dt: f32) -> f32 {
     way + v * (1.0 - STEER_GAIN * dt) / STEER_GAIN
 }
 /// The speed at which a lone soldier who wants no speed comes to rest `d`
-/// metres on (`rest_distance`): under the friction contact the charge
-/// blow's shove on his speed, which knocks him back as far as the one-tick
-/// jump without it moves him (sim/damage.rs).
+/// metres on (`rest_distance`): the charge blow's shove on his speed,
+/// which knocks him back `d` metres (sim/damage.rs).
 /// The way grows with the speed, so the speed is found by halving.
 pub(crate) fn shove_speed(d: f32, dt: f32) -> f32 {
     if d <= 0.0 || dt <= 0.0 {
@@ -189,61 +182,36 @@ const TURN_SPEED_MAX: f32 = std::f32::consts::PI;
 /// to walk (M2TW's shuffle keeps facing). The renderer plays a skinned
 /// kind's step clips below it.
 pub(crate) const STEP_FACE_SPEED: f32 = 1.05;
-/// A standing man plants his feet: a push must exceed this (m/s^2 of
-/// separation push) before it moves him. About a 10 cm squeeze from one
-/// neighbor. A man holding his place (`planted` in steer) keeps the grip
-/// while he steps back to it, and his feet take the first STAND_GRIP x dt
-/// of a shared shove too, each man 0.7 to 1.3 of it: a man brushed by a
-/// passer stays in his file instead of being carried off. Running men
-/// are unaffected, a charge's shove is far above it, and true overlap is
-/// still corrected.
-pub(crate) const STAND_GRIP: f32 = 6.0;
-/// A standing man's stance (his lean, arms and shield) takes the first
-/// STANCE metres of a net squeeze before he gives ground to it. Under the
-/// friction contact it is how deep a pair's overlap his brace holds
-/// (`braced_set`, contact.rs).
+/// A braced man's stance (his lean, arms and shield): how deep a pair's
+/// overlap his brace holds, in metres (`braced_set`, contact.rs).
 pub(super) const STANCE: f32 = 0.10;
-/// His own 0.7 to 1.3 of a man-to-man quantity (his grip).
-#[inline]
-fn own_spread(i: usize) -> f32 {
-    0.7 + 0.6 * crate::units::hash01((i as u32).wrapping_mul(0x51ED).wrapping_add(77))
-}
 /// A regiment in its charge phase runs the last stretch home.
 const CHARGE_SPEED_BOOST: f32 = 1.15;
 /// Walls advance at a deliberate pace — breaking into a run breaks the wall.
 const WALL_SPEED_FRAC: f32 = 0.72;
 
-/// From drive to velocity: the wall and charge paces, fatigue, the
-/// stagger, the crowd's damping, a standing man's grip on the ground and
-/// his stance against a squeeze, the acceleration and speed caps, and the
-/// shared speed with a body he runs into. Under the friction contact:
-/// the crowd walk and whether he stands, the feet's take and his legs
-/// alone, the damping and the speed cap, and the shared speed
-/// (`Contact::touch`, `friction_share`), of which his feet take the part
-/// he has no wish for (`share_feet`).
+/// From drive to velocity: the crowd walk and whether he stands, the wall
+/// and charge paces, fatigue, the stagger, the feet's take, his legs, the
+/// crowd's damping, the speed cap, and the shared speed with a body he
+/// runs into (`Contact::overlap`, `friction_share`), of which his feet
+/// take the part he has no wish for. There is no spring, grip or stance:
+/// his legs alone move him, and the setting apart is applied in full
+/// (`slide`).
 #[inline(always)]
 pub(super) fn steer(f: &Field, s: &mut Soldier, st: &mut Step) {
-    let Field { speed, orders, wall, fat_speed, dt, .. } = *f;
+    let Field { speed, wall, fat_speed, dt, .. } = *f;
     let i = s.i;
     let gi = st.gi;
     let dying = st.dying;
     let routed = st.routed;
-    // Holding his place: his regiment has no order and he is not broken,
-    // dying, in its melee or out of formation for a fight.
-    let planted = orders[gi].is_none() && !dying && !routed && !st.fight.in_melee && !st.fight.committed;
-    let push = st.scan.push;
-    let jam = st.walk.jam;
     let mut desired = st.desired;
-    let friction = friction_contact();
-    crowd_walk(st, friction, &mut desired);
+    crowd_walk(st, &mut desired);
     if let Some(mut tr) = st.tr.take() {
         tr.desired_in = st.desired;
         tr.way = on_his_way(s, st);
         st.tr = Some(tr);
     }
-    if friction {
-        keep_stood(s, st, desired);
-    }
+    keep_stood(s, st, desired);
     // Formation pace: walls advance deliberately (running breaks a wall), the
     // charge phase runs the last stretch home. Broken/dying already excluded
     // from both states by construction.
@@ -261,65 +229,36 @@ pub(super) fn steer(f: &Field, s: &mut Soldier, st: &mut Step) {
     }
 
     let mut v = s.vel.xz();
-    if friction {
-        // His feet take back part of what the contacts put into his speed,
-        // off his speed and off the total alike, before his legs act.
-        let cut = feet_take(*s.imposed, dt);
-        v -= cut;
-        *s.imposed -= cut;
-        // Thrown clear of the bodies he catches his footing
-        // (`catch_footing`). A staggered soldier reels and does not.
-        if st.scan.corr.length_squared() < 1e-12 && *s.swing & crate::units::SWING_STAGGERED == 0 {
-            let foot = catch_footing(v, desired, cut.length(), dt);
-            v -= foot;
-            if let Some(tr) = st.tr.as_deref_mut() {
-                tr.foot = foot;
-            }
-        }
+    // His feet take back part of what the contacts put into his speed,
+    // off his speed and off the total alike, before his legs act.
+    let cut = feet_take(*s.imposed, dt);
+    v -= cut;
+    *s.imposed -= cut;
+    // Thrown clear of the bodies he catches his footing
+    // (`catch_footing`). A staggered soldier reels and does not.
+    if st.scan.corr.length_squared() < 1e-12 && *s.swing & crate::units::SWING_STAGGERED == 0 {
+        let foot = catch_footing(v, desired, cut.length(), dt);
+        v -= foot;
         if let Some(tr) = st.tr.as_deref_mut() {
-            tr.cut = cut;
+            tr.foot = foot;
         }
     }
     if let Some(tr) = st.tr.as_deref_mut() {
+        tr.cut = cut;
         tr.v_feet = v;
-    }
-    // Jammed units stop shoving entirely: at full jam the crowd is
-    // quasi-static and overlap resolution is purely positional — force-based
-    // separation in a wedged mass only produces bang-bang oscillation.
-    let mut push_a = push * (SEP_STRENGTH * (1.0 - jam));
-    // A standing man plants his feet: small pushes do not move him, real
-    // shoves do (less the grip). Without it any squeeze turned straight into
-    // sliding, and a fight's jostle rippled back through packed ranks. His
-    // stance takes the first STANCE of a net squeeze the same way: he gives
-    // ground only to what is beyond it. A man holding his place keeps the
-    // grip while he steps back to it.
-    // Under the friction contact there is no spring, grip or stance: his
-    // legs alone move him, and the setting apart is applied in full.
-    let standing = desired.length_squared() < 1e-6;
-    if !friction && (standing || planted) {
-        let pl = push_a.length();
-        push_a *= if pl > STAND_GRIP { (pl - STAND_GRIP) / pl } else { 0.0 };
-    }
-    if !friction && standing && st.scan.overlap_depth > 0.0 && *s.swing & crate::units::SWING_STAGGERED == 0 {
-        st.scan.corr *= ((st.scan.overlap_depth - STANCE) / st.scan.overlap_depth).max(0.0);
     }
     let mut legs = (desired - v) * STEER_GAIN;
     let l2 = legs.length_squared();
     if l2 > LEG_ACCEL * LEG_ACCEL {
         legs *= LEG_ACCEL / l2.sqrt();
     }
-    let mut accel = if friction { legs } else { legs + push_a };
-    let a2 = accel.length_squared();
-    if a2 > MAX_ACCEL * MAX_ACCEL {
-        accel *= MAX_ACCEL / a2.sqrt();
-    }
 
-    let mut new_v = v + accel * dt;
-    // Viscous damping in the press: bleeds the spring energy that otherwise
-    // ping-pongs between neighbors every tick.
+    let mut new_v = v + legs * dt;
+    // Viscous damping in the press, by how far the still men ahead stop
+    // him (`yield_to_crowd`).
     new_v *= 1.0 - 0.4 * st.walk.body_jam;
     if let Some(tr) = st.tr.as_deref_mut() {
-        tr.legs = accel * dt;
+        tr.legs = legs * dt;
         tr.damp = 1.0 - 0.4 * st.walk.body_jam;
     }
     // Slight overspeed under crowd pressure; a man squeezing through a
@@ -329,63 +268,45 @@ pub(super) fn steer(f: &Field, s: &mut Soldier, st: &mut Step) {
     if v2 > vmax * vmax {
         new_v *= vmax / v2.sqrt();
     }
-    // The contact. Shared speed: a man gives up his share by weight of the
-    // closing speed on the bodies he overlaps, measured against their own
-    // movement, and each of the two does the same, so a runner and the man
-    // he hits move on together and a shove travels through a press. The
-    // friction contact shares its own way, below.
-    let dir = if friction { Vec2::ZERO } else { st.scan.overlap_dir };
-    if dir != Vec2::ZERO {
-        let into = (new_v - st.scan.overlap_vel).dot(-dir);
-        if into > 0.0 {
-            // A man holding his place loses less of it: his feet take the
-            // first part of the shove.
-            let mut lost = into * st.scan.overlap_share;
-            if planted {
-                lost = (lost - STAND_GRIP * dt * own_spread(i)).max(0.0);
-            }
-            new_v += dir * lost;
-        }
-    }
-    // The shared speed under the friction contact: his part of the closing
-    // speed he shares with the bodies he overlaps (`Contact::touch`).
+    // The shared speed: his part of the closing speed he shares with the
+    // bodies he overlaps (`Contact::overlap`). Of the speed a body hands
+    // him he keeps the part that carries him the way he wishes to go, no
+    // faster than he wishes to go, and his feet take back the rest like any
+    // push: the first FEET x dt of it on the tick it lands, the remainder
+    // on the ticks after.
     if st.scan.trade != Vec2::ZERO {
-        if share_feet() {
-            let t = st.scan.trade;
-            let tl = t.length();
-            let u = t / tl; // away from the bodies he closes on
-            // His own speed toward them at the tick's start, the speed the
-            // trade was worked out from (`Contact::touch`, `my_vel`).
-            let approach = (-s.vel.xz().dot(u)).max(0.0);
-            // What only stops his own approach is his to give up. What is
-            // beyond that is speed a body that ran into him hands him.
-            let handed = u * (tl - approach).max(0.0);
-            // The part of it that carries him the way he wishes to go, no
-            // faster than he wishes to go, is his to keep. `desired` is his
-            // wish as his legs steer to it this tick (after the brake's
-            // fade, the paces, the stagger's zero).
-            let wl = desired.length();
-            let wished = if wl > 1e-3 {
-                let wd = desired / wl;
-                wd * handed.dot(wd).clamp(0.0, wl)
-            } else {
-                Vec2::ZERO
-            };
-            let unwished = handed - wished;
-            let ul = unwished.length();
-            // His feet hold the first FEET x dt of the speed he has no wish for.
-            let held = if ul > 1e-9 { unwished * (ul.min(FEET * dt) / ul) } else { Vec2::ZERO };
-            new_v += t - held;
-            if let Some(tr) = st.tr.as_deref_mut() {
-                tr.share = t - held;
-            }
-            // What is left of it is speed the contacts put into him, which
-            // his feet keep taking back like any push (`integrate`,
-            // `held_total`).
-            st.walk.trade = unwished - held;
+        let t = st.scan.trade;
+        let tl = t.length();
+        let u = t / tl; // away from the bodies he closes on
+        // His own speed toward them at the tick's start, the speed the
+        // trade was worked out from (`Contact::overlap`, `my_vel`).
+        let approach = (-s.vel.xz().dot(u)).max(0.0);
+        // What only stops his own approach is his to give up. What is
+        // beyond that is speed a body that ran into him hands him.
+        let handed = u * (tl - approach).max(0.0);
+        // The part of it that carries him the way he wishes to go, no
+        // faster than he wishes to go, is his to keep. `desired` is his
+        // wish as his legs steer to it this tick (after the brake's
+        // fade, the paces, the stagger's zero).
+        let wl = desired.length();
+        let wished = if wl > 1e-3 {
+            let wd = desired / wl;
+            wd * handed.dot(wd).clamp(0.0, wl)
         } else {
-            new_v += st.scan.trade;
+            Vec2::ZERO
+        };
+        let unwished = handed - wished;
+        let ul = unwished.length();
+        // His feet hold the first FEET x dt of the speed he has no wish for.
+        let held = if ul > 1e-9 { unwished * (ul.min(FEET * dt) / ul) } else { Vec2::ZERO };
+        new_v += t - held;
+        if let Some(tr) = st.tr.as_deref_mut() {
+            tr.share = t - held;
         }
+        // What is left of it is speed the contacts put into him, which
+        // his feet keep taking back like any push (`integrate`,
+        // `held_total`).
+        st.walk.trade = unwished - held;
     }
     st.walk.new_v = new_v;
 }
@@ -393,10 +314,10 @@ pub(super) fn steer(f: &Field, s: &mut Soldier, st: &mut Step) {
 /// The crowd walk (`steer`, CROWD_WALK): his wish cut to a walk when
 /// bodies press on all four sides of him.
 #[inline]
-fn crowd_walk(st: &mut Step, friction: bool, desired: &mut Vec2) {
+fn crowd_walk(st: &mut Step, desired: &mut Vec2) {
     let dying = st.dying;
     let routed = st.routed;
-    // The crowd walk under the friction contact: with bodies overlapping
+    // The crowd walk: with bodies overlapping
     // his own on all four sides he does not sprint, he walks, by the side
     // pressed least, without a jump. This is the one point every stage's
     // wish has reached (the drive, the join, the closing in, the sidestep),
@@ -406,7 +327,7 @@ fn crowd_walk(st: &mut Step, friction: bool, desired: &mut Vec2) {
     // see the walk. A routed soldier flees, a dying one is not steering, and a
     // soldier running in from his regiment's charge runs (`keep_running_in`).
     let charge_run = st.runs_in;
-    if friction && !dying && !routed && !charge_run {
+    if !dying && !routed && !charge_run {
         let whole = *desired + st.walk.fade;
         let p4 = st.scan.press4;
         let cut = press_walk(p4[0].min(p4[1]).min(p4[2]).min(p4[3]), whole, CROWD_WALK);
@@ -418,8 +339,7 @@ fn crowd_walk(st: &mut Step, friction: bool, desired: &mut Vec2) {
     }
 }
 
-/// Whether he stands this tick (`steer`), kept in his stood bit under the
-/// friction contact.
+/// Whether he stands this tick (`steer`), kept in his stood bit.
 #[inline(always)]
 fn keep_stood(s: &mut Soldier, st: &Step, desired: Vec2) {
     let dying = st.dying;
@@ -444,7 +364,7 @@ fn keep_stood(s: &mut Soldier, st: &Step, desired: Vec2) {
     // soldier there would else change his weight and stance again and
     // again.
     let side = st.walk.side;
-    let under = stands(true, Vec2::ZERO, desired + st.walk.fade - side);
+    let under = stands(desired + st.walk.fade - side);
     let stood = if on_his_way(s, st) {
         let arrived = has_arrived(st.walk.place_dist, st.walk.parked, st.sight.slot_blocked);
         still_stands(*s.stood, under, arrived)
@@ -455,13 +375,12 @@ fn keep_stood(s: &mut Soldier, st: &Step, desired: Vec2) {
         // (`elbow_room`), he stands too once the still men ahead have
         // stopped him behind a comrade in his way. A soldier who stands
         // with a body pressed into his front, on the side ahead of his
-        // wish (`press4`), stays standing whatever his wish
-        // (`stand_pressed`): the man in front leaves him no room to walk,
+        // wish (`press4`), stays standing whatever his wish: the man in front leaves him no room to walk,
         // and his wish rising while that man shifts does not make him a
         // walker and drop his brace against his friends.
         under
-            || (stand_pressed() && *s.stood && st.scan.press4[0] > 0.0)
-            || (!elbow_room() && st.sight.way_blocked && stands(true, Vec2::ZERO, desired - side))
+            || (*s.stood && st.scan.press4[0] > 0.0)
+            || (!elbow_room() && st.sight.way_blocked && stands(desired - side))
     } else {
         under
     };
@@ -472,8 +391,8 @@ fn keep_stood(s: &mut Soldier, st: &Step, desired: Vec2) {
     // ranks would end at two different spacings.
     let stood = stood && !(st.fight.set_off && joins_as_walker());
     // A falling soldier keeps his stood bit as it was when he was
-    // struck (`fall`).
-    if !(dying && fall()) {
+    // struck (`fall_share`).
+    if !dying {
         *s.stood = stood;
     }
 }
@@ -482,9 +401,11 @@ fn keep_stood(s: &mut Soldier, st: &Step, desired: Vec2) {
 /// is fighting or just struck, where he is going when out of formation,
 /// the foe he remembers close by, else the line's facing (or his drum
 /// place's, `DrumTower::place_face`), at the human
-/// turn rate. Under the facing rule (`face_keep`) whether he stands or
-/// walks is read from his wish, not his speed, and walking he faces his
-/// wish.
+/// turn rate. With no enemy in reach he faces the way he means to walk
+/// (his wish), not the way the bodies round him move him; with no wish
+/// past a step's he keeps the facing he has; he turns to an enemy he
+/// remembers only within his threat distance; in his rank he turns to the
+/// formation's facing only at his place.
 #[inline]
 pub(super) fn face<const W: bool>(f: &Field, s: &mut Soldier, st: &mut Step) {
     let Field { pos_prev, team, threat, form_face, dt, .. } = *f;
@@ -494,7 +415,6 @@ pub(super) fn face<const W: bool>(f: &Field, s: &mut Soldier, st: &mut Step) {
     let dying = st.dying;
     let routed = st.routed;
     let committed = st.fight.committed;
-    let memo_dir = st.sight.memo_dir;
     let best_idx = st.foe.best_idx;
     let face_target = st.fight.face_target;
     let new_v = st.walk.new_v;
@@ -533,18 +453,9 @@ pub(super) fn face<const W: bool>(f: &Field, s: &mut Soldier, st: &mut Step) {
         {
             pos_prev[best_idx as usize].xz() - p
         }
-        // Out of formation with no enemy in reach: he faces where he is
-        // going, the enemy he remembers or the fight he heads for, standing
-        // or walking. Without this a blocked joiner fell through to the
-        // formed man's rule below and stood facing the line's front with the
-        // fight beside him.
-        None if !face_keep() && !routed && committed && memo_dir != Vec2::ZERO => memo_dir,
-        // Under the facing rule (`face_keep`), the four arms below and the
-        // walking arm at the end.
         // Standing or stepping, he turns to the enemy he remembers once
         // that enemy is within his threat distance, in his rank or out.
-        None if face_keep()
-            && !routed
+        None if !routed
             && wish2 < STEP_FACE_SPEED * STEP_FACE_SPEED
             && (*s.target as usize) < pos_prev.len()
             && team[*s.target as usize] != team[i]
@@ -555,8 +466,7 @@ pub(super) fn face<const W: bool>(f: &Field, s: &mut Soldier, st: &mut Step) {
         }
         // In his rank, standing at his place, he dresses to the formation's
         // facing.
-        None if face_keep()
-            && !routed
+        None if !routed
             && !committed
             && wish2 < STEP_FACE_SPEED * STEP_FACE_SPEED
             && dress != Vec2::ZERO
@@ -566,8 +476,7 @@ pub(super) fn face<const W: bool>(f: &Field, s: &mut Soldier, st: &mut Step) {
         }
         // Standing still with his back to the way his regiment faces (or
         // his drum place), in his rank or out of it, he turns round to it.
-        None if face_keep()
-            && !routed
+        None if !routed
             && wish2 < 0.2 * 0.2
             && dress != Vec2::ZERO
             && Vec2::new(s.yaw.sin(), s.yaw.cos()).dot(dress) < 0.0 =>
@@ -577,8 +486,7 @@ pub(super) fn face<const W: bool>(f: &Field, s: &mut Soldier, st: &mut Step) {
         // Else, standing or stepping, he keeps the facing he has: a formed
         // soldier short of his place, and a soldier out of his rank who has
         // stopped. (An unformed regiment's standing watch is further down.)
-        None if face_keep()
-            && !routed
+        None if !routed
             && wish2 < STEP_FACE_SPEED * STEP_FACE_SPEED
             && (form_face[gi] != Vec2::ZERO || committed) =>
         {
@@ -623,7 +531,7 @@ pub(super) fn face<const W: bool>(f: &Field, s: &mut Soldier, st: &mut Step) {
         }
         // Walking, he faces the way he means to walk: a speed the bodies
         // round him put into him does not turn him.
-        None if face_keep() && !routed => st.desired,
+        None if !routed => st.desired,
         None => new_v,
     };
     let min_len2 = if face_target.is_some() || best_idx != u32::MAX {
@@ -644,13 +552,6 @@ pub(super) fn face<const W: bool>(f: &Field, s: &mut Soldier, st: &mut Step) {
         let step = diff * (YAW_RATE * dt).min(1.0);
         *s.yaw += step.clamp(-TURN_SPEED_MAX * dt, TURN_SPEED_MAX * dt);
     }
-}
-
-/// `FL_EDGE_STOP=0` leaves a man the velocity an edge of impassable
-/// ground stopped (`slide`): he is then turned to it and keeps it.
-fn edge_stop() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| !std::env::var("FL_EDGE_STOP").is_ok_and(|v| v == "0"))
 }
 
 /// A man's velocity after a step that blocked ground moved by `off`: it
@@ -706,15 +607,13 @@ pub(super) fn slide<const W: bool>(f: &Field, i: usize, st: &mut Step) {
         .clamp(bounds_min, bounds_max);
         let off = on - to;
         if off != Vec2::ZERO {
-            if edge_stop() {
-                let stopped = stopped_velocity(new_v, off);
-                if stopped != new_v {
-                    // The shared speed his feet were to take back loses
-                    // its part across the ground's edge.
-                    let out = off.normalize_or_zero();
-                    st.walk.trade -= out * st.walk.trade.dot(out);
-                    st.walk.new_v = stopped;
-                }
+            let stopped = stopped_velocity(new_v, off);
+            if stopped != new_v {
+                // The shared speed his feet were to take back loses
+                // its part across the ground's edge.
+                let out = off.normalize_or_zero();
+                st.walk.trade -= out * st.walk.trade.dot(out);
+                st.walk.new_v = stopped;
             }
             nx = on.x;
             nz = on.y;
@@ -729,23 +628,24 @@ pub(super) fn slide<const W: bool>(f: &Field, i: usize, st: &mut Step) {
 pub(super) fn integrate<const W: bool>(f: &Field, s: &mut Soldier, st: &mut Step) {
     let Field { terrain, pos_prev, kind, dt, .. } = *f;
     let (new_v, next) = (st.walk.new_v, st.walk.next);
-    *s.vel = Vec3::new(new_v.x, 0.0, new_v.y);
     let hh = crate::unit_types::half_height(kind[s.i] as usize);
     let floor = if W { terrain.floor_at(next.x, next.y, pos_prev[s.i].y - hh) } else { terrain.height_at(next.x, next.y) };
     *s.pos = Vec3::new(next.x, floor + hh, next.y);
-    // The friction contact: his kept speed is the move he made, and what
-    // the setting apart, the field's edge and the step off blocked ground
-    // did to it beyond his legs' speed is added to the total his feet take
-    // back. His legs' speed is the one `slide` left, after an edge he could
-    // not pass stopped it, so a rail's stop is not a push his feet take back,
-    // less the shared speed `steer` left for his feet to take back
-    // (`Walk::trade`).
-    if friction_contact() && dt > 0.0 {
+    // His kept speed is the move he made, and what the setting apart, the
+    // field's edge and the step off blocked ground did to it beyond his
+    // legs' speed is added to the total his feet take back. His legs' speed
+    // is the one `slide` left, after an edge he could not pass stopped it,
+    // so a rail's stop is not a push his feet take back, less the shared
+    // speed `steer` left for his feet to take back (`Walk::trade`). A tick
+    // of no length keeps his legs' speed.
+    if dt > 0.0 {
         let p = pos_prev[s.i];
         let kept = (next - Vec2::new(p.x, p.z)) / dt;
         *s.vel = Vec3::new(kept.x, 0.0, kept.y);
         let legs_v = new_v - st.walk.trade;
         *s.imposed = held_total(*s.imposed, kept, legs_v);
+    } else {
+        *s.vel = Vec3::new(new_v.x, 0.0, new_v.y);
     }
 }
 
@@ -809,18 +709,15 @@ mod tests {
         assert_eq!(feet_take(Vec2::ZERO, dt), Vec2::ZERO);
     }
 
-    /// Without the friction contact a man stands by his kept speed; with
-    /// it a man pushed at 2 m/s who wishes to go nowhere stands, and a still
-    /// man who wishes to walk at 3 m/s does not.
+    /// A man who wishes to go nowhere stands, whatever speed a push gave
+    /// him; a man who wishes to walk at 3 m/s does not; the line is the
+    /// speed of a step.
     #[test]
-    fn stands_reads_the_wish_under_friction() {
-        let fast = Vec2::new(2.0, 0.0);
-        let walk = Vec2::new(0.0, 3.0);
-        assert!(!stands(false, fast, Vec2::ZERO));
-        assert!(stands(false, Vec2::ZERO, walk));
-        assert!(stands(false, Vec2::new(0.5, 0.0), walk));
-        assert!(stands(true, fast, Vec2::ZERO));
-        assert!(!stands(true, Vec2::ZERO, walk));
+    fn stands_reads_the_wish() {
+        assert!(stands(Vec2::ZERO));
+        assert!(!stands(Vec2::new(0.0, 3.0)));
+        assert!(stands(Vec2::new(0.0, STEP_FACE_SPEED - 0.01)));
+        assert!(!stands(Vec2::new(STEP_FACE_SPEED, 0.0)));
     }
 
     /// A jammed soldier who waits at under a step's pace still stands while
@@ -830,9 +727,9 @@ mod tests {
     fn a_sidestep_does_not_make_him_a_walker() {
         let wish = Vec2::new(0.0, 0.9);
         let side = Vec2::new(STEP_PACE, 0.0);
-        assert!(stands(true, Vec2::ZERO, wish));
-        assert!(!stands(true, Vec2::ZERO, wish + side));
-        assert!(stands(true, Vec2::ZERO, wish + side - side));
+        assert!(stands(wish));
+        assert!(!stands(wish + side));
+        assert!(stands(wish + side - side));
     }
 
     /// On the walk to his place: a walker whose wish has dropped
@@ -849,19 +746,19 @@ mod tests {
     fn a_walker_stands_again_only_at_his_place() {
         // The drive's wish of a soldier of 6 m/s at `d` metres from his place.
         let wish = |d: f32| Vec2::new(0.0, 6.0 * (d / ARRIVE_RADIUS).min(1.0));
-        let under = |d: f32| stands(true, Vec2::ZERO, wish(d));
+        let under = |d: f32| stands(wish(d));
         let arrived = |d: f32| has_arrived(d, false, false);
         assert!(has_arrived(0.3, false, false));
         assert!(has_arrived(5.0, true, false));
         assert!(!has_arrived(0.4, false, false));
         // Told to stand 5 m from his place: his wish is zero, he stands.
         let told = has_arrived(5.0, false, true);
-        assert!(told && stands(true, Vec2::ZERO, Vec2::ZERO));
-        assert!(still_stands(false, stands(true, Vec2::ZERO, Vec2::ZERO), told));
+        assert!(told && stands(Vec2::ZERO));
+        assert!(still_stands(false, stands(Vec2::ZERO), told));
         // The way clears: his wish back over the line, he walks again.
         assert!(!still_stands(true, under(10.0), arrived(10.0)));
         // Merely slowed to a crawl 5 m out, not told to stand: he walks on.
-        assert!(!still_stands(false, stands(true, Vec2::ZERO, Vec2::new(0.0, 0.1)), arrived(5.0)));
+        assert!(!still_stands(false, stands(Vec2::new(0.0, 0.1)), arrived(5.0)));
         assert!(under(5.0) && !arrived(5.0));
         assert!(!still_stands(false, under(5.0), arrived(5.0)));
         assert!(still_stands(false, under(0.3), arrived(0.3)));

@@ -1190,17 +1190,16 @@ fn charge_phase(
         // ammo, the same order is a real knife charge and flags
         // like one.
         let t = t as usize;
-        // Under the friction contact a regiment in range of any
-        // unbroken enemy regiment (`hostile_near`, the same 60 m)
-        // counts as in range too: one ordered onto an enemy unit
-        // behind the enemy's front runs into the front unit first, and
-        // that run is a charge too. Either enemy counts only where the
+        // A regiment in range of any unbroken enemy regiment
+        // (`hostile_near`, the same 60 m) counts as in range too: one
+        // ordered onto an enemy unit behind the enemy's front runs into
+        // the front unit first, and that run is a charge too. Either enemy counts only where the
         // regiment's men walk straight to it (`meets`, `hostile_reach`):
         // a run at a target on the wall's walk above, or behind a wall,
         // ends at the stone.
         let near = (cents[t].distance(group.centroid) < CHARGE_RANGE
             && meets(nav, (group.centroid, floors[g]), (cents[t], floors[t])))
-            || (crate::sim::soldier::friction_contact() && hostile_reach);
+            || hostile_reach;
         let start = counts[t] > 0
             && near
             && !(group.kind == crate::unit_types::KIND_ARCHER

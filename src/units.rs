@@ -144,16 +144,14 @@ pub struct Units {
     /// `choose_opening`), a point on the ground; NaN when he has none. He
     /// looks wide only every few ticks and keeps what he found between.
     pub aim: Column<Vec2>,
-    /// Under the friction contact (sim/soldier/ `friction_contact`,
-    /// `steer`, `integrate`): the speed the contacts have put into him
-    /// that his feet have not yet taken back. Zero otherwise.
+    /// The speed the contacts have put into him that his feet have not yet
+    /// taken back (sim/soldier/ `steer`, `integrate`).
     pub imposed: Column<Vec2>,
-    /// Under the friction contact: he stood last tick (sim/soldier/steer.rs
-    /// `steer`): his own wish to move was under the speed of a step. On the
-    /// walk to his place with nothing else to do (`on_his_way`), once he has
-    /// set off, he stands again only after he has arrived there
-    /// (`still_stands`); walking to the fight, once the soldiers ahead have
-    /// stopped him. A standing soldier is braced against any body
+    /// He stood last tick (sim/soldier/steer.rs `steer`): his own wish to
+    /// move was under the speed of a step. On the walk to his place with
+    /// nothing else to do (`on_his_way`), once he has set off, he stands
+    /// again only after he has arrived there (`still_stands`); walking to
+    /// the fight, once the soldiers ahead have stopped him. A standing soldier is braced against any body
     /// (sim/soldier/body.rs `BRACE`), a walking one only against the other side
     /// (`BRACE_BASIC`).
     pub stood: Column<bool>,

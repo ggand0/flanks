@@ -113,10 +113,9 @@ pub fn twitch_of(flash: u8) -> (u8, f32) {
         (flash >> 4, f32::from(flash & 15) / f32::from(TWITCH_TICKS))
     }
 }
-/// Charge impact. A charge-flagged hit shoves its victim along
-/// the blow: displacement = KNOCKBACK * m_a/(m_a+m_v), applied straight
-/// to position (next tick's separation resolves the pile — same pipe as
-/// all overlap). Heavy into light ~0.55 m: the line visibly DENTS.
+/// Charge impact. A charge-flagged hit shoves its victim along the blow:
+/// he comes to rest KNOCKBACK * m_a/(m_a+m_v) metres on, from a shove on
+/// his speed (`apply`). Heavy into light ~0.55 m: the line visibly DENTS.
 const CHARGE_KNOCKBACK: f32 = 0.9;
 /// The farthest the apply pass moves a man after the job wrote his
 /// position (the charge shove above, at most): the job's list of men
@@ -354,8 +353,6 @@ pub struct ApplyContext<'a> {
     pub wall: &'a [u8],
     /// Regiments too tired for a charge bonus.
     pub fat_nocharge: &'a [bool],
-    pub bounds_min: Vec2,
-    pub bounds_max: Vec2,
     pub combat_scale: f32,
     pub tick_seed: u32,
     pub terrain: &'a Terrain,
@@ -835,11 +832,10 @@ impl Apply<'_, '_> {
         v_defending: bool,
     ) -> (f32, bool) {
         let Apply {
-            pos, vel, imposed, team, kind, group, hp, swing, swing_t, flash, death_t, groups, ctx, cstats, sounds, ..
+            vel, imposed, team, kind, group, hp, swing, swing_t, flash, death_t, groups, ctx, cstats, sounds, ..
         } = self;
         let (v, a, dir, front) = (blow.v, blow.a, blow.dir, blow.front);
-        let (bounds_min, bounds_max, combat_scale, terrain) =
-            (ctx.bounds_min, ctx.bounds_max, ctx.combat_scale, ctx.terrain);
+        let combat_scale = ctx.combat_scale;
         let pa = &TYPES[kind[a] as usize];
         let pv = &TYPES[kind[v] as usize];
         let dmg = BASE_DMG[pa.weapon as usize] * ev.jit * combat_scale;
@@ -874,34 +870,18 @@ impl Apply<'_, '_> {
                 let m_a = pa.mass;
                 let m_v = pv.mass;
                 let resist = if braced { WALL_KNOCKBACK_RESIST } else { 1.0 };
-                if crate::sim::soldier::friction_contact() {
-                    // Under the friction contact the blow is a shove on
-                    // his speed, and into what the contacts put into
-                    // it, so his feet and legs take it back over about
-                    // a third of a second, like any push, and the men
-                    // behind him catch him (sim/soldier/steer.rs
-                    // `held_total`, `shove_speed`). A shove on his
-                    // position in one tick would throw a reeling man
-                    // again at a second blow.
-                    let d = CHARGE_KNOCKBACK * (m_a / (m_a + m_v)) * resist;
-                    let push = -dir * crate::sim::soldier::shove_speed(d, ctx.dt);
-                    vel[v] += Vec3::new(push.x, 0.0, push.y);
-                    imposed[v] = (imposed[v] + push)
-                        .clamp_length_max(crate::sim::soldier::STEP_PACE);
-                } else {
-                    let shove = -dir * CHARGE_KNOCKBACK * (m_a / (m_a + m_v)) * resist;
-                    let mut nx = (pos[v].x + shove.x).clamp(bounds_min.x, bounds_max.x);
-                    let mut nz = (pos[v].z + shove.y).clamp(bounds_min.y, bounds_max.y);
-                    // Charges can't knock a man into the river or
-                    // through a terrace riser: the shove just dies.
-                    let hh = crate::unit_types::half_height(kind[v] as usize);
-                    let feet = pos[v].y - hh;
-                    if !terrain.body_free_on(nx, nz, feet, terrain.body_radius(), shove.x, shove.y) {
-                        nx = pos[v].x;
-                        nz = pos[v].z;
-                    }
-                    pos[v] = Vec3::new(nx, terrain.floor_at(nx, nz, feet) + hh, nz);
-                }
+                // The blow is a shove on his speed, and into what the
+                // contacts put into it, so his feet and legs take it back
+                // over about a third of a second, like any push, and the
+                // men behind him catch him (sim/soldier/steer.rs
+                // `held_total`, `shove_speed`). A shove on his position in
+                // one tick would throw a reeling man again at a second
+                // blow.
+                let d = CHARGE_KNOCKBACK * (m_a / (m_a + m_v)) * resist;
+                let push = -dir * crate::sim::soldier::shove_speed(d, ctx.dt);
+                vel[v] += Vec3::new(push.x, 0.0, push.y);
+                imposed[v] = (imposed[v] + push)
+                    .clamp_length_max(crate::sim::soldier::STEP_PACE);
             }
             // An impaled runner is STOPPED, not thrown — his
             // momentum went into the point; the stagger is the
@@ -963,8 +943,6 @@ mod tests {
         let ctx = ApplyContext {
             wall: &[0, 0],
             fat_nocharge: &[false, false],
-            bounds_min: terrain.min(),
-            bounds_max: terrain.max(),
             combat_scale: 1.0,
             tick_seed: 1,
             terrain: &terrain,

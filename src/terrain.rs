@@ -452,35 +452,17 @@ impl Terrain {
     /// blocked ground pass that.
     #[inline]
     pub fn body_free(&self, x: f32, z: f32, r: f32, dx: f32, dz: f32) -> bool {
-        self.free(Vec2::new(x, z), r, Vec2::new(dx, dz), None)
-    }
-
-    /// `body_free` for a man whose feet are at `feet`: the ground read on
-    /// the floor he stands on (`body_touch_on`), and his centre on his open
-    /// floor (`blocked_on`).
-    #[inline]
-    pub fn body_free_on(&self, x: f32, z: f32, feet: f32, r: f32, dx: f32, dz: f32) -> bool {
-        self.free(Vec2::new(x, z), r, Vec2::new(dx, dz), Some(feet))
-    }
-
-    /// `body_free` and `body_free_on`: the ground read at `feet`, or as the
-    /// mask holds it with none.
-    #[inline]
-    fn free(&self, c: Vec2, r: f32, heading: Vec2, feet: Option<f32>) -> bool {
-        let blocked = match feet {
-            Some(feet) => self.blocked_on(c.x, c.y, feet),
-            None => self.blocked_at(c.x, c.y),
-        };
-        if blocked {
+        if self.blocked_at(x, z) {
             return false;
         }
-        let dir = heading.normalize_or_zero();
+        let c = Vec2::new(x, z);
+        let dir = Vec2::new(dx, dz).normalize_or_zero();
         if r == 0.0 || dir == Vec2::ZERO {
             return true;
         }
-        match self.touch(c + dir * BODY_PROBE, r, feet) {
+        match self.touch(c + dir * BODY_PROBE, r, None) {
             None => true,
-            Some((deep, _)) => deep <= BODY_SKIN || self.touch(c, r, feet).is_some_and(|(here, _)| deep <= here + 0.1 * BODY_SKIN),
+            Some((deep, _)) => deep <= BODY_SKIN || self.touch(c, r, None).is_some_and(|(here, _)| deep <= here + 0.1 * BODY_SKIN),
         }
     }
 

@@ -149,10 +149,8 @@ pub(super) fn scan<const W: bool>(f: &Field, s: &mut Soldier, st: &mut Step, out
     let widths = widths();
     let pose_lv = pose_level(*s.pose);
     let my_level = width_level(*s.pose);
-    let friction = friction_contact();
-    let fall_on = fall();
-    let mut contact = Contact::new(f, s, st, my_level, pose_lv, friction, fall_on);
-    let mut crowd = Crowd::new::<W>(f, i, st, wish_dir, friction);
+    let mut contact = Contact::new(f, s, st, my_level, pose_lv);
+    let mut crowd = Crowd::new::<W>(f, i, st, wish_dir);
     let mut reach = Reach::new(params, *s.target);
     let mut spear = Spear::new(f, s, dying);
     let mut obstacles = Obstacles::new(f, s, st, wish_dir, widths[pose_lv].body, widths);
@@ -229,7 +227,7 @@ pub(super) fn scan<const W: bool>(f: &Field, s: &mut Soldier, st: &mut Step, out
     if recall_foe::<W>(f, s, st, i, reach.best_idx, reach.prev_target) {
         reach.prev_target = u32::MAX;
     }
-    ramp_stance(f, s, st, friction, fall_on, reach.best_idx);
+    ramp_stance(f, s, st, reach.best_idx);
     let mine = &widths[my_level];
     st.scan.brake = (mine.slow, mine.stop);
     draw_knife(f, s, st, reach.best_idx);
@@ -415,17 +413,15 @@ fn gather_candidates(
 }
 
 /// The contact between bodies (`scan`): every neighbour within the pair's
-/// spring rest pushes him away by their masses, every body that overlaps
-/// his sets him back by the overlap correction, by their masses or under
-/// the friction contact by how braced each man is, and the bodies he
-/// overlaps give the velocity and his share by weight of the shared speed.
-/// Under the friction contact the shared speed is taken body by body: what
-/// he gives up of the closing speed he shares with each overlapping body
-/// (`overlap`).
+/// spring rest pushes him away by their masses (read only for the side a
+/// jammed soldier tries, `try_a_side`), and every body that overlaps his
+/// sets him back by the overlap correction, by how braced each man is.
+/// The shared speed is taken body by body: what he gives up of the closing
+/// speed he shares with each overlapping body (`overlap`).
 struct Contact<'a> {
     pairs: &'a [PairWidth; WIDTH_LEVELS],
     masses: &'a [(f32, f32); crate::unit_types::NUM_KINDS],
-    braces: Option<&'a BraceRow>,
+    braces: &'a BraceRow,
     moving: &'a [bool],
     my_level: usize,
     my_share: f32,
@@ -433,12 +429,8 @@ struct Contact<'a> {
     my_brace_same: usize,
     my_brace_cross: usize,
     dying: bool,
-    fall_on: bool,
     push: Vec2,
     corr: Vec2,
-    overlap_vel: Vec2,
-    overlap_share: f32,
-    overlap: f32,
     share_on: bool,
     share_hit: f32,
     my_vel: Vec2,
@@ -455,42 +447,28 @@ impl<'a> Contact<'a> {
     /// His side of every pair: his width level, his share of his body, his
     /// wall stance and his brace levels.
     #[inline(always)]
-    fn new(
-        f: &Field<'a>,
-        s: &Soldier,
-        st: &mut Step,
-        my_level: usize,
-        pose_lv: usize,
-        friction: bool,
-        fall_on: bool,
-    ) -> Self {
+    fn new(f: &Field<'a>, s: &Soldier, st: &mut Step, my_level: usize, pose_lv: usize) -> Self {
         let Field { wall, moving, .. } = *f;
         let gi = st.gi;
         let dying = st.dying;
-        // Under the friction contact the setting apart weighs each man by how
-        // braced he is (`brace_pairs`): his own level from his pose and his
-        // stood bit at the tick's start, the ones the grid carries for him, and
-        // each neighbour's from the grid, so both men of a pair read the same
-        // two levels. The walking bracing counts only against the other side
+        // The setting apart weighs each man by how braced he is
+        // (`brace_pairs`): his own level from his pose and his stood bit at
+        // the tick's start, the ones the grid carries for him, and each
+        // neighbour's from the grid, so both men of a pair read the same two
+        // levels. The walking bracing counts only against the other side
         // (`brace_level`), so his level against a friend and against a foe are
         // kept apart.
         // A falling soldier's own share of his body, from his clock at the
         // tick's start as the grid carries it (his own column has already
         // counted down this tick, `begin`).
-        let my_share = if fall_on { fall_share(f.death_snap[s.i]) } else { 1.0 };
+        let my_share = fall_share(f.death_snap[s.i]);
         let my_stood = *s.stood;
-        let (my_brace_same, my_brace_cross) = if friction {
-            (
-                brace_level(pose_lv, my_stood, dying, fall_on, false, || moving[gi]),
-                brace_level(pose_lv, my_stood, dying, fall_on, true, || moving[gi]),
-            )
-        } else {
-            (0, 0)
-        };
+        let my_brace_same = brace_level(pose_lv, my_stood, false, || moving[gi]);
+        let my_brace_cross = brace_level(pose_lv, my_stood, true, || moving[gi]);
         Contact {
             pairs: &pair_widths()[my_level],
             masses: &mass_pairs()[st.my_kind],
-            braces: if friction { Some(&brace_pairs()[st.my_kind]) } else { None },
+            braces: &brace_pairs()[st.my_kind],
             moving,
             my_level,
             my_share,
@@ -498,13 +476,9 @@ impl<'a> Contact<'a> {
             my_brace_same,
             my_brace_cross,
             dying,
-            fall_on,
             push: Vec2::ZERO,
             corr: Vec2::ZERO,
-            overlap_vel: Vec2::ZERO,
-            overlap_share: 0.0,
-            overlap: 0.0,
-            share_on: friction && friction_share(),
+            share_on: friction_share(),
             share_hit: share_hit(),
             // His speed at the tick's start, the one the grid carries for
             // him, so both soldiers of a pair read the same two speeds.
@@ -532,10 +506,10 @@ impl<'a> Contact<'a> {
         // seams the intermix needs: a pressed front's gaps shrank to about
         // 1.05 m against 0.95 m bodies and symmetric fights collapsed to a
         // two-rank duel line. It must not come back.
-        // A pair with a falling soldier in it (`fall`) is as far apart as
+        // A pair with a falling soldier in it (`fall_share`) is as far apart as
         // what is left of his body: each man's body and rest by his share,
         // a wall pair's rest too. Two living soldiers read the table.
-        let falling = self.fall_on && (self.dying | n.o_dying);
+        let falling = self.dying | n.o_dying;
         let fallen;
         let (pair, wall_rest) = if falling {
             let o_share = fall_share(crate::spatial::meta_fall(o.meta));
@@ -561,8 +535,8 @@ impl<'a> Contact<'a> {
     }
 
     /// A neighbour whose body overlaps his, `len` from him, under the
-    /// pair's overlap distance `hard`: the correction and the overlap's
-    /// velocity and share.
+    /// pair's overlap distance `hard`: the correction and the shared
+    /// speed.
     #[inline(always)]
     fn overlap(&mut self, n: &Near, len: f32, inv_len: f32, hard: f32) {
         let o = n.o;
@@ -573,27 +547,17 @@ impl<'a> Contact<'a> {
         // here as well made packed crowds oscillate at the
         // acceleration cap, two solvers fighting over the same
         // overlap, every frame.
-        let back = (hard - len) * CORR_GAIN * mw;
-        // The friction contact sets him apart by the braced
-        // weights; what the contact speed reads below stays by
-        // the plain ones.
-        let set = match self.braces {
-            Some(braces) => {
-                // `moving` is read only for a walking foe
-                // (`brace_level`).
-                let o_brace = brace_level(
-                    crate::spatial::meta_pose(o.meta),
-                    (o.meta & crate::spatial::META_STOOD) != 0,
-                    n.o_dying,
-                    self.fall_on,
-                    cross,
-                    || self.moving[crate::spatial::meta_group(o.meta)],
-                );
-                let my_brace = if cross { self.my_brace_cross } else { self.my_brace_same };
-                braced_set(hard - len, braces[crate::spatial::meta_kind(o.meta)][my_brace][o_brace], mw)
-            }
-            None => back,
-        };
+        // He is set apart by the braced weights; the shared speed below
+        // goes by the plain ones. `moving` is read only for a walking foe
+        // (`brace_level`).
+        let o_brace = brace_level(
+            crate::spatial::meta_pose(o.meta),
+            (o.meta & crate::spatial::META_STOOD) != 0,
+            cross,
+            || self.moving[crate::spatial::meta_group(o.meta)],
+        );
+        let my_brace = if cross { self.my_brace_cross } else { self.my_brace_same };
+        let set = braced_set(hard - len, self.braces[crate::spatial::meta_kind(o.meta)][my_brace][o_brace], mw);
         self.corr += d * (set * inv_len);
         if let Some(tr) = self.tr.as_deref_mut() {
             // `d` points from the body to him: a body ahead of his facing
@@ -608,10 +572,7 @@ impl<'a> Contact<'a> {
                 tr.deep_behind = tr.deep_behind.max(hard - len);
             }
         }
-        self.overlap_vel += n.o_vel * back;
-        self.overlap_share += share * back;
-        self.overlap += back;
-        // The shared speed under the friction contact: the two close on
+        // The shared speed: the two close on
         // each other along the line between them. When they close faster
         // than `share_hit` they share all of it by weight, each giving
         // up his part away from the other, and nothing when slower. With
@@ -626,8 +587,7 @@ impl<'a> Contact<'a> {
         }
     }
 
-    /// The push and the correction, and the overlap's velocity and share as
-    /// means over the overlap.
+    /// The push, the correction and the shared speed.
     #[inline]
     fn hand_on(&mut self, st: &mut Step) {
         st.scan.push = self.push;
@@ -636,10 +596,6 @@ impl<'a> Contact<'a> {
             tr.corr_raw = self.corr;
             tr.brace = self.my_brace_same;
             st.tr = Some(tr);
-        }
-        if self.overlap > 0.0 {
-            st.scan.overlap_vel = self.overlap_vel / self.overlap;
-            st.scan.overlap_share = self.overlap_share / self.overlap;
         }
         // The mean over the bodies whose closing speed he shares this
         // tick (`overlap`), so the count of bodies does not multiply it.
@@ -670,14 +626,13 @@ struct Crowd {
 
 impl Crowd {
     #[inline]
-    fn new<const W: bool>(f: &Field, i: usize, st: &Step, wish_dir: Vec2, friction: bool) -> Self {
-        // The still men ahead are read only for the friction contact's brake,
-        // and only by a man who wishes to go somewhere.
+    fn new<const W: bool>(f: &Field, i: usize, st: &Step, wish_dir: Vec2) -> Self {
+        // The still men ahead are read only for the still brake, and only
+        // by a man who wishes to go somewhere.
         let still_on = still_brake() && st.desired.length_squared() >= 1e-12;
-        // The sides pressed against him, for the crowd walk under the
-        // friction contact: only a soldier who wishes to go somewhere has sides
-        // about his wish.
-        let sides_on = friction && st.desired.length_squared() >= 1e-12;
+        // The sides pressed against him, for the crowd walk: only a soldier
+        // who wishes to go somewhere has sides about his wish.
+        let sides_on = st.desired.length_squared() >= 1e-12;
         Crowd {
             wish_dir,
             still_on,
@@ -1152,14 +1107,13 @@ fn recall_foe<const W: bool>(f: &Field, s: &mut Soldier, st: &mut Step, i: usize
 /// His stance for the next tick, a step of the ramp toward ready or back
 /// at ease.
 #[inline]
-fn ramp_stance(f: &Field, s: &mut Soldier, st: &Step, friction: bool, fall_on: bool, best_idx: u32) {
+fn ramp_stance(f: &Field, s: &mut Soldier, st: &Step, best_idx: u32) {
     // His stance for the next tick, as he is drawn: into the ready stance
     // while his regiment fights, while it stands ready and he stands (the
-    // pose pass's guard, below the speed of his steps; under the friction
-    // contact a push does not count, only his own wish to walk, `stands`),
-    // or with an enemy in his reach; else back at ease, walking or
-    // running. A step of the ramp a tick. Under the friction contact a
-    // soldier on the walk to his place with nothing else to do who was a
+    // pose pass's guard, below the speed of his steps; a push does not
+    // count, only his own wish to walk, `stands`), or with an enemy in his
+    // reach; else back at ease, walking or running. A step of the ramp a
+    // tick. A soldier on the walk to his place with nothing else to do who was a
     // walker last tick (`steer` keeps it in `stood` until he arrives,
     // `still_stands`) is on his way and stays at ease, whatever his wish
     // this tick. In a fighting regiment (STANCE_FIGHT) every soldier is
@@ -1168,13 +1122,11 @@ fn ramp_stance(f: &Field, s: &mut Soldier, st: &Step, friction: bool, fall_on: b
     // the other side.
     let ready = match f.stance[st.gi] {
         STANCE_FIGHT => true,
-        STANCE_READY => {
-            stands(friction, s.vel.xz(), st.desired) && !(friction && !*s.stood && on_his_way(s, st))
-        }
+        STANCE_READY => stands(st.desired) && (*s.stood || !on_his_way(s, st)),
         _ => false,
     };
-    // A falling soldier keeps the stance he was struck in (`fall`).
-    if !(st.dying && fall_on) {
+    // A falling soldier keeps the stance he was struck in (`fall_share`).
+    if !st.dying {
         let stance_ramp = *s.pose & POSE_STANCE;
         let stance_ramp = if ready || best_idx != u32::MAX {
             (stance_ramp + 1).min(POSE_READY)

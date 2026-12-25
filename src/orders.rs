@@ -579,15 +579,13 @@ impl GroupData {
 /// target lays its front rank on the enemy's outline where the line to the
 /// target crosses it (`Groups::front_on_outline`), so it stands behind the
 /// friend instead of walking into the friend's ranks toward the target's
-/// centre. On by default under the friction contact and off without it
-/// (sim/soldier/body.rs `friction_contact`); FL_ATTACK_FRONT=3 turns it on and
-/// any other value turns it off under either contact. Off, every attacker
-/// goes for the target's centre.
+/// centre. On by default; FL_ATTACK_FRONT set to anything but 3 turns it
+/// off, and every attacker then goes for the target's centre.
 pub(crate) fn attack_front() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| match std::env::var("FL_ATTACK_FRONT") {
         Ok(v) => v == "3",
-        Err(_) => crate::sim::soldier::friction_contact(),
+        Err(_) => true,
     })
 }
 

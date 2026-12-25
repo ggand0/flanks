@@ -10,14 +10,6 @@ use super::*;
 /// comrade "in his way" when he does not keep his elbow room
 /// (`elbow_room`, `look_around`).
 const JOIN_ROOM: f32 = 0.3;
-/// Under the friction contact the soldiers of a regiment under an Attack
-/// order do not step backward to their places (`hold_the_frame`), so a
-/// regiment that ran in behind a friend stays piled up. A soldier who
-/// follows the route round a wall or a block walks it whichever way it
-/// goes.
-fn pile_stays() -> bool {
-    friction_contact()
-}
 /// A man does not re-read the comrades around him 30 times a second.
 /// He looks at the comrades beside him and in his way every LOOK_TICKS
 /// (about a quarter second, a human reaction time), in his own rhythm,
@@ -365,11 +357,8 @@ fn wide_look<const W: bool>(f: &Field, s: &mut Soldier, st: &Step, p: Vec2, wd: 
     *v = (*v & !STUCK_WIDE_DEPTH) | ((w_fit == 1) as u16 * STUCK_WIDE_DEPTH);
 }
 
-/// The depth bodies already give in a press (contact.rs CROWD_DEPTH): an
-/// opening this much narrower than his body still fits him.
-const JOIN_OPEN_GIVE: f32 = 0.1;
-/// His elbow room (`open_roomy`): an opening fits him only this much wider
-/// than his body.
+/// His elbow room: an opening fits him only this much wider than his
+/// body.
 pub(super) const JOIN_OPEN_ELBOW: f32 = 0.3;
 
 /// Under the arm's length rule a place fits a soldier when the bodies
@@ -388,13 +377,12 @@ fn room_fit(st: &Step) -> Option<f32> {
 }
 
 /// The opening among the bodies just ahead of him along `wd` (both teams,
-/// within OPEN_SEE, on his level; a comrade walking away along his way is
-/// none) that fits his width less JOIN_OPEN_GIVE (`join_open`): the point
-/// he aims at in the world, None when nothing fits. With `open_side` he
-/// reads the bodies out to QUERY_RADIUS, takes the nearest rank of them as
-/// the row and counts the open ground beside it too, and an aim another
-/// body stands on is none; with `open_roomy` the opening must fit his width
-/// and JOIN_OPEN_ELBOW. Under the arm's length rule (`room_fit`) the
+/// within QUERY_RADIUS, on his level; a comrade walking away along his way
+/// is none) that fits his width and JOIN_OPEN_ELBOW (`join_open`): the
+/// point he aims at in the world, None when nothing fits. He takes the
+/// nearest rank of the bodies as the row and counts the open ground beside
+/// it as room too, not only the air between two of them, and an aim
+/// another body stands on is none. Under the arm's length rule (`room_fit`) the
 /// opening fits a walker to the fight when the bodies beside his aim would
 /// stand no nearer to him than the room he has now less half ROOM_GIVE,
 /// and a body that near to his aim has taken it.
@@ -409,8 +397,7 @@ pub(super) fn opening_ahead(f: &Field, i: usize, st: &Step, wd: Vec2, body: f32)
     let levels = Levels::new(f, i);
     let mut row = Row::default();
     let mut row_at = f32::INFINITY;
-    let side = open_side();
-    let see = if side { QUERY_RADIUS } else { OPEN_SEE };
+    let see = QUERY_RADIUS;
     let mut kept = [(0.0f32, 0.0f32, 0.0f32); 24];
     let mut n_kept = 0usize;
     f.grid.for_each_candidate_vel(p, QUERY_RADIUS, |o, ov| {
@@ -430,22 +417,16 @@ pub(super) fn opening_ahead(f: &Field, i: usize, st: &Step, wd: Vec2, body: f32)
         }
         let lat = wd.x * to.y - wd.y * to.x;
         let half = 0.5 * widths[crate::spatial::meta_pose(o.meta)].body;
-        if side {
-            if n_kept < kept.len() {
-                kept[n_kept] = (lat, half, along);
-                n_kept += 1;
-            }
-        } else {
-            row.add(lat, half, along);
+        if n_kept < kept.len() {
+            kept[n_kept] = (lat, half, along);
+            n_kept += 1;
         }
         row_at = row_at.min(along);
     });
     // The nearest rank: the bodies within 0.6 m along of the nearest one.
-    if side {
-        for &(lat, half, along) in &kept[..n_kept] {
-            if along - row_at <= 0.6 {
-                row.add(lat, half, along);
-            }
+    for &(lat, half, along) in &kept[..n_kept] {
+        if along - row_at <= 0.6 {
+            row.add(lat, half, along);
         }
     }
     if row.n_left == 0 && row.n_right == 0 {
@@ -454,21 +435,14 @@ pub(super) fn opening_ahead(f: &Field, i: usize, st: &Step, wd: Vec2, body: f32)
     let perp = Vec2::new(-wd.y, wd.x);
     let coin = side_pref(i, 0).1;
     let free = |lat: f32, along: f32| way_free(f.terrain, p, wd * along + perp * lat);
-    let fit_w = if let Some(r) = room_fit(st) {
-        2.0 * r - body
-    } else if open_roomy() {
-        body + JOIN_OPEN_ELBOW
-    } else {
-        body - JOIN_OPEN_GIVE
-    };
-    let (aim_lat, aim_along, fit, _) = openings(&row, row_at, see, fit_w, f32::INFINITY, side, 0.0, coin, free);
+    let fit_w = if let Some(r) = room_fit(st) { 2.0 * r - body } else { body + JOIN_OPEN_ELBOW };
+    let (aim_lat, aim_along, fit, _) = openings(&row, row_at, see, fit_w, f32::INFINITY, true, 0.0, coin, free);
     let aim = p + wd * aim_along.max(OPEN_MIN_AHEAD) + perp * aim_lat;
-    (fit == 2 && !(side && aim_taken(f, i, aim, body, room_fit(st)))).then_some(aim)
+    (fit == 2 && !aim_taken(f, i, aim, body, room_fit(st))).then_some(aim)
 }
 
 /// Whether another living body on his level stands on `aim`, within his
-/// and its half bodies less JOIN_OPEN_GIVE, or with `open_roomy` within
-/// them and half his elbow room. Under the arm's length rule `room` is
+/// and its half bodies and half his elbow room. Under the arm's length rule `room` is
 /// `room_fit` and a body nearer than that to the aim has taken it.
 fn aim_taken(f: &Field, i: usize, aim: Vec2, body: f32, room: Option<f32>) -> bool {
     let widths = widths();
@@ -479,13 +453,7 @@ fn aim_taken(f: &Field, i: usize, aim: Vec2, body: f32, room: Option<f32>) -> bo
             return;
         }
         let o_body = widths[crate::spatial::meta_pose(o.meta)].body;
-        let r = if let Some(r) = room {
-            r
-        } else if open_roomy() {
-            0.5 * (body + o_body) + 0.5 * JOIN_OPEN_ELBOW
-        } else {
-            0.5 * (body + o_body) - JOIN_OPEN_GIVE
-        };
+        let r = room.unwrap_or(0.5 * (body + o_body) + 0.5 * JOIN_OPEN_ELBOW);
         taken = o.xz().distance_squared(aim) < r * r;
     });
     taken
@@ -530,8 +498,8 @@ pub(super) fn look_around<const W: bool>(f: &Field, s: &mut Soldier, st: &mut St
         Vec2::ZERO
     };
     // A held regiment's soldier in his rank with its melee on looks
-    // straight ahead (`hold_join`).
-    let memo_dir = if hold_join() && memo_dir == Vec2::ZERO && in_melee && !committed {
+    // straight ahead.
+    let memo_dir = if memo_dir == Vec2::ZERO && in_melee && !committed {
         f.form_face[gi]
     } else {
         memo_dir
@@ -1128,8 +1096,8 @@ pub(super) fn try_a_side(f: &Field, s: &mut Soldier, st: &mut Step) {
         && want > 0.5;
     if !going {
         *s.stuck = 0;
-        // A falling soldier keeps the turn of his shoulders (`fall`).
-        if !(st.dying && fall()) {
+        // A falling soldier keeps the turn of his shoulders (`fall_share`).
+        if !st.dying {
             turn_shoulders(s);
         }
         return;
@@ -1247,13 +1215,13 @@ pub(super) fn hold_the_frame(f: &Field, st: &mut Step) {
     // reopen its ranks the moment it made contact. A regiment struck from
     // behind has its fight at its back, so it keeps stepping back to hold its
     // ground.
-    // Under the friction contact the same holds for a regiment under an
-    // Attack order that has not reached its fight yet: its soldiers who
-    // ran in and piled up behind a friend stay where they are, they do not
-    // walk backward to their places and open the pile again (`pile_stays`).
+    // The same holds for a regiment under an Attack order that has not
+    // reached its fight yet: its soldiers who ran in and piled up behind a
+    // friend stay where they are, they do not walk backward to their places
+    // and open the pile again.
     // A man walking the route round blocked ground (`Walk::rounding`) is
     // not going to his place: it is the way, not a step back to dress.
-    let attacking = pile_stays() && orders[gi].is_some() && !moving[gi] && !st.walk.rounding;
+    let attacking = orders[gi].is_some() && !moving[gi] && !st.walk.rounding;
     if (contact[gi] || attacking) && !routed && form_face[gi] != Vec2::ZERO {
         let back = desired.dot(form_face[gi]);
         if back < 0.0 {

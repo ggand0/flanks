@@ -35,23 +35,6 @@ fn arrive_share(dist: f32, arrive: f32, through: bool, charge_run: bool) -> f32 
     if through || charge_run { 1.0 } else { (dist / arrive).min(1.0) }
 }
 
-/// Under the friction contact a soldier of a regiment in its charge does
-/// not slow for his place: his regiment's places lie at the enemy's
-/// outline, often inside a friend that fights there, and he would slow to
-/// a walk short of that friend's back while the charge cry plays.
-fn charge_runs_home() -> bool {
-    friction_contact()
-}
-/// Under the friction contact a soldier of a regiment in its charge keeps
-/// his whole wish to run in: the soldiers ahead of him do not fade it
-/// (`yield_to_crowd`), so the regiment does not halt as one when its first
-/// soldiers touch a standing friend. The still men ahead still slow his
-/// body as they slow anyone's (`body_jam`, `steer`): he runs until he
-/// reaches them and then presses on them, so two charging regiments do not
-/// run through each other's ranks.
-fn charge_runs_in() -> bool {
-    friction_contact()
-}
 /// How close to his slot a parked man stands without stepping (metres):
 /// rigid slots sit exactly at the separation rest distance, so a dressed
 /// rank is force-free and can afford a tight tolerance; with 1.5 the
@@ -179,8 +162,11 @@ pub(super) fn drive<const W: bool>(f: &Field, s: &mut Soldier, st: &mut Step, as
             };
             // Running in from his regiment's charge (`keep_running_in`, as
             // `steer` gives the charge pace; dying and routed men never come
-            // here).
-            let charge_run = charge_runs_home() && st.runs_in;
+            // here), he does not slow for his place: his regiment's places
+            // lie at the enemy's outline, often inside a friend that fights
+            // there, and he would slow to a walk short of that friend's back
+            // while the charge cry plays.
+            let charge_run = st.runs_in;
             let mut desired_speed = speed[i]
                 * slope_mult
                 * terrain.wade_mult(p.x, p.y)
@@ -277,17 +263,17 @@ fn run_on_ahead(to_goal: Vec2, to_place: Vec2, face: Vec2, running_on: bool) -> 
 #[inline]
 pub(super) fn running_in(f: &Field, gi: usize, kept: bool, dying: bool, routed: bool) -> (bool, bool) {
     let flag = f.charging[gi] && !f.fat_nocharge[gi];
-    let kept = kept && run_in_on();
     (flag || kept, !flag && kept && !dying && !routed)
 }
 
-/// His run in, kept from tick to tick (`run_in_on`): set while his
-/// regiment's charge flag is on, and kept after it drops until he is
-/// stopped, he is at his place (STEP_STOP), he is out of his rank, or he
-/// falls or breaks. He is stopped when an enemy is in his reach this tick,
-/// or when his own speed at the tick's start is under a step's pace
-/// (STEP_PACE) with a body pressed into him on the side ahead of his wish
-/// (`press4`, filled under the friction contact only). Out of his rank he
+/// His run in, kept from tick to tick: once his regiment charges, each
+/// soldier keeps running in until he himself is stopped, even after the
+/// regiment's crash has ended. It is set while his regiment's charge flag
+/// is on, and kept after it drops until he is stopped, he is at his place
+/// (STEP_STOP), he is out of his rank, or he falls or breaks. He is stopped
+/// when an enemy is in his reach this tick, or when his own speed at the
+/// tick's start is under a step's pace (STEP_PACE) with a body pressed
+/// into him on the side ahead of his wish (`press4`). Out of his rank he
 /// walks to the fight (`decide_to_join`, which lets a running soldier go
 /// only once he is stopped), so he does not run in. Read after the scan,
 /// before the brake.
@@ -297,8 +283,7 @@ pub(super) fn keep_running_in(f: &Field, s: &mut Soldier, st: &mut Step) {
     let stopped = st.foe.best_idx != u32::MAX
         || (s.vel.xz().length_squared() < STEP_PACE * STEP_PACE && st.scan.press4[0] > 0.0);
     let arrived = st.walk.place_dist <= STEP_STOP;
-    let kept = run_in_on()
-        && (flag || *s.run_in)
+    let kept = (flag || *s.run_in)
         && !stopped
         && !arrived
         && !st.fight.committed
@@ -1080,10 +1065,6 @@ pub(super) fn yield_to_crowd(st: &mut Step) {
     let mut push = st.scan.push;
     let mut desired = st.desired;
     let corr_len2 = corr.length_squared();
-    if corr_len2 > 1e-12 {
-        st.scan.overlap_dir = corr / corr_len2.sqrt();
-        st.scan.overlap_depth = corr_len2.sqrt() / CORR_GAIN;
-    }
     // Every correction is applied, the sub-centimetre ones too: a threshold
     // turns a steady lean into jumps of a centimetre.
     if corr_len2 > CORR_MAX * CORR_MAX {
@@ -1098,21 +1079,22 @@ pub(super) fn yield_to_crowd(st: &mut Step) {
     // response below.
     let (slow, stop) = st.scan.brake;
     let jam = if still_brake() {
-        // The friction contact's brake: the still men ahead of him against
-        // a band half as wide, for that smaller count.
+        // The still brake: the still men ahead of him against a band half
+        // as wide, for that smaller count.
         let (slow, stop) = (0.5 * slow, 0.5 * stop);
         ((st.scan.crowd_still - slow) / (stop - slow)).clamp(0.0, 1.0)
     } else {
         ((crowd - slow) / (stop - slow)).clamp(0.0, 1.0)
     };
-    // A soldier of a regiment in its charge keeps his whole wish to run in
-    // (`charge_runs_in`): the soldiers ahead of him do not fade it. Else the
-    // first soldiers to reach a standing friend stand, the rank behind them
-    // stands for them, and the whole regiment halts within a second of the
-    // first touch. His body is still slowed by the still men ahead as
-    // anyone's is (`body_jam`).
+    // A soldier of a regiment in its charge keeps his whole wish to run in:
+    // the soldiers ahead of him do not fade it. Else the first soldiers to
+    // reach a standing friend stand, the rank behind them stands for them,
+    // and the whole regiment halts within a second of the first touch. His
+    // body is slowed by the still men ahead as anyone's is (`body_jam`,
+    // `steer`): he runs until he reaches them and then presses on them, so
+    // two charging regiments do not run through each other's ranks.
     let pressed = jam;
-    let runs_in = charge_runs_in() && st.runs_in && !st.dying && !st.routed;
+    let runs_in = st.runs_in && !st.dying && !st.routed;
     let jam = if runs_in { 0.0 } else { jam };
     st.walk.wish = desired;
     st.walk.fade = desired * jam;
