@@ -126,7 +126,7 @@ pub(super) const CHARGE_SPEED_FRAC: f32 = 0.6;
 /// notices a comrade of his regiment going to the fight within 6 m. An
 /// archer of a regiment on the wall with his bow in hand does neither.
 #[inline(always)]
-pub(super) fn acquire(f: &Field, s: &mut Soldier, st: &mut Step) {
+pub(super) fn acquire<const W: bool>(f: &Field, s: &mut Soldier, st: &mut Step) {
     let Field { grid, press, engaged, focus, tick_seed, paths, wall_archers, .. } = *f;
     let i = s.i;
     let p = st.p;
@@ -223,12 +223,16 @@ pub(super) fn acquire(f: &Field, s: &mut Soldier, st: &mut Step) {
         }
         // Further than the neighbor scan, within JOIN_SEE_R: a comrade of his
         // own regiment running to the fight, toward it in the melee; with no
-        // melee, out of his rank and moving faster than GOING_SPEED.
+        // melee, out of his rank and moving faster than GOING_SPEED. On a
+        // map with the wall, a comrade on his own level (`Levels`): one on
+        // the walk above him or in the hall below runs to no fight of his.
         let in_melee = st.fight.in_melee;
+        let levels = Levels::walled::<W>(f, i);
         if watch_go
             && grid.any_candidate_vel(p, look.min(JOIN_SEE_R), |o, ov| {
                 o.idx as usize != i
                     && crate::spatial::meta_group(o.meta) == gi
+                    && !(W && levels.apart(f, o.idx))
                     && (p - o.xz()).length_squared() < JOIN_SEE_R * JOIN_SEE_R
                     && if in_melee {
                         ov.dot(memo_dir) > GOING_SPEED

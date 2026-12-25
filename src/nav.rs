@@ -994,8 +994,16 @@ impl NavGrid {
     /// wall maps.
     #[inline]
     fn fine_height(&self, fine: &crate::town_layout::FineGround, p: Vec2) -> f32 {
+        self.drawn_ground(p).map_or(0.0, |h| h + fine.raise(p.x, p.y).unwrap_or(0.0))
+    }
+
+    /// The drawn ground's height at `p` on a map with the wall (bilinear,
+    /// as `Terrain::ground_at`): the ground the wall's pieces stand on.
+    /// None on the other maps.
+    #[inline]
+    pub fn drawn_ground(&self, p: Vec2) -> Option<f32> {
         if self.ground.is_empty() {
-            return 0.0;
+            return None;
         }
         let g = (p - self.origin) / CELL;
         let gx = g.x.clamp(0.0, (self.nx - 2) as f32);
@@ -1005,7 +1013,7 @@ impl NavGrid {
         let h = |x: usize, z: usize| self.ground[z * self.nx + x];
         let a = h(x0, z0) + (h(x0 + 1, z0) - h(x0, z0)) * fx;
         let b = h(x0, z0 + 1) + (h(x0 + 1, z0 + 1) - h(x0, z0 + 1)) * fx;
-        a + (b - a) * fz + fine.raise(p.x, p.y).unwrap_or(0.0)
+        Some(a + (b - a) * fz)
     }
 
     /// The clearance at `p` (m), zero off the field.
@@ -1037,7 +1045,7 @@ impl NavGrid {
     /// is carried over the rest of the fine ground too (the walk, a
     /// stair's flight, the ground beside them), so the floor he enters a
     /// drum on, or comes off one onto, is the one his feet reach. Elsewhere
-    /// as `walk_line`.
+    /// as `walk_line`, and like it only as far as he looks (`SIGHT`).
     pub fn walk_line_on(&self, a: Vec2, feet: f32, b: Vec2, floor_b: Option<f32>) -> bool {
         self.walk_line_floors(a, b, Some((feet, floor_b)), SIGHT)
     }
@@ -1061,6 +1069,21 @@ impl NavGrid {
     pub fn walk_line_whole_end(&self, a: Vec2, feet: f32, b: Vec2) -> Option<f32> {
         let floor = self.towers().iter().find(|t| t.holds(b)).map(|t| t.walk);
         self.walk_line_end(a, b, Some((feet, floor)), f32::INFINITY)
+    }
+
+    /// `walk_line_on` over the whole line to `b`, however far, for a `b`
+    /// that is a place somebody stands at and no point of a route: in a
+    /// drum the line may end on any of its floors, and with `floor_b`
+    /// given it must end within a step of that one.
+    pub fn walk_line_whole_floors(&self, a: Vec2, feet: f32, b: Vec2, floor_b: Option<f32>) -> bool {
+        self.walk_line_floors(a, b, Some((feet, floor_b)), f32::INFINITY)
+    }
+
+    /// `walk_line_whole_floors` with no floor asked of `b`, giving the
+    /// height of the ground his feet stand on there (as
+    /// `walk_line_whole_end`).
+    pub fn walk_line_whole_floor(&self, a: Vec2, feet: f32, b: Vec2) -> Option<f32> {
+        self.walk_line_end(a, b, Some((feet, None)), f32::INFINITY)
     }
 
     fn walk_line_floors(&self, a: Vec2, b: Vec2, floors: Option<(f32, Option<f32>)>, reach: f32) -> bool {

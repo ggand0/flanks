@@ -226,7 +226,9 @@ pub(super) fn scan<const W: bool>(f: &Field, s: &mut Soldier, st: &mut Step, out
     }
     spear.impale(f, i, out);
     mark_foe_in_reach(s, dying, reach.best_idx);
-    recall_foe::<W>(f, s, st, i, reach.best_idx, reach.prev_target);
+    if recall_foe::<W>(f, s, st, i, reach.best_idx, reach.prev_target) {
+        reach.prev_target = u32::MAX;
+    }
     ramp_stance(f, s, st, friction, fall_on, reach.best_idx);
     let mine = &widths[my_level];
     st.scan.brake = (mine.slow, mine.stop);
@@ -319,6 +321,13 @@ impl Levels {
         let on = f.terrain.kind.has_blocked_ground();
         let hh = if on { crate::unit_types::half_height(f.kind[i] as usize) } else { 0.0 };
         Levels { on, y: f.pos_prev[i].y, hh }
+    }
+
+    /// `new` on a map with the wall (`W`), where a look that reads no
+    /// level elsewhere reads it; on any other map nobody is apart.
+    #[inline(always)]
+    pub(super) fn walled<const W: bool>(f: &Field, i: usize) -> Self {
+        if W { Self::new(f, i) } else { Levels { on: false, y: 0.0, hh: 0.0 } }
     }
 
     /// Whether man `o` stands on another level from this one.
@@ -1096,12 +1105,14 @@ fn mark_foe_in_reach(s: &mut Soldier, dying: bool, best_idx: u32) {
 
 /// The enemy he remembers (`remembered_foe`), read when he has nobody in
 /// reach or is a formed man of a fighting regiment. One who stands on
-/// another floor of a drum tower than his own, with no way on the floors
-/// between them that he could walk to him straight (fight.rs `acquire`'s
-/// look), he forgets: he neither goes to him nor stands facing him through
-/// the floor.
+/// another level than his own (`Levels`: on the wall's walk above him, at
+/// its foot below, on another floor of a drum tower), with no way between
+/// them that he could walk to him straight (fight.rs `acquire`'s look,
+/// over the whole line), he forgets: he neither goes to him nor stands
+/// facing him through the stone. Returns whether he forgot him; the tick
+/// then reads nobody as remembered.
 #[inline]
-fn recall_foe<const W: bool>(f: &Field, s: &mut Soldier, st: &mut Step, i: usize, best_idx: u32, prev_target: u32) {
+fn recall_foe<const W: bool>(f: &Field, s: &mut Soldier, st: &mut Step, i: usize, best_idx: u32, prev_target: u32) -> bool {
     // The enemy he remembers, if still in sight: he tracks him while he has
     // no enemy in reach, and seeing him is what makes a man still in
     // formation react. A man fighting someone in reach out of formation needs
@@ -1112,24 +1123,21 @@ fn recall_foe<const W: bool>(f: &Field, s: &mut Soldier, st: &mut Step, i: usize
     // rather than in `look_around` so that his stance below knows whether
     // he is on his way to his place (`on_his_way`).
     let memo = prev_target as usize;
-    if W
+    let forgot = W
         && memo < f.pos_prev.len()
         && f.team[memo] != f.team[i]
         && Levels::new(f, i).apart(f, prev_target)
-        && let Some(nav) = f.paths.nav
-    {
-        let q = f.pos_prev[memo];
-        let in_drum = |x: Vec2| nav.towers().iter().any(|t| t.holds(x));
-        if in_drum(st.p) || in_drum(q.xz()) {
+        && f.paths.nav.is_some_and(|nav| {
+            let q = f.pos_prev[memo];
             let feet = f.pos_prev[i].y - crate::unit_types::half_height(f.kind[i] as usize);
             let o_feet = q.y - crate::unit_types::half_height(f.kind[memo] as usize);
-            if !nav.walk_line_on(st.p, feet, q.xz(), Some(o_feet)) {
-                *s.target = u32::MAX;
-            }
-        }
+            !nav.walk_line_whole_floors(st.p, feet, q.xz(), Some(o_feet))
+        });
+    if forgot {
+        *s.target = u32::MAX;
     }
-    let (memo_d2, memo_valid) = if (best_idx == u32::MAX && !st.dying && !st.routed)
-        || (st.fight.in_melee && !st.fight.committed)
+    let (memo_d2, memo_valid) = if !forgot
+        && ((best_idx == u32::MAX && !st.dying && !st.routed) || (st.fight.in_melee && !st.fight.committed))
     {
         remembered_foe(f, i, st.p, st.gi, memo)
     } else {
@@ -1138,6 +1146,7 @@ fn recall_foe<const W: bool>(f: &Field, s: &mut Soldier, st: &mut Step, i: usize
     st.foe.memo_valid = memo_valid;
     st.foe.memo_d2 = memo_d2;
     st.foe.best_idx = best_idx;
+    forgot
 }
 
 /// His stance for the next tick, a step of the ramp toward ready or back
@@ -1238,6 +1247,42 @@ mod tests {
         assert!(between[0] > 0.4 && between[0] < 0.7);
         assert_eq!(between[1], 0.0);
         assert!((between[2] + between[3] - between[0]).abs() < 1e-6);
+    }
+
+    /// A soldier on the plain 2 m out from the curtain wall who remembers
+    /// an enemy standing `up` metres above the ground, 6 m from him toward
+    /// the wall (`toward` 1) or away from it (-1), with nobody in his
+    /// reach: whether he forgot him, his target after, and whether he
+    /// counts as remembered this tick.
+    fn recalls(up: f32, toward: f32) -> (bool, u32, bool) {
+        use super::super::bed::{Bed, Man, Row};
+        use crate::town_layout::{WALL_HALF, WALL_Z};
+        let terrain = crate::terrain::build_terrain(crate::terrain::MapKind::WallDebug);
+        let at = Vec2::new(-110.0, WALL_Z + WALL_HALF + 2.0);
+        let foe = at - Vec2::Y * 6.0 * toward;
+        let man = |team: u8, p: Vec2, up: f32| Man {
+            team,
+            kind: crate::unit_types::KIND_LIGHT,
+            group: team as u32,
+            feet: Vec3::new(p.x, terrain.ground_at(p.x, p.y) + up, p.y),
+        };
+        let mut bed = Bed::new(crate::terrain::MapKind::WallDebug, 2, &[man(0, at, 0.0), man(1, foe, up)]);
+        bed.units.target[0] = 1;
+        let mut row = Row::of(&bed, 0);
+        let f = bed.field();
+        let mut s = row.soldier();
+        let mut st = super::super::begin(&f, &mut s);
+        let forgot = recall_foe::<true>(&f, &mut s, &mut st, 0, u32::MAX, 1);
+        (forgot, row.target, st.foe.memo_valid)
+    }
+
+    /// A soldier at the foot of the curtain wall forgets the enemy he
+    /// remembers on the walk above him the same tick: he has no target and
+    /// remembers nobody. An enemy on the plain beside him he keeps.
+    #[test]
+    fn he_forgets_an_enemy_on_the_walk_above_him() {
+        assert_eq!(recalls(crate::town_layout::WALK, 1.0), (true, u32::MAX, false));
+        assert_eq!(recalls(0.0, -1.0), (false, 1, true));
     }
 
     /// A man ahead who stood or came at the reader counts in full, one who

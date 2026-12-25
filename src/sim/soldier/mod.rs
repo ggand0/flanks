@@ -555,10 +555,10 @@ fn tick_impl<const W: bool>(f: &Field, rows: Rows, out: &mut ChunkOut) {
         drive::<W>(f, &mut s, &mut st, out.asks);
         scan::<W>(f, &mut s, &mut st, out, &mut lists);
         keep_running_in(f, &mut s, &mut st);
-        look_around(f, &mut s, &mut st);
-        choose_opening(f, &mut s, &mut st);
+        look_around::<W>(f, &mut s, &mut st);
+        choose_opening::<W>(f, &mut s, &mut st);
         hold_the_frame(f, &mut st);
-        acquire(f, &mut s, &mut st);
+        acquire::<W>(f, &mut s, &mut st);
         decide_to_join(f, &mut s, &mut st);
         swing::<W>(f, &mut s, &mut st, out);
         yield_to_crowd(&mut st);

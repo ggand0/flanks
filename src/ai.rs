@@ -167,7 +167,9 @@ fn ai_think(
 /// `FL_AT_EASE=1`): once a second, an idle regiment of either team
 /// (no order, not engaged, not in hold mode) attacks the nearest unbroken
 /// enemy regiment it has a clear way to (no living friendly regiment's
-/// centre between them, `Groups::front_on_outline`), if that one's centre
+/// centre between them, `Groups::front_on_outline`, and a straight walk
+/// to it on the map's grid, `frontline::meets`: none on the wall's walk
+/// above it or behind a wall), if that one's centre
 /// is within AT_EASE_R of its own, and stands down when a target it took
 /// this way breaks or dies instead of pursuing it across the map. It runs
 /// with the enemy AI on or off. Its orders are
@@ -178,6 +180,7 @@ fn auto_engage(
     clock: Res<BattleClock>,
     config: Res<crate::game_state::BattleConfig>,
     mut groups: ResMut<Groups>,
+    routes: Option<Res<crate::sim::route::Routes>>,
     mut next: Local<PerBattle<f32>>,
 ) {
     if config.scripts_active() || !config.at_ease_attack {
@@ -195,6 +198,7 @@ fn auto_engage(
         .iter()
         .map(|g| (g.team, g.count, g.centroid, g.state.is_broken()))
         .collect();
+    let nav = routes.as_deref().and_then(|r| r.grid());
     for g in 0..groups.list.len() {
         let gd = &groups.list[g];
         if gd.count == 0 || gd.state.is_broken() || gd.hold {
@@ -227,12 +231,15 @@ fn auto_engage(
         let team = gd.team;
         let from = gd.centroid;
         // Only an enemy it has a clear way to: no living friendly
-        // regiment's centre in the corridor between them.
+        // regiment's centre in the corridor between them, and a straight
+        // walk to it, read only for an enemy near enough to attack.
+        let near = |c: Vec2| c.distance_squared(from) < AT_EASE_R * AT_EASE_R;
         let Some((tg, d2)) = snapshot
             .iter()
             .enumerate()
             .filter(|(_, (tt, count, _, broken))| *tt != team && *count > 0 && !broken)
             .filter(|(tg, _)| groups.front_on_outline(g, *tg).is_none())
+            .filter(|(tg, (_, _, c, _))| !near(*c) || crate::frontline::meets(nav, (from, gd.floor), (*c, groups.list[*tg].floor)))
             .map(|(tg, (_, _, c, _))| (tg, c.distance_squared(from)))
             .min_by(|a, b| a.1.total_cmp(&b.1))
         else {

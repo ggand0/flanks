@@ -57,7 +57,7 @@ pub(super) fn side_pref(i: usize, stuck: u16) -> (f32, f32) {
 /// with no enemy in mind and his regiment not fighting (the try's test):
 /// fighting men keep their own footwork.
 #[inline]
-pub(super) fn choose_opening(f: &Field, s: &mut Soldier, st: &mut Step) {
+pub(super) fn choose_opening<const W: bool>(f: &Field, s: &mut Soldier, st: &mut Step) {
     let going = st.open.open_on && st.foe.best_idx == u32::MAX && !st.foe.memo_valid;
     let ring_flag = *s.sight & SIGHT_RING != 0;
     *s.sight &= !SIGHT_RING;
@@ -68,14 +68,14 @@ pub(super) fn choose_opening(f: &Field, s: &mut Soldier, st: &mut Step) {
         }
         return;
     }
-    aim_at_opening(f, s, st, ring_flag);
+    aim_at_opening::<W>(f, s, st, ring_flag);
 }
 
 /// The choice of opening of a man going somewhere (`choose_opening`), with
 /// the ring bit his sight held at the tick's start (`ring_flag`).
 #[cold]
 #[inline(never)]
-fn aim_at_opening(f: &Field, s: &mut Soldier, st: &mut Step, ring_flag: bool) {
+fn aim_at_opening<const W: bool>(f: &Field, s: &mut Soldier, st: &mut Step, ring_flag: bool) {
     let Field { orders, tick, anchors, home, .. } = *f;
     let i = s.i;
     let p = st.p;
@@ -94,7 +94,7 @@ fn aim_at_opening(f: &Field, s: &mut Soldier, st: &mut Step, ring_flag: bool) {
     // He may still aim at a taken crack, which is following, but never
     // turns his shoulders for it. Only for a man with such a crack in his
     // aim, so a second look at the comrades within the scan's box.
-    let taken = fit == 1 && crack_taken(f, i, st, p, wd);
+    let taken = fit == 1 && crack_taken::<W>(f, i, st, p, wd);
     // The ring (FL_OPEN_RING): a man of a holding regiment far from his
     // place with nobody ahead fitting him reads the men all round him within RING_SEE on his look
     // tick, the crack between each two neighbours round the ring, and aims
@@ -109,10 +109,10 @@ fn aim_at_opening(f: &Field, s: &mut Soldier, st: &mut Step, ring_flag: bool) {
     let hemmed = open_ring()
         && orders[st.gi].is_none()
         && (anchors[st.gi] + home[i]).distance_squared(p) > TRY_FROM_SLOT * TRY_FROM_SLOT;
-    let ring_aim = fit == 0 && st.open.saw && hemmed && look && read_the_ring(f, s, st, p, wd, perp, &mut v);
+    let ring_aim = fit == 0 && st.open.saw && hemmed && look && read_the_ring::<W>(f, s, st, p, wd, perp, &mut v);
     // The wide look: nothing near fits and he saw somebody in his way.
     if fit == 0 && !ring_aim && st.open.saw && look {
-        wide_look(f, s, st, p, wd, perp, &mut v);
+        wide_look::<W>(f, s, st, p, wd, perp, &mut v);
     }
     // A near fit wins; else the wide aim while it is still ahead of him,
     // or a ring aim within RING_SEE whichever way it lies, until he is on
@@ -156,18 +156,20 @@ fn aim_at_opening(f: &Field, s: &mut Soldier, st: &mut Step, ring_flag: bool) {
 
 /// Whether the near crack that fits only his depth is taken (`choose_opening`).
 #[inline]
-fn crack_taken(f: &Field, i: usize, st: &Step, p: Vec2, wd: Vec2) -> bool {
+fn crack_taken<const W: bool>(f: &Field, i: usize, st: &Step, p: Vec2, wd: Vec2) -> bool {
     let Field { grid, .. } = *f;
     let mut taken = false;
 
     let (lo, hi, far) = st.open.near_span;
     let my_team_bit = st.scan.my_team_bit;
     let widths = widths();
+    let levels = Levels::walled::<W>(f, i);
     grid.for_each_candidate(p, QUERY_RADIUS, |o| {
         if taken
             || o.idx as usize == i
             || (o.meta & crate::spatial::META_TEAM) != my_team_bit
             || (o.meta & crate::spatial::META_DYING) != 0
+            || (W && levels.apart(f, o.idx))
         {
             return;
         }
@@ -187,7 +189,7 @@ fn crack_taken(f: &Field, i: usize, st: &Step, p: Vec2, wd: Vec2) -> bool {
 /// his way that fits him and that his body can walk straight to
 /// (`way_free`), as his aim. Returns whether he aims at one.
 #[inline]
-fn read_the_ring(f: &Field, s: &mut Soldier, st: &Step, p: Vec2, wd: Vec2, perp: Vec2, v: &mut u16) -> bool {
+fn read_the_ring<const W: bool>(f: &Field, s: &mut Soldier, st: &Step, p: Vec2, wd: Vec2, perp: Vec2, v: &mut u16) -> bool {
     let Field { grid, orders, terrain, .. } = *f;
     let i = s.i;
     let mut ring_aim = false;
@@ -196,11 +198,13 @@ fn read_the_ring(f: &Field, s: &mut Soldier, st: &Step, p: Vec2, wd: Vec2, perp:
     let mut men: [(f32, Vec2, f32, bool); 16] = [(0.0, Vec2::ZERO, 0.0, false); 16];
     let mut n = 0usize;
     let mut own = 0usize;
+    let levels = Levels::walled::<W>(f, i);
     grid.for_each_candidate_vel(p, RING_SEE, |o, o_vel| {
         if n == men.len()
             || o.idx as usize == i
             || (o.meta & crate::spatial::META_TEAM) != my_team_bit
             || (o.meta & crate::spatial::META_DYING) != 0
+            || (W && levels.apart(f, o.idx))
         {
             return;
         }
@@ -292,16 +296,18 @@ fn read_the_ring(f: &Field, s: &mut Soldier, st: &Step, p: Vec2, wd: Vec2, perp:
 /// row nearest him that fits him and that his body can walk straight to
 /// (`way_free`), as his aim.
 #[inline]
-fn wide_look(f: &Field, s: &mut Soldier, st: &Step, p: Vec2, wd: Vec2, perp: Vec2, v: &mut u16) {
+fn wide_look<const W: bool>(f: &Field, s: &mut Soldier, st: &Step, p: Vec2, wd: Vec2, perp: Vec2, v: &mut u16) {
     let Field { grid, orders, terrain, .. } = *f;
     let i = s.i;
     let (pref, coin) = side_pref(i, *v);
     let my_team_bit = st.scan.my_team_bit;
     let widths = widths();
+    let levels = Levels::walled::<W>(f, i);
     let read = |o: &crate::spatial::SortedUnit, o_vel: Vec2| -> Option<(f32, f32, f32)> {
         if o.idx as usize == i
             || (o.meta & crate::spatial::META_TEAM) != my_team_bit
             || (o.meta & crate::spatial::META_DYING) != 0
+            || (W && levels.apart(f, o.idx))
         {
             return None;
         }
@@ -493,7 +499,7 @@ fn aim_taken(f: &Field, i: usize, aim: Vec2, body: f32, room: Option<f32>) -> bo
 /// man close behind him), remembered in the sight bits until the next
 /// look.
 #[inline(always)]
-pub(super) fn look_around(f: &Field, s: &mut Soldier, st: &mut Step) {
+pub(super) fn look_around<const W: bool>(f: &Field, s: &mut Soldier, st: &mut Step) {
     let Field { pos_prev, orders, engaged, tick, .. } = *f;
     let i = s.i;
     let p = st.p;
@@ -579,10 +585,10 @@ pub(super) fn look_around(f: &Field, s: &mut Soldier, st: &mut Step) {
         let mut seen = 0u16;
         if look_lanes || watch_go || slot_on {
             let ways = OnHisWay { memo_dir, side_dir, slot_dir, look_lanes, watch_go, slot_on, way_r };
-            seen = look_on_his_way(f, i, st, &ways);
+            seen = look_on_his_way::<W>(f, i, st, &ways);
         }
         if fighter {
-            seen |= look_at_the_room(f, i, st, fight_dir, side_dir);
+            seen |= look_at_the_room::<W>(f, i, st, fight_dir, side_dir);
         }
         // A joiner stopped behind comrades reads the row of bodies just
         // ahead of him and aims at an opening that fits him (`join_open`,
@@ -621,7 +627,7 @@ pub(super) fn look_around(f: &Field, s: &mut Soldier, st: &mut Step) {
             && st.scan.crowd_still > 0.0
             && s.vel.xz().length_squared() < STEP_PACE * STEP_PACE
             && desired.dot(toward_fight) > 0.0
-            && touched(f, i, st, toward_fight)
+            && touched::<W>(f, i, st, toward_fight)
         {
             seen |= SIGHT_GO | SIGHT_WAY | SIGHT_AHEAD;
         }
@@ -633,7 +639,7 @@ pub(super) fn look_around(f: &Field, s: &mut Soldier, st: &mut Step) {
         if join_touch() && committed && !in_melee && !dying && !routed {
             seen &= !(SIGHT_WAY | SIGHT_AHEAD);
             if best_idx == u32::MAX {
-                seen |= out_ahead(f, i, st, toward_fight, way_r);
+                seen |= out_ahead::<W>(f, i, st, toward_fight, way_r);
             }
         }
         *s.sight = (*s.sight
@@ -665,15 +671,17 @@ pub(super) fn look_around(f: &Field, s: &mut Soldier, st: &mut Step) {
 /// beyond `way_r` once one ahead is found, and reads a comrade's rank
 /// (`out_form`) only for a man in that cone.
 #[inline(never)]
-fn out_ahead(f: &Field, i: usize, st: &Step, dir: Vec2, way_r: f32) -> u16 {
+fn out_ahead<const W: bool>(f: &Field, i: usize, st: &Step, dir: Vec2, way_r: f32) -> u16 {
     let p = st.p;
     let my_team_bit = st.scan.my_team_bit;
     let way_r2 = way_r * way_r;
     let mut ahead = false;
+    let levels = Levels::walled::<W>(f, i);
     let way = f.grid.any_candidate_vel(p, st.scan.scan_r, |o, ov| {
         if o.idx as usize == i
             || (o.meta & crate::spatial::META_TEAM) != my_team_bit
             || (o.meta & crate::spatial::META_DYING) != 0
+            || (W && levels.apart(f, o.idx))
         {
             return false;
         }
@@ -696,10 +704,11 @@ fn out_ahead(f: &Field, i: usize, st: &Step, dir: Vec2, way_r: f32) -> u16 {
 /// (`join_touch`). `look_around` asks it only of a soldier the bodies have
 /// stopped: his own speed under a step's pace.
 #[inline(never)]
-fn touched(f: &Field, i: usize, st: &Step, wish_dir: Vec2) -> bool {
+fn touched<const W: bool>(f: &Field, i: usize, st: &Step, wish_dir: Vec2) -> bool {
     let p = st.p;
     let my_team_bit = st.scan.my_team_bit;
     let mut found = false;
+    let levels = Levels::walled::<W>(f, i);
     f.grid.for_each_candidate(p, st.scan.scan_r, |o| {
         if found
             || o.idx as usize == i
@@ -707,6 +716,7 @@ fn touched(f: &Field, i: usize, st: &Step, wish_dir: Vec2) -> bool {
             || (o.meta & crate::spatial::META_DYING) != 0
             || (o.meta & crate::spatial::META_STOOD) == 0
             || !f.out_form[o.idx as usize]
+            || (W && levels.apart(f, o.idx))
         {
             return;
         }
@@ -739,7 +749,7 @@ struct OnHisWay {
 /// melee, which he watches only when the battle's set-up turns on
 /// "Auto-engage nearby units").
 #[inline(never)]
-fn look_on_his_way(f: &Field, i: usize, st: &Step, ways: &OnHisWay) -> u16 {
+fn look_on_his_way<const W: bool>(f: &Field, i: usize, st: &Step, ways: &OnHisWay) -> u16 {
     let Field { grid, .. } = *f;
     let OnHisWay { memo_dir, side_dir, slot_dir, look_lanes, watch_go, slot_on, way_r } = *ways;
     let in_melee = st.fight.in_melee;
@@ -750,10 +760,13 @@ fn look_on_his_way(f: &Field, i: usize, st: &Step, ways: &OnHisWay) -> u16 {
     let (mut way, mut left, mut right, mut ahead_any, mut mark, mut go) =
         (false, false, false, false, false, false);
     // Branch-free: neighbors of both teams interleave in a melee, and
-    // branching on each one mispredicts.
+    // branching on each one mispredicts. On a map with the wall a comrade
+    // on another level (`Levels`) is none of these.
+    let levels = Levels::walled::<W>(f, i);
     grid.for_each_candidate_vel(p, scan_r, |o, ov| {
         let comrade = (o.idx as usize != i)
-            & ((o.meta & crate::spatial::META_TEAM) == my_team_bit);
+            & ((o.meta & crate::spatial::META_TEAM) == my_team_bit)
+            & !(W && levels.apart(f, o.idx));
         let d = p - o.xz();
         let d2 = d.length_squared();
         let reach = 0.707 * d2.sqrt();
@@ -798,7 +811,7 @@ fn look_on_his_way(f: &Field, i: usize, st: &Step, ways: &OnHisWay) -> u16 {
 /// sight bits of a comrade close to either side of his way to the enemy
 /// and of any man close behind him.
 #[inline(never)]
-fn look_at_the_room(f: &Field, i: usize, st: &Step, fight_dir: Vec2, side_dir: Vec2) -> u16 {
+fn look_at_the_room<const W: bool>(f: &Field, i: usize, st: &Step, fight_dir: Vec2, side_dir: Vec2) -> u16 {
     let Field { grid, .. } = *f;
     let p = st.p;
     let scan_r = st.scan.scan_r;
@@ -807,8 +820,9 @@ fn look_at_the_room(f: &Field, i: usize, st: &Step, fight_dir: Vec2, side_dir: V
     // to either side of his way to the enemy, and any man close
     // behind him.
     let (mut left, mut right, mut back) = (false, false, false);
+    let levels = Levels::walled::<W>(f, i);
     grid.for_each_candidate(p, scan_r, |o| {
-        let other = o.idx as usize != i;
+        let other = (o.idx as usize != i) & !(W && levels.apart(f, o.idx));
         let comrade = other & ((o.meta & crate::spatial::META_TEAM) == my_team_bit);
         let to = o.xz() - p;
         let d2 = to.length_squared();

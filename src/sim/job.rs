@@ -459,6 +459,7 @@ pub(crate) fn prepare_tick(
         groups,
         tracks,
         terrain,
+        nav.as_deref(),
         &on_wall,
         &job.searched,
         &job.clear_members,
@@ -645,15 +646,18 @@ fn gap_within(a: &GroupData, b: &GroupData, limit: f32) -> Option<f32> {
 }
 
 /// Whether men of block `from` can walk straight to block `to`: the
-/// planner's straight line (`NavGrid::walk_line`) between the two blocks'
-/// nearest points is clear. Always where no ground blocks (no grid). A
-/// block at the foot of a wall cannot walk to one on its walk, though
-/// their edges may be a metre or two apart seen from above.
+/// planner's straight line between the two blocks' nearest points is
+/// clear over its whole length, from `from`'s floor to `to`'s
+/// (`NavGrid::walk_line_whole_floors`). Always where no ground blocks (no
+/// grid). A block at the foot of a wall cannot walk to one on its walk,
+/// though their edges may be a metre or two apart seen from above, and a
+/// block with a wall between it and one 100 m off cannot, though the
+/// first metres of the line are open.
 fn walks_to(nav: Option<&crate::nav::NavGrid>, from: &GroupData, to: &GroupData) -> bool {
     let Some(nav) = nav else { return true };
     let (a, b) = (crate::formation::block_rect(from), crate::formation::block_rect(to));
     let at = b.closest(a.centre);
-    nav.walk_line(a.closest(at), at)
+    nav.walk_line_whole_floors(a.closest(at), from.floor, at, Some(to.floor))
 }
 
 /// How far the men of block `from` walk to block `to` (m), within `max`
@@ -1237,13 +1241,20 @@ const RETREAT_REFRESH: u32 = 16;
 /// (1 + the nearest enemy's speed over its own, at most 1), in the one of
 /// RETREAT_HEADINGS headings that lies most nearly away from every
 /// unbroken enemy block on the field (the least sum of squared angular
-/// differences to their bearings), kept inside the map. None when the
-/// map's edge leaves no room: the regiment stands and shoots instead.
+/// differences to their bearings), kept inside the map. On a map with
+/// blocked ground (`nav`) the point is one the regiment walks to
+/// straight on its floor: the full run in the best heading that has it,
+/// else three quarters, a half or a quarter of the run in the best
+/// heading that has that. A regiment whose centre lies on ground nobody
+/// stands on reads no line and runs as on open ground. None when the
+/// map's edge or the stone leaves no room: the regiment stands and
+/// shoots instead.
 fn retreat_point(
     groups: &Groups,
     g: usize,
     tracks: &crate::arrows::RegTracks,
     terrain: &Terrain,
+    nav: Option<&crate::nav::NavGrid>,
 ) -> Option<Vec2> {
     use std::f32::consts::{PI, TAU};
     let gd = &groups.list[g];
@@ -1264,28 +1275,37 @@ fn retreat_point(
         }
     }
     let (_, nearest) = nearest?;
-    let mut best = (f32::MAX, 0.0f32);
-    for k in 0..RETREAT_HEADINGS {
-        let h = k as f32 / RETREAT_HEADINGS as f32 * TAU;
-        let cost: f32 = bearings
-            .iter()
-            .map(|&b| {
-                let d = (h - b).rem_euclid(TAU);
-                let d = if d > PI { TAU - d } else { d };
-                d * d
-            })
-            .sum();
-        if cost < best.0 {
-            best = (cost, h);
-        }
-    }
-    let heading = Vec2::new(best.1.cos(), best.1.sin());
+    // The headings, best first; of two alike the lower one.
+    let mut headings: Vec<(f32, f32)> = (0..RETREAT_HEADINGS)
+        .map(|k| {
+            let h = k as f32 / RETREAT_HEADINGS as f32 * TAU;
+            let cost: f32 = bearings
+                .iter()
+                .map(|&b| {
+                    let d = (h - b).rem_euclid(TAU);
+                    let d = if d > PI { TAU - d } else { d };
+                    d * d
+                })
+                .sum();
+            (cost, h)
+        })
+        .collect();
+    headings.sort_by(|a, b| a.0.total_cmp(&b.0));
     let their = tracks.vel.get(nearest).copied().unwrap_or(Vec2::ZERO).length();
     let ours = crate::unit_types::TYPES[gd.kind as usize].speed;
     let ratio = if their > 0.1 { (their / ours).min(1.0) } else { 0.0 };
     let dist = crate::unit_types::bow_range(gd.kind) * (1.0 + ratio);
     let (mn, mx) = (terrain.min() + 12.0, terrain.max() - 12.0);
-    let dest = (gd.centroid + heading * dist).clamp(mn, mx);
+    let from = gd.centroid;
+    let at = |h: f32, share: f32| (from + Vec2::new(h.cos(), h.sin()) * (dist * share)).clamp(mn, mx);
+    let walks = |to: Vec2| nav.is_none_or(|nav| nav.walk_line_whole_floors(from, gd.floor, to, None));
+    let dest = if walks(from) {
+        [1.0, 0.75, 0.5, 0.25]
+            .into_iter()
+            .find_map(|share| headings.iter().map(|&(_, h)| at(h, share)).find(|&to| walks(to)))?
+    } else {
+        at(headings[0].1, 1.0)
+    };
     // A point the regiment has as good as reached (orders.rs arrival)
     // is no run.
     let arrive = crate::orders::ARRIVE_CLEAR;
@@ -1477,9 +1497,13 @@ fn skirmish_look(
             run_from = Some((gap, e as u32));
             continue;
         }
+        // A block in its path is one on its level (`on_level_of`): a
+        // unit marching along the foot of the wall does not stand for
+        // one on the walk above its way.
         if let Some(dir) = own_dir
             && let Some(s) = path_hit(gl, g, dir, ahead, e)
             && hold.is_none_or(|(hs, _)| s < hs)
+            && on_level_of(terrain, gd, ed)
         {
             hold = Some((s, e as u32));
         }
@@ -1492,7 +1516,7 @@ fn skirmish_look(
     } else {
         true
     };
-    let point = if run && due { retreat_point(gl, g, tracks, terrain) } else { None };
+    let point = if run && due { retreat_point(gl, g, tracks, terrain, nav) } else { None };
     SkirmishLook { run, run_from, why, hold, due, point }
 }
 
@@ -1578,6 +1602,7 @@ fn archer_fire_solutions(
     groups: &mut Groups,
     tracks: &crate::arrows::RegTracks,
     terrain: &Terrain,
+    nav: Option<&crate::nav::NavGrid>,
     on_wall: &[bool],
     last_searched: &[bool],
     clear_members: &[Vec<u32>],
@@ -1608,7 +1633,7 @@ fn archer_fire_solutions(
     };
     let shoot_at: Vec<Option<ShootAt>> = (0..n_groups)
         .zip(other_blocks.iter_mut())
-        .map(|(g, others)| bows_target(gl, g, tracks, terrain, on_wall[g], &dry, &mut scans[g], &mut search_blocks[g], others, tick))
+        .map(|(g, others)| bows_target(gl, g, tracks, (terrain, nav), on_wall[g], &dry, &mut scans[g], &mut search_blocks[g], others, tick))
         .collect();
     // The card's firing mark: a fire solution, arrows to spend on it and,
     // in a search, clear men to shoot (the lists of the last tick run).
@@ -1744,7 +1769,8 @@ fn stand_off(groups: &mut Groups, g: usize, tracks: &crate::arrows::RegTracks, t
 }
 
 /// What one archer regiment's bows shoot at this tick, and the blocks
-/// its men search in (`search_in`). `on_wall`: the regiment stands on the
+/// its men search in (`search_in`). `ground`: the map, and its grid if
+/// it has one. `on_wall`: the regiment stands on the
 /// wall (`wall_archers`). `dry`: a block the last run searched and found
 /// no clear man in.
 #[inline]
@@ -1753,7 +1779,7 @@ fn bows_target(
     gl: &Groups,
     g: usize,
     tracks: &crate::arrows::RegTracks,
-    terrain: &Terrain,
+    (terrain, nav): (&Terrain, Option<&crate::nav::NavGrid>),
     on_wall: bool,
     dry: &impl Fn(u32) -> bool,
     scan: &mut ArcherScan,
@@ -1803,8 +1829,13 @@ fn bows_target(
             let Some(gap) = gap_within(gd, eg, range * 1.5) else {
                 continue;
             };
+            // A block coming for the regiment is one whose men walk to
+            // it straight (`walks_to`): one marching along the far side
+            // of the wall the regiment stands on, or behind, is coming
+            // for nobody up there.
             if danger.is_none_or(|(bg, _)| gap < bg)
                 && approach_hits(gl, g, e, vel(e), APPROACH_S, range * 0.8)
+                && walks_to(nav, eg, gd)
             {
                 danger = Some((gap, e));
             }
@@ -2405,7 +2436,7 @@ mod tests {
             // range.
             let gl = Groups { list: vec![archers, enemy(Vec2::new(0.0, 60.0)), enemy(Vec2::new(0.0, 105.0))] };
             let (mut scan, mut search_in, mut others) = (ArcherScan::default(), Vec::new(), Vec::new());
-            let s = bows_target(&gl, 0, &tracks, &terrain, false, &|_: u32| false, &mut scan, &mut search_in, &mut others, 0);
+            let s = bows_target(&gl, 0, &tracks, (&terrain, None), false, &|_: u32| false, &mut scan, &mut search_in, &mut others, 0);
             (s.map(|s| s.t), others.iter().map(|&(b, _)| b).collect::<Vec<u32>>())
         };
         assert_eq!(shoot(false), (Some(1), vec![2]), "at will: the nearer block, the other as well");

@@ -5,7 +5,7 @@
 use bevy::math::Vec3Swizzles;
 use bevy::prelude::*;
 
-use super::{DrumMen, Field};
+use super::{DrumMen, Field, Soldier};
 use crate::spatial::SpatialGrid;
 use crate::terrain::{build_terrain, MapKind, Terrain};
 use crate::units::Units;
@@ -164,6 +164,92 @@ impl Bed {
             bounds_min: self.terrain.min(),
             bounds_max: self.terrain.max(),
             paths: crate::sim::route::KernelRoutes { routes: &self.routes, nav: self.nav.as_ref() },
+        }
+    }
+}
+/// One soldier's own row, owned, as the columns hold it.
+pub(crate) struct Row {
+    pub i: usize,
+    pub pos: Vec3,
+    pub vel: Vec3,
+    pub yaw: f32,
+    pub yaw_prev: f32,
+    pub target: u32,
+    pub swing: u8,
+    pub swing_t: u8,
+    pub flash: u8,
+    pub death_t: u8,
+    pub ammo: u8,
+    pub out_form: bool,
+    pub sight: u16,
+    pub way: Vec2,
+    pub chain: u8,
+    pub pose: u8,
+    pub quarry: u32,
+    pub stuck: u16,
+    pub aim: Vec2,
+    pub imposed: Vec2,
+    pub stood: bool,
+    pub bay: Vec2,
+    pub run_in: bool,
+}
+
+impl Row {
+    /// Soldier `i`'s row out of the bed's columns.
+    pub fn of(bed: &Bed, i: usize) -> Self {
+        let u = &bed.units;
+        Row {
+            i,
+            pos: u.pos[i],
+            vel: u.vel[i],
+            yaw: u.yaw[i],
+            yaw_prev: u.yaw_prev[i],
+            target: u.target[i],
+            swing: u.swing[i],
+            swing_t: u.swing_t[i],
+            flash: u.flash[i],
+            death_t: u.death_t[i],
+            ammo: u.ammo[i],
+            out_form: u.out_form[i],
+            sight: u.sight[i],
+            way: u.way[i],
+            chain: u.chain[i],
+            pose: u.pose[i],
+            quarry: u.quarry[i],
+            stuck: u.stuck[i],
+            aim: u.aim[i],
+            imposed: u.imposed[i],
+            stood: u.stood[i],
+            bay: u.bay[i],
+            run_in: u.run_in[i],
+        }
+    }
+
+    pub fn soldier(&mut self) -> Soldier<'_> {
+        Soldier {
+            i: self.i,
+            pos: &mut self.pos,
+            vel: &mut self.vel,
+            yaw: &mut self.yaw,
+            yaw_prev: &mut self.yaw_prev,
+            target: &mut self.target,
+            swing: &mut self.swing,
+            swing_t: &mut self.swing_t,
+            flash: &mut self.flash,
+            death_t: &mut self.death_t,
+            ammo: &mut self.ammo,
+            out_form: &mut self.out_form,
+            sight: &mut self.sight,
+            way: &mut self.way,
+            chain: &mut self.chain,
+            pose: &mut self.pose,
+            quarry: &mut self.quarry,
+            stuck: &mut self.stuck,
+            aim: &mut self.aim,
+            imposed: &mut self.imposed,
+            stood: &mut self.stood,
+            bay: &mut self.bay,
+            run_in: &mut self.run_in,
         }
     }
 }

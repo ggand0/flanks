@@ -288,6 +288,12 @@ pub struct GroupData {
     /// The mean height of its men's feet: the floor its block stands on,
     /// a drum's roof or room included.
     pub floor: f32,
+    /// On a map with the wall, how far its floor stands over the drawn
+    /// ground under its centroid (m): about nothing on the ground, the
+    /// walk's height on the walk. Zero on every other map, where the
+    /// ground has one level. Two regiments' levels are compared by it, so
+    /// that a slope under them makes no difference.
+    pub over: f32,
     /// TW rule: one soldier of the regiment fighting = the whole regiment
     /// is engaged (ground truth from per-unit melee state, with a short
     /// hold to bridge swing-cycle gaps).
@@ -527,6 +533,7 @@ impl GroupData {
             radius: 0.0,
             centroid: anchor,
             floor: 0.0,
+            over: 0.0,
             engaged: false,
             engage_hold: 0,
             contact: ContactState::default(),
@@ -667,7 +674,10 @@ impl Groups {
     /// way. "Between": the friend's centroid lies in the corridor from
     /// `g`'s centroid to `t`'s, ahead of `g`'s centroid and short of `t`'s,
     /// no further to the side of the line than half `g`'s block width
-    /// across it (`sim::route::half_width`). The contact point is where the
+    /// across it (`sim::route::half_width`), and the friend stands on
+    /// `g`'s level (`GroupData::over`): a regiment on the wall's walk is
+    /// not between two on the ground below it, nor an enemy up there in
+    /// the corridor of an attack on the ground. The contact point is where the
     /// line from `g`'s centroid to `t`'s centroid first crosses the outline
     /// of the nearest enemy regiment on the way (`t`, or a living enemy
     /// whose centroid lies in the same corridor; nearest = the smallest
@@ -691,18 +701,23 @@ impl Groups {
         let d = (td.centroid - a) / len;
         let across = Vec2::new(-d.y, d.x);
         let half = crate::sim::route::half_width(gd, d);
-        let in_corridor = |c: Vec2| {
+        let half_g = crate::unit_types::half_height(gd.kind as usize);
+        let in_corridor = |hd: &GroupData| {
+            let c = hd.centroid;
             let s = (c - a).dot(d);
-            s > 0.0 && s < len && (c - a).dot(across).abs() < half
+            s > 0.0
+                && s < len
+                && (c - a).dot(across).abs() < half
+                && !crate::sim::soldier::levels_apart(hd.over - gd.over, half_g, crate::unit_types::half_height(hd.kind as usize))
         };
         let friend = self
             .list
             .iter()
             .enumerate()
-            .any(|(f, fd)| f != g && fd.team == gd.team && fd.count > 0 && in_corridor(fd.centroid));
+            .any(|(f, fd)| f != g && fd.team == gd.team && fd.count > 0 && in_corridor(fd));
         let mut edge = outline_entry(td, a, d);
         for (h, hd) in self.list.iter().enumerate() {
-            if h != t && hd.team != gd.team && hd.count > 0 && in_corridor(hd.centroid) {
+            if h != t && hd.team != gd.team && hd.count > 0 && in_corridor(hd) {
                 edge = edge.min(outline_entry(hd, a, d));
             }
         }
@@ -2737,6 +2752,22 @@ mod tests {
         let (goal, point, _) = groups.outline_contact(0, 2).expect("the centroids differ");
         let entry = crate::orders::outline_entry(&groups.list[2], Vec2::ZERO, Vec2::X);
         assert!((point.x - entry).abs() < 1e-4 && (goal.x - (entry - front)).abs() < 1e-4, "the goal {goal} lies on the target's outline");
+    }
+
+    /// A friend whose centre lies between a regiment and its target stands
+    /// between them on the regiment's level, and not on the wall's walk
+    /// 8 m over the ground they stand on.
+    #[test]
+    fn a_friend_on_the_walk_above_is_not_between_two_on_the_ground() {
+        let normal = crate::formation::FormSpacing::Normal;
+        let line = regiment(crate::unit_types::KIND_SPEAR, 200, Vec2::ZERO, normal);
+        let friend = regiment(crate::unit_types::KIND_SPEAR, 200, Vec2::new(30.0, 0.0), normal);
+        let mut target = regiment(crate::unit_types::KIND_SPEAR, 200, Vec2::new(60.0, 0.0), normal);
+        target.team = 1;
+        let mut groups = Groups { list: vec![line, friend, target] };
+        assert!(groups.front_on_outline(0, 2).is_some(), "the friend on the ground stands between");
+        groups.list[1].over = crate::town_layout::WALK;
+        assert!(groups.front_on_outline(0, 2).is_none(), "the friend on the walk stands between");
     }
 
     /// A regiment that breaks on the walk gives up its spots: a steady

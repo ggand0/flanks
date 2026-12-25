@@ -434,7 +434,7 @@ fn follow_route<const W: bool>(f: &Field, s: &mut Soldier, st: &Step, goal: Vec2
     // he keeps his pace.
     match (paths.routes.get(st.gi).and_then(Option::as_ref), paths.nav) {
         (Some(route), Some(nav)) => on_route(f, s, st, goal, asks, route, nav),
-        (None, Some(nav)) if W && !nav.towers().is_empty() => by_drum(f, s, st, goal, nav),
+        (None, Some(nav)) => off_route::<W>(f, s, st, goal, nav),
         _ => {
             *s.way = Vec2::NAN;
             (goal, false)
@@ -484,29 +484,80 @@ fn on_route(
 }
 
 /// `follow_route` for a man whose regiment has no route on a map with
-/// drum towers: with a drum between him and his slot he goes through it
-/// by its way, as a routed man goes, never straight into its hall's
-/// stone. Read every LOOK_TICKS or on reaching the point he chose.
+/// blocked ground. His slot is his regiment's frame point moved by his
+/// place in the block, read off no ground: beside a house or a wall it
+/// may lie in the stone or across it. Where he walks to it straight as
+/// far as he looks (`NavGrid::walk_line_on`), he goes to it. With a drum
+/// between him and it he goes through the drum by its way, as a routed
+/// man goes, never straight into its hall's stone. Otherwise he goes to
+/// the point of the line from the frame to his slot nearest the slot, of
+/// those at each quarter of it, that he walks to straight the whole way
+/// and that the frame is a straight walk from: the open ground at the
+/// edge of his rank. With none, through a drum toward the frame, or to
+/// his slot as on a map with no grid.
+///
+/// Read every LOOK_TICKS, on reaching a drum's point he chose, or with
+/// none; he walks on what he chose between reads (`Units::way`: infinite
+/// for his slot, a point for any other, NaN for none).
 #[inline(never)]
-fn by_drum(f: &Field, s: &mut Soldier, st: &Step, goal: Vec2, nav: &crate::nav::NavGrid) -> (Vec2, bool) {
+fn off_route<const W: bool>(f: &Field, s: &mut Soldier, st: &Step, goal: Vec2, nav: &crate::nav::NavGrid) -> (Vec2, bool) {
     let i = s.i;
     let p = st.p;
     let way = *s.way;
-    let kept = way.x.is_finite();
-    if kept && p.distance_squared(way) >= 1.0 && !(i as u32).wrapping_add(f.tick).is_multiple_of(LOOK_TICKS) {
-        return (way, true);
+    let look = (i as u32).wrapping_add(f.tick).is_multiple_of(LOOK_TICKS);
+    let frame = f.orders[st.gi].unwrap_or(f.anchors[st.gi]);
+    if !look {
+        if !way.x.is_finite() {
+            return (goal, false);
+        }
+        // The edge of his rank is where he stands; a point of a drum's
+        // way he walks through, and reads again on reaching it.
+        let edge = RANK_EDGES.iter().any(|&t| frame.lerp(goal, t) == way);
+        if edge || p.distance_squared(way) >= 1.0 {
+            return (way, !edge);
+        }
     }
     let feet = f.pos_prev[i].y - crate::unit_types::half_height(f.kind[i] as usize);
-    match nav.through_drum(p, feet, goal).filter(|_| !nav.walk_line_on(p, feet, goal, None)) {
-        Some(q) => {
-            *s.way = q;
-            (q, true)
-        }
-        None => {
-            *s.way = Vec2::NAN;
-            (goal, false)
-        }
+    if nav.walk_line_on(p, feet, goal, None) {
+        *s.way = Vec2::INFINITY;
+        return (goal, false);
     }
+    if W
+        && let Some(q) = nav.through_drum(p, feet, goal)
+    {
+        *s.way = q;
+        return (q, true);
+    }
+    if let Some(q) = rank_edge(nav, p, feet, frame, goal) {
+        *s.way = q;
+        return (q, false);
+    }
+    if W
+        && let Some(q) = nav.through_drum(p, feet, frame)
+    {
+        *s.way = q;
+        return (q, true);
+    }
+    *s.way = Vec2::NAN;
+    (goal, false)
+}
+
+/// The shares of the line from a regiment's frame point to a slot that
+/// `rank_edge` tries, nearest the slot first.
+const RANK_EDGES: [f32; 4] = [0.75, 0.5, 0.25, 0.0];
+
+/// For a man at `p` whose feet are at `feet` and whose slot `slot` he
+/// cannot walk to: the point of the line from his regiment's frame point
+/// `frame` to the slot, of those at three quarters, a half and a quarter
+/// of it and the frame point itself, nearest the slot that he walks to
+/// straight the whole way and, short of the frame point, that the frame
+/// point is a straight walk from. None where he walks to none of them.
+#[inline]
+fn rank_edge(nav: &crate::nav::NavGrid, p: Vec2, feet: f32, frame: Vec2, slot: Vec2) -> Option<Vec2> {
+    RANK_EDGES.into_iter().map(|t| (t, frame.lerp(slot, t))).find_map(|(t, q)| {
+        let q_feet = nav.walk_line_whole_floor(p, feet, q)?;
+        (t == 0.0 || nav.walk_line_whole_floors(q, q_feet, frame, None)).then_some(q)
+    })
 }
 
 /// His walk in a drum tower (nav.rs `tower_target`): to the place he holds
@@ -920,7 +971,7 @@ pub(super) fn join_goal(f: &Field, s: &Soldier, st: &Step) -> (Vec2, Vec2) {
     let (way, wish, toward) = join_way(f, s, st);
     let feet = f.pos_prev[s.i].y - crate::unit_types::half_height(f.kind[s.i] as usize);
     match f.paths.nav {
-        Some(nav) if toward != st.p && !nav.walk_line_on(st.p, feet, toward, None) => {
+        Some(nav) if toward != st.p && !nav.walk_line_whole_floors(st.p, feet, toward, None) => {
             (st.fight.slot_wish.normalize_or_zero(), st.fight.slot_wish)
         }
         _ => (way, wish),
@@ -1108,6 +1159,58 @@ mod tests {
             let share = way_share(k as f32 * 0.01, arm);
             assert!(share >= last, "{k}");
             last = share;
+        }
+    }
+
+    /// A soldier of a holding regiment with no route south of the obstacle
+    /// map's long wall, whose slot lies at `home` from his regiment's
+    /// frame point 10 m south of the wall's blocked ground: where he
+    /// walks to, and what he keeps of it for the ticks between looks.
+    fn sent_to(home: Vec2) -> (Vec2, Vec2, Vec2, bool, Vec2) {
+        use super::super::bed::{Bed, Man, Row};
+        let frame = Vec2::new(100.0, -306.0);
+        let p = Vec2::new(108.0, -302.0);
+        let man = Man { team: 0, kind: crate::unit_types::KIND_LIGHT, group: 0, feet: Vec3::new(p.x, 0.0, p.y) };
+        let mut bed = Bed::new(crate::terrain::MapKind::Obstacles, 1, &[man]);
+        bed.anchors[0] = frame;
+        bed.units.home[0] = home;
+        let goal = frame + home;
+        let mut row = Row::of(&bed, 0);
+        let (at, through) = {
+            let f = bed.field();
+            let mut s = row.soldier();
+            let st = super::super::begin(&f, &mut s);
+            off_route::<false>(&f, &mut s, &st, goal, f.paths.nav.expect("the obstacle map has a grid"))
+        };
+        // The next tick is no look of his: he walks on what he chose.
+        bed.tick = 1;
+        let f = bed.field();
+        let mut s = row.soldier();
+        let st = super::super::begin(&f, &mut s);
+        let kept = off_route::<false>(&f, &mut s, &st, goal, f.paths.nav.expect("the obstacle map has a grid"));
+        assert_eq!(kept, (at, through), "between looks he keeps his choice");
+        (goal, at, p, through, row.way)
+    }
+
+    /// A slot on open ground is where he goes. A slot in the wall's stone,
+    /// or across the wall from his regiment, is not: he goes to open
+    /// ground on his regiment's side of the wall, on the line from its
+    /// frame point to the slot, that he and the frame point both walk to
+    /// straight, and stands there.
+    #[test]
+    fn a_slot_in_stone_or_across_it_sends_him_to_the_edge_of_his_rank() {
+        let nav = crate::nav::NavGrid::build(&crate::terrain::build_terrain(crate::terrain::MapKind::Obstacles)).expect("a grid");
+        let frame = Vec2::new(100.0, -306.0);
+        let (goal, at, _, through, way) = sent_to(Vec2::new(10.0, 2.0));
+        assert_eq!((at, through), (goal, false), "a slot on open ground");
+        assert!(way.x.is_infinite());
+        for (home, what) in [(Vec2::new(10.0, 14.0), "in the stone"), (Vec2::new(10.0, 26.0), "across the wall")] {
+            let (goal, at, p, through, way) = sent_to(home);
+            assert!(!nav.walk_line_whole(p, goal), "the slot {what} is a straight walk");
+            assert!(at != goal && !through && way == at, "{what}: he goes to {at}");
+            assert!(RANK_EDGES.iter().any(|&t| frame.lerp(goal, t) == at), "{what}: {at} is no point of the line to his slot");
+            assert!(at.y < -296.0, "{what}: {at} is not south of the wall");
+            assert!(nav.walk_line_whole(p, at) && nav.walk_line_whole(at, frame), "{what}: {at} is cut off");
         }
     }
 
