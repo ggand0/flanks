@@ -151,7 +151,7 @@ struct PullVertex {
 // (forward, back, either side), how far any drawn corner reached from his
 // position in his facing frame: forward, back, right, left, up, down, as
 // float bits.
-@group(3) @binding(10) var<storage, read_write> bound_reach: array<atomic<u32>, 144>;
+@group(3) @binding(10) var<storage, read_write> bound_reach: array<atomic<u32>>;
 
 fn measure_reach(placed: vec3<f32>) {
     let d = placed - pose_at(P_POS).xyz;

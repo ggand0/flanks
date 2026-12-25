@@ -1200,8 +1200,9 @@ fn refresh_control_buttons(
     // One pass over the controllable selection accumulates every
     // all-in-mode flag the buttons need (no per-frame Vec).
     let (mut any, mut all_wall, mut all_loose, mut all_hold) = (false, true, true, true);
-    let (mut any_wall, mut all_spear) = (false, true);
-    let (mut any_archer, mut all_faw, mut all_skirm, mut all_melee) = (false, true, true, true);
+    let (mut any_wall, mut any_loose, mut all_spear) = (false, false, true);
+    let (mut any_archer, mut any_sidearm, mut all_faw, mut all_skirm, mut all_melee) =
+        (false, false, true, true, true);
     for g in selection.picked_controllable(&groups) {
         let gd = &groups.list[g];
         any = true;
@@ -1209,6 +1210,9 @@ fn refresh_control_buttons(
             any_archer = true;
             all_faw &= gd.fire_at_will;
             all_skirm &= gd.skirmish.mode;
+        }
+        if crate::unit_types::has_sidearm(gd.kind) {
+            any_sidearm = true;
             all_melee &= gd.melee;
         }
         // The Wall button reads the kinds that form one.
@@ -1217,33 +1221,34 @@ fn refresh_control_buttons(
             all_wall &= gd.chosen_spacing() == FormSpacing::Wall;
             all_spear &= crate::unit_types::is_spearwall(gd.kind);
         }
-        all_loose &= gd.chosen_spacing() == FormSpacing::Loose;
+        if crate::unit_types::can_loose(gd.kind) {
+            any_loose = true;
+            all_loose &= gd.chosen_spacing() == FormSpacing::Loose;
+        }
         all_hold &= gd.hold;
     }
     let archer_btn = |btn: ControlButton| {
         matches!(
             btn,
-            ControlButton::Form(FormCmd::FireAtWill)
-                | ControlButton::Form(FormCmd::Skirmish)
-                | ControlButton::Form(FormCmd::Melee)
+            ControlButton::Form(FormCmd::FireAtWill) | ControlButton::Form(FormCmd::Skirmish)
         )
     };
     let active_of = |btn: ControlButton| match btn {
         ControlButton::Halt => false,
         ControlButton::Form(FormCmd::Wall) => any_wall && all_wall,
-        ControlButton::Form(FormCmd::Loose) => all_loose,
+        ControlButton::Form(FormCmd::Loose) => any_loose && all_loose,
         ControlButton::Form(FormCmd::Hold) => all_hold,
         ControlButton::Form(FormCmd::FireAtWill) => any_archer && all_faw,
         ControlButton::Form(FormCmd::Skirmish) => any_archer && all_skirm,
-        ControlButton::Form(FormCmd::Melee) => any_archer && all_melee,
+        ControlButton::Form(FormCmd::Melee) => any_sidearm && all_melee,
     };
 
     let mut hovered: Option<ControlButton> = None;
     for (btn, interaction, mut bg, mut node) in &mut query {
-        // Swords Out is the archers' button alone: with no archer in the
+        // Swords Out is for kinds with a sidearm: without one in the
         // selection it leaves the bar (Display, so the row closes up),
         // since a drawn sword on a knight's card reads as his state.
-        let shown = *btn != ControlButton::Form(FormCmd::Melee) || any_archer;
+        let shown = *btn != ControlButton::Form(FormCmd::Melee) || any_sidearm;
         let display = if shown { Display::Flex } else { Display::None };
         if node.display != display {
             node.display = display;
@@ -1252,7 +1257,14 @@ fn refresh_control_buttons(
             hovered = Some(*btn);
         }
         let wall_btn = *btn == ControlButton::Form(FormCmd::Wall);
-        let want = if !any || (archer_btn(*btn) && !any_archer) || (wall_btn && !any_wall) {
+        let loose_btn = *btn == ControlButton::Form(FormCmd::Loose);
+        let melee_btn = *btn == ControlButton::Form(FormCmd::Melee);
+        let want = if !any
+            || (archer_btn(*btn) && !any_archer)
+            || (melee_btn && !any_sidearm)
+            || (wall_btn && !any_wall)
+            || (loose_btn && !any_loose)
+        {
             BTN_DISABLED
         } else {
             match (active_of(*btn), interaction) {
@@ -1273,7 +1285,7 @@ fn refresh_control_buttons(
     let wall_spear = any_wall && all_spear;
     for (icon, mut vis) in &mut icons {
         let alt_wanted = match icon.btn {
-            ControlButton::Form(FormCmd::Loose) => any && all_loose,
+            ControlButton::Form(FormCmd::Loose) => any_loose && all_loose,
             ControlButton::Form(FormCmd::Wall) => wall_spear,
             _ => false,
         };

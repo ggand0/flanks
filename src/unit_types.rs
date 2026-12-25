@@ -228,11 +228,23 @@ pub fn has_missile(kind: u8) -> bool {
     TYPES[kind as usize].missile.is_some()
 }
 
+/// Whether a kind carries a sidearm to draw in melee.
+#[inline]
+pub fn has_sidearm(kind: u8) -> bool {
+    TYPES[kind as usize].missile.is_some_and(|m| m.sidearm)
+}
+
 /// Whether a kind forms a wall of either sort under Wall order.
 #[inline]
 pub fn can_wall(kind: u8) -> bool {
     let caps = &TYPES[kind as usize].formation;
     caps.shieldwall || caps.spearwall
+}
+
+/// Whether a kind takes loose order.
+#[inline]
+pub fn can_loose(kind: u8) -> bool {
+    TYPES[kind as usize].formation.loose
 }
 
 /// Whether the wall a kind forms is a spearwall.

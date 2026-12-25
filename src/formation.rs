@@ -1079,12 +1079,20 @@ pub fn apply_formation_cmd(
         return;
     }
 
-    // The F key is one key for the whole selection: the wall on the
-    // swordsmen and spearmen, the swords on the archers, who form no wall.
-    if cmd == FormCmd::Wall
-        && picked.iter().any(|&g| crate::unit_types::has_missile(groups.list[g].kind))
-    {
-        apply_formation_cmd(FormCmd::Melee, selection, groups);
+    // The F key is one key for the whole selection: the wall on the kinds
+    // that form one, and sidearms out on the shooters that form no wall.
+    if cmd == FormCmd::Wall {
+        let sidearms: Vec<usize> = picked
+            .iter()
+            .copied()
+            .filter(|&g| {
+                let kind = groups.list[g].kind;
+                crate::unit_types::has_sidearm(kind) && !crate::unit_types::can_wall(kind)
+            })
+            .collect();
+        if !sidearms.is_empty() {
+            toggle_archers(FormCmd::Melee, sidearms, groups);
+        }
     }
     match cmd {
         FormCmd::Wall | FormCmd::Loose => toggle_spacing(cmd, &picked, groups),
@@ -1103,7 +1111,7 @@ fn toggle_spacing(cmd: FormCmd, picked: &[usize], groups: &mut Groups) {
         .copied()
         .filter(|&g| {
             let kind = groups.list[g].kind;
-            if wall { crate::unit_types::can_wall(kind) } else { crate::unit_types::TYPES[kind as usize].formation.loose }
+            if wall { crate::unit_types::can_wall(kind) } else { crate::unit_types::can_loose(kind) }
         })
         .collect();
     if picked.is_empty() {
@@ -1167,7 +1175,14 @@ fn toggle_archers(cmd: FormCmd, picked: Vec<usize>, groups: &mut Groups) {
     // Archer toggles; melee regiments in the selection ignore them.
     let archers: Vec<usize> = picked
         .into_iter()
-        .filter(|&g| crate::unit_types::has_missile(groups.list[g].kind))
+        .filter(|&g| {
+            let kind = groups.list[g].kind;
+            if cmd == FormCmd::Melee {
+                crate::unit_types::has_sidearm(kind)
+            } else {
+                crate::unit_types::has_missile(kind)
+            }
+        })
         .collect();
     if archers.is_empty() {
         return;
