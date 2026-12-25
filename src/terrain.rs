@@ -1094,9 +1094,31 @@ impl Terrain {
         }
     }
 
-    /// Carve a crater: smooth depression + small raised rim. Marks chunks dirty.
+    /// Whether the ground at vertex `(x, z)` carries the town's stone: a
+    /// cell at the vertex reaches into a block of the wall's pieces
+    /// (town_layout.rs `FineGround::by_a_piece`). The pieces, their floors
+    /// and their stone columns stand at fixed heights over the drawn ground
+    /// (`ground_at`), which reads the four vertices of a cell. A cell is no
+    /// wider than a block, so a cell that reaches into a block has a corner
+    /// in it: the vertex or one of its eight neighbours.
+    fn holds_stone(&self, x: usize, z: usize) -> bool {
+        let Some(fine) = self.fine.as_ref() else {
+            return false;
+        };
+        let (x1, z1) = ((x + 1).min(self.verts_x - 1), (z + 1).min(self.verts_z - 1));
+        (z.saturating_sub(1)..=z1).any(|vz| {
+            (x.saturating_sub(1)..=x1).any(|vx| {
+                let p = self.origin + Vec2::new(vx as f32, vz as f32) * CELL;
+                fine.by_a_piece(p.x, p.y)
+            })
+        })
+    }
+
+    /// Carve a crater: smooth depression + small raised rim. Marks chunks
+    /// dirty. A vertex whose ground carries the town's stone
+    /// (`holds_stone`) keeps its height, so the stone stays on its ground,
+    /// and a crater that moves no vertex leaves the terrain as it was.
     pub fn carve_crater(&mut self, center: Vec2, radius: f32, depth: f32) {
-        self.deformed = true;
         let rim_r = radius * 1.35;
         let gmin = ((center - rim_r - self.origin) / CELL).floor();
         let gmax = ((center + rim_r - self.origin) / CELL).ceil();
@@ -1105,6 +1127,7 @@ impl Terrain {
         let x1 = (gmax.x as usize).min(self.verts_x - 1);
         let z1 = (gmax.y as usize).min(self.verts_z - 1);
         let mut risen = 0.0f32;
+        let mut any_changed = false;
         for z in z0..=z1 {
             for x in x0..=x1 {
                 let p = self.origin + Vec2::new(x as f32, z as f32) * CELL;
@@ -1118,6 +1141,10 @@ impl Terrain {
                 } else {
                     continue;
                 };
+                if self.holds_stone(x, z) {
+                    continue;
+                }
+                any_changed = true;
                 self.heights[z * self.verts_x + x] += dh;
                 risen = risen.max(dh);
                 if let Some(ground) = &mut self.ground {
@@ -1125,6 +1152,10 @@ impl Terrain {
                 }
             }
         }
+        if !any_changed {
+            return;
+        }
+        self.deformed = true;
         self.ground_risen += risen;
         // Refresh the blocked mask over the touched area (one vertex of
         // margin: the slope rule reads 4-neighbors). Maps without
@@ -2668,6 +2699,70 @@ mod tests {
             assert_eq!(positions[z * 33 + 32], right_positions[z * 33]);
             assert_eq!(normals[z * 33 + 32], right_normals[z * 33]);
         }
+    }
+
+    /// A crater on the curtain wall carves the grass beside it and leaves
+    /// the ground the wall's stone stands on as it was: every vertex in a
+    /// block of the pieces keeps its height, and so does the drawn ground
+    /// under every cell of those blocks. A crater that lies on the stone
+    /// alone changes nothing and marks nothing.
+    #[test]
+    fn a_crater_leaves_the_ground_under_the_stone() {
+        let mut terrain = build_terrain(MapKind::WallDebug);
+        let fine = terrain.fine().expect("the map has the wall's pieces").clone();
+        let center = Vec2::new(0.0, crate::town_layout::WALL_Z);
+        let (radius, depth) = (10.0f32, 2.0f32);
+        let rim_r = radius * 1.35;
+        let (heights, ground) = (terrain.heights.clone(), terrain.ground_heights().to_vec());
+        let (nx, nz) = fine.dims();
+        let under_stone: Vec<(Vec2, f32)> = (0..nz)
+            .flat_map(|k| (0..nx).map(move |i| (i, k)))
+            .map(|(i, k)| fine.cell_centre(i, k))
+            .filter(|c| fine.by_a_piece(c.x, c.y) && c.distance(center) < 2.0 * radius)
+            .map(|c| (c, terrain.ground_at(c.x, c.y)))
+            .collect();
+        assert!(!under_stone.is_empty(), "the crater is on the wall");
+
+        terrain.carve_crater(center, radius, depth);
+        let (mut kept, mut carved) = (0, 0);
+        for z in 0..terrain.verts_z {
+            for x in 0..terrain.verts_x {
+                let idx = z * terrain.verts_x + x;
+                let p = terrain.origin + Vec2::new(x as f32, z as f32) * CELL;
+                let d = p.distance(center);
+                let moved = (terrain.heights[idx] - heights[idx], terrain.ground_heights()[idx] - ground[idx]);
+                if fine.by_a_piece(p.x, p.y) {
+                    assert_eq!(moved, (0.0, 0.0), "the vertex at {p} is by a piece");
+                    kept += usize::from(d < radius);
+                } else if !terrain.holds_stone(x, z) && d < rim_r {
+                    // Open grass goes down by the bowl's depth there, or
+                    // up by the rim's rise.
+                    let dh = if d < radius {
+                        let t = 1.0 - (d / radius) * (d / radius);
+                        -depth * t * t
+                    } else {
+                        let t = (d - radius) / (rim_r - radius);
+                        depth * 0.12 * (1.0 - t * t)
+                    };
+                    assert_eq!(terrain.heights[idx], heights[idx] + dh, "the vertex at {p} is open grass");
+                    assert_eq!(moved.0, moved.1);
+                    carved += usize::from(dh != 0.0);
+                }
+            }
+        }
+        assert!(kept > 0 && carved > 0, "{kept} vertices by a piece in the bowl and {carved} on open grass in the crater");
+        for (c, was) in under_stone {
+            assert_eq!(terrain.ground_at(c.x, c.y), was, "the drawn ground under the stone at {c}");
+        }
+        assert!(terrain.is_deformed());
+        assert!(terrain.dirty.iter().any(|&d| d));
+
+        let mut terrain = build_terrain(MapKind::WallDebug);
+        terrain.carve_crater(center, 1.5, depth);
+        assert!(!terrain.is_deformed(), "a crater on the stone alone carves nothing");
+        assert_eq!(terrain.heights, heights);
+        assert_eq!(terrain.ground_risen(), 0.0);
+        assert!(terrain.dirty.iter().all(|&d| !d));
     }
 
     #[test]
