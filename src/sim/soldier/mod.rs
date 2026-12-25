@@ -9,6 +9,8 @@ use crate::sim::damage::DamageEvent;
 use crate::spatial::SpatialGrid;
 use crate::terrain::Terrain;
 
+#[cfg(test)]
+mod bed;
 mod body;
 mod contact;
 mod fight;

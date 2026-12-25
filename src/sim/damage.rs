@@ -531,6 +531,18 @@ impl Apply<'_, '_> {
             return;
         }
         let (pos_prev, yaw) = (self.pos_prev, self.yaw);
+        // On a map with cliffs two men close in plan may stand a storey
+        // apart, one on the wall's walk and one at its foot: no warning
+        // and no blow passes between them.
+        if self.ctx.terrain.kind.has_blocked_ground()
+            && crate::sim::soldier::levels_apart(
+                pos_prev[v].y - pos_prev[a].y,
+                crate::unit_types::half_height(self.kind[v] as usize),
+                crate::unit_types::half_height(self.kind[a] as usize),
+            )
+        {
+            return;
+        }
         let fwd = Vec2::new(yaw[v].sin(), yaw[v].cos());
         let dir = (pos_prev[a].xz() - pos_prev[v].xz()).normalize_or_zero();
         let along = fwd.dot(dir);
@@ -916,5 +928,68 @@ impl Apply<'_, '_> {
             }
         }
         (dmg, died)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::terrain::{build_terrain, MapKind};
+    use crate::town_layout::{WALK, WALL_Z};
+    use crate::unit_types::KIND_LIGHT;
+
+    /// A soldier at the foot of the wall facing an enemy half a metre in
+    /// front of him in plan, `up` metres above him, both ready; the
+    /// enemy's warning of a swing and then his blow are applied. Returns
+    /// the soldier's swing state after the warning, and after the blow his
+    /// health against a full one and his flash.
+    fn struck(up: f32) -> (u8, f32, f32, u8) {
+        let terrain = build_terrain(MapKind::WallDebug);
+        let foot = Vec2::new(0.0, WALL_Z - 6.0);
+        let mut units = Units::default();
+        crate::units::push_unit(&mut units, &terrain, 0, 0, KIND_LIGHT, 0, foot.x, foot.y, foot);
+        crate::units::push_unit(&mut units, &terrain, 1, 1, KIND_LIGHT, 1, foot.x, foot.y + 0.5, foot);
+        for k in 0..2 {
+            units.swing[k] = crate::units::SWING_READY;
+            units.swing_t[k] = 0;
+            units.yaw[k] = 0.0;
+        }
+        let above = units.pos[0] + Vec3::new(0.0, up, 0.5);
+        units.pos[1] = above;
+        units.pos_prev[1] = above;
+        let mut groups = Groups {
+            list: vec![crate::orders::GroupData::new(0, KIND_LIGHT, foot, 1), crate::orders::GroupData::new(1, KIND_LIGHT, foot, 1)],
+        };
+        let ctx = ApplyContext {
+            wall: &[0, 0],
+            fat_nocharge: &[false, false],
+            bounds_min: terrain.min(),
+            bounds_max: terrain.max(),
+            combat_scale: 1.0,
+            tick_seed: 1,
+            terrain: &terrain,
+            dt: 1.0 / 30.0,
+        };
+        let (mut cstats, mut dir_stats) = (crate::combat::CombatStats::default(), DirTestStats::default());
+        let event = |warn: u8| DamageEvent { victim: 0, attacker: 1, jit: 1.0, charge: false, impale: false, warn, chain: 0 };
+        apply_damage(&mut [vec![event(8)]], &mut units, &mut groups, &ctx, &mut cstats, &mut dir_stats, None);
+        let answer = units.swing[0] & crate::units::SWING_STATE_MASK;
+        units.swing[0] = crate::units::SWING_READY;
+        let full = units.hp[0];
+        apply_damage(&mut [vec![event(0)]], &mut units, &mut groups, &ctx, &mut cstats, &mut dir_stats, None);
+        (answer, units.hp[0], full, units.flash[0])
+    }
+
+    /// An enemy on the ground in front of a soldier warns him and strikes
+    /// him: he raises his guard, and the blow hurts him or is turned. The
+    /// same enemy on the wall's walk above him does neither.
+    #[test]
+    fn no_warning_and_no_blow_passes_between_levels() {
+        let (answer, hp, full, flash) = struck(0.0);
+        assert_eq!(answer, crate::units::SWING_DEFEND, "he answers the man in front of him");
+        assert!(hp < full || flash != 0, "the blow reaches him");
+        let (answer, hp, full, flash) = struck(WALK);
+        assert_eq!(answer, crate::units::SWING_READY, "he answers the man above him");
+        assert_eq!((hp, flash), (full, 0), "the blow from above reaches him");
     }
 }

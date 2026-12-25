@@ -1432,7 +1432,6 @@ pub(super) fn close_in(f: &Field, s: &mut Soldier, st: &mut Step) {
 /// whether that is the one he remembers.
 #[inline]
 fn close_target(f: &Field, s: &Soldier, st: &Step) -> (u32, bool) {
-    let Field { pos_prev, .. } = *f;
     let committed = st.fight.committed;
     let best_idx = st.foe.best_idx;
     let crowd = st.scan.crowd;
@@ -1442,7 +1441,10 @@ fn close_target(f: &Field, s: &Soldier, st: &Step) -> (u32, bool) {
     // lines stay joined instead of settling at the separation standoff just
     // outside sword range. Close toward the LOCKED swing target when there is
     // one — the per-tick nearest enemy flips in a clog and flip-flopping the
-    // close direction reads as twitch. Falls back to the far-acquisition memo
+    // close direction reads as twitch. A lock stands only on a living enemy
+    // on his level and near him (`lock_stands`): the man may have died, or
+    // a death sweep may have put somebody else in his row. Falls back to
+    // the far-acquisition memo
     // in `target` when the near scan is empty AND the unit is in open space —
     // in a dense press the memo would let second ranks drive through the jam
     // and compress the crowd into overlap. The memo may be stale after
@@ -1453,18 +1455,39 @@ fn close_target(f: &Field, s: &Soldier, st: &Step) -> (u32, bool) {
     // against the chase. Under the friction contact's brake a joining
     // soldier's walk to the enemy he remembers comes from `drive`
     // (`join_goal`), and this does not run for him.
-    if *s.swing & crate::units::SWING_STATE_MASK
-        != crate::units::SWING_READY
-        && (*s.target as usize) < pos_prev.len()
-    {
-        (*s.target, false)
+    let swinging = *s.swing & crate::units::SWING_STATE_MASK != crate::units::SWING_READY;
+    let locked = swinging && lock_stands(f, s.i, st.p, *s.target);
+    let remembers = !joins_as_walker() && crowd < st.scan.brake.0 && committed;
+    close_choice(locked, *s.target, best_idx, remembers)
+}
+
+/// `close_target`'s choice: the locked swing target while the lock
+/// stands, else the enemy in reach, else the enemy he remembers.
+#[inline(always)]
+fn close_choice(locked: bool, target: u32, best_idx: u32, remembers: bool) -> (u32, bool) {
+    if locked {
+        (target, false)
     } else if best_idx != u32::MAX {
         (best_idx, false)
-    } else if !joins_as_walker() && crowd < st.scan.brake.0 && committed {
-        (*s.target, true)
+    } else if remembers {
+        (target, true)
     } else {
         (u32::MAX, false)
     }
+}
+
+/// Whether soldier `i` at `p` can keep closing on the man in row `t`, the
+/// target of his swing: a living enemy on his level (`Levels`) within
+/// the short look and a metre. The row is read as it is this tick, so a
+/// comrade or a far enemy moved into it by a death sweep does not count.
+#[inline]
+fn lock_stands(f: &Field, i: usize, p: Vec2, t: u32) -> bool {
+    let near = WIDE_ACQUIRE_R + 1.0;
+    (t as usize) < f.pos_prev.len()
+        && f.death_snap[t as usize] == 0
+        && f.team[t as usize] != f.team[i]
+        && f.pos_prev[t as usize].xz().distance_squared(p) <= near * near
+        && !Levels::new(f, i).apart(f, t)
 }
 
 /// Closing on `close_to` to his weapon's length, or stepping back to it
@@ -1614,5 +1637,70 @@ fn join_the_fight(f: &Field, s: &Soldier, st: &Step, d_surge: Vec2, desired: &mu
                 sidestep(i, tick, left_blocked, right_blocked, side_dir)
             };
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::bed::{Bed, Man};
+    use super::*;
+    use crate::terrain::MapKind;
+    use crate::town_layout::{WALK, WALL_Z};
+    use crate::unit_types::KIND_LIGHT;
+
+    fn man(team: u8, feet: Vec3) -> Man {
+        Man { team, kind: KIND_LIGHT, group: team as u32, feet }
+    }
+
+    /// A lock that stands is closed on; one that does not gives way to
+    /// the enemy in reach, and with nobody in reach to the enemy he
+    /// remembers, when he may go to one.
+    #[test]
+    fn a_lock_that_fell_gives_way_to_the_enemy_in_reach() {
+        assert_eq!(close_choice(true, 7, 3, true), (7, false));
+        assert_eq!(close_choice(false, 7, 3, true), (3, false));
+        assert_eq!(close_choice(false, 7, u32::MAX, true), (7, true));
+        assert_eq!(close_choice(false, 7, u32::MAX, false), (u32::MAX, false));
+    }
+
+    /// A soldier's lock stands on a living enemy a metre off; it falls
+    /// when that man is dying, when his row holds a comrade, and when it
+    /// holds an enemy 30 m away, as a death sweep can leave it.
+    #[test]
+    fn a_lock_stands_only_on_a_living_enemy_near_him() {
+        let at = Vec3::new(0.0, 0.0, 40.0);
+        let mut bed = Bed::new(
+            MapKind::Grassland,
+            2,
+            &[
+                man(0, at),
+                man(1, at + Vec3::new(0.0, 0.0, 1.0)),
+                man(0, at + Vec3::new(1.0, 0.0, 0.0)),
+                man(1, at + Vec3::new(0.0, 0.0, 30.0)),
+            ],
+        );
+        let p = at.xz();
+        assert!(lock_stands(&bed.field(), 0, p, 1));
+        assert!(!lock_stands(&bed.field(), 0, p, 2), "a comrade");
+        assert!(!lock_stands(&bed.field(), 0, p, 3), "an enemy 30 m away");
+        assert!(!lock_stands(&bed.field(), 0, p, 9), "no such row");
+        bed.units.death_t[1] = 5;
+        assert!(!lock_stands(&bed.field(), 0, p, 1), "a dying man");
+    }
+
+    /// At the foot of the wall a soldier's lock does not stand on an
+    /// enemy on the walk above him, a metre off in plan, and stands on
+    /// one beside him on the ground.
+    #[test]
+    fn a_lock_does_not_stand_across_levels() {
+        let foot = Vec3::new(0.0, 0.0, WALL_Z - 6.0);
+        let bed = Bed::new(
+            MapKind::WallDebug,
+            2,
+            &[man(0, foot), man(1, foot + Vec3::new(0.0, WALK, 1.0)), man(1, foot + Vec3::new(1.0, 0.0, 0.0))],
+        );
+        let f = bed.field();
+        assert!(!lock_stands(&f, 0, foot.xz(), 1), "the man on the walk");
+        assert!(lock_stands(&f, 0, foot.xz(), 2), "the man beside him");
     }
 }
