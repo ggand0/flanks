@@ -1342,10 +1342,17 @@ fn fill_lane_slots(mut units: ResMut<Units>, mut groups: ResMut<Groups>, terrain
             let keep = matches!(gd.order, Some(crate::orders::Order::Attack(_))) || (u >= lo - half && u <= hi + half);
             if keep {
                 let d = gd.lane.walk.as_mut().expect("walk_of").rebase(at);
+                // Its living men's `home` moves with the spots' origin, so
+                // its slots count as dealt again (`GroupData::slots_dealt`).
+                let mut shifted = false;
                 for i in 0..units.len() {
                     if units.group[i] == g as u32 && units.death_t[i] == 0 {
                         units.home[i] += d;
+                        shifted = true;
                     }
+                }
+                if shifted && d != Vec2::ZERO {
+                    gd.slots_dealt = gd.slots_dealt.wrapping_add(1);
                 }
             }
         }
@@ -1897,5 +1904,43 @@ mod tests {
         line.files = 200;
         assert!(least_open_growth(&line, false, true).is_none());
         assert!(choose_open(&line, false, true, OPEN_ROOM_MAX, OPEN_ROOM_MAX).is_none());
+    }
+    /// A unit standing in its spots on the walk whose point moves within
+    /// its own stretch keeps its spots: they are measured from the new
+    /// point, each man's `home` with them, and its slots count as dealt
+    /// again. With the point where it was, nothing is dealt.
+    #[test]
+    fn spots_measured_from_a_new_point_count_as_slots_dealt_again() {
+        let terrain = crate::terrain::build_terrain(crate::terrain::MapKind::WallDebug);
+        let at = Vec2::new(60.0, crate::town_layout::WALL_Z);
+        let pitch = lane_pitch(FormSpacing::Normal, crate::unit_types::KIND_ARCHER);
+        let stagger = lane_stagger(FormSpacing::Normal, crate::unit_types::KIND_ARCHER);
+        let slots = slot_offsets(24, 8, pitch, stagger);
+        let u0 = crate::town_layout::lane_u(at.x) - 3.5 * pitch.x;
+        let units = on_walk(at, &slots, &slots);
+        let mut gd = GroupData::new(0, crate::unit_types::KIND_ARCHER, at, 24);
+        (gd.shape, gd.files, gd.lane.active, gd.facing) = (FormShape::Rect, 8, true, walk_facing());
+        gd.lane.walk = Some(WalkSpots::new(at, slots.clone(), u0, FormSpacing::Normal, crate::unit_types::KIND_ARCHER));
+        // A halt half a file along the walk from the spots' origin.
+        let to = at + Vec2::new(0.5 * pitch.x, 0.0);
+        (gd.anchor, gd.centroid) = (to, to);
+
+        let mut world = World::new();
+        world.insert_resource(units);
+        world.insert_resource(Groups { list: vec![gd] });
+        world.insert_resource(terrain);
+        let mut system = IntoSystem::into_system(fill_lane_slots);
+        system.initialize(&mut world);
+        system.run((), &mut world).expect("the lane system runs");
+        {
+            let gd = &world.resource::<Groups>().list[0];
+            assert_eq!(gd.lane.walk.as_ref().expect("spots").at, to);
+            assert_eq!(gd.slots_dealt, 1);
+            assert!(!gd.reform, "its spots are kept, not laid again");
+            let units = world.resource::<Units>();
+            assert!((0..24).all(|k| units.home[k] == slots[k] + (at - to)), "every place stays where it is on the walk");
+        }
+        system.run((), &mut world).expect("the lane system runs");
+        assert_eq!(world.resource::<Groups>().list[0].slots_dealt, 1);
     }
 }

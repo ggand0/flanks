@@ -1135,8 +1135,10 @@ fn charge_phase(
         >= if group.charge.active { CRASH_STALL } else { crate::sim::soldier::GOING_SPEED };
 
     // Charge phase: explicit attack order, inside charge range of the
-    // target, not yet in contact, and running at it.
-    let charging = if engaged || group.state.is_broken() {
+    // target, not yet in contact, and running at it. An exhausted
+    // regiment has no charge (`fatigue::cannot_charge`): no charge pace,
+    // no sprint, no cries and no charge's fatigue.
+    let charging = if engaged || group.state.is_broken() || crate::fatigue::cannot_charge(group.fatigue) {
         group.charge.refused = false;
         false
     } else if let Some(crate::orders::Order::Attack(t)) = group.order {
@@ -1590,5 +1592,51 @@ mod tests {
         let on_plain = Vec2::new(-105.0, at.y + 30.0);
         let beside = frame_at_contact(at, floor, facing + std::f32::consts::PI, on_plain, 3, Some(&nav));
         assert!(beside.contact.reach, "open ground lies between the block and its target");
+    }
+    /// A regiment under an attack order closing on its target at 5 m/s,
+    /// 40 m off and not yet engaged, after the charge phase: its charge
+    /// flag.
+    fn charges_at(fatigue: f32) -> bool {
+        let (at, target, f) = (Vec2::ZERO, Vec2::new(0.0, 40.0), Vec2::Y);
+        let mut group = crate::orders::GroupData::new(0, crate::unit_types::KIND_HEAVY, at, 200);
+        group.shape = crate::formation::FormShape::Rect;
+        group.files = 20;
+        group.centroid = at;
+        group.order = Some(crate::orders::Order::Attack(1));
+        group.charge.approach_speed = 5.0;
+        group.fatigue = fatigue;
+        let units = Units::default();
+        let cols = SumColumns::of(&units);
+        let own = regiment_sums(&cols, &[], (at, Vec2::ZERO, f, Some(1), false), &[], None, None);
+        let other = regiment_sums(&cols, &[], (target, Vec2::ZERO, -f, None, false), &[], None, None);
+        let sums = [own, other];
+        let cents = [at, target];
+        let prev_cents = [at - f * 5.0 * TICK_DT, target];
+        let tk = GroupsTick {
+            sums: &sums,
+            counts: &[200, 200],
+            fighting: &[false, false],
+            cents: &cents,
+            teams: &[0, 1],
+            broken: &[false, false],
+            prev_cents: &prev_cents,
+            fwd: &[f, -f],
+            attack_target: &[Some(1), None],
+            open: &[Vec::new(), Vec::new()],
+            frame_lines: &[None, None],
+            nav: None,
+        };
+        charge_phase(0, &mut group, &tk, false, false);
+        group.charge.active
+    }
+
+    /// A regiment running at its attack target inside charge range
+    /// charges, tired or not, up to the exhausted band; an exhausted one
+    /// does not.
+    #[test]
+    fn an_exhausted_regiment_closing_on_its_target_does_not_charge() {
+        assert!(charges_at(0.0));
+        assert!(charges_at(84.0), "very tired: it charges");
+        assert!(!charges_at(90.0), "exhausted: no charge");
     }
 }

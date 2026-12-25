@@ -616,9 +616,7 @@ fn change_state(gi: usize, g: &mut crate::orders::GroupData, eff: f32, tick: u32
             if eff <= ROUT_AT && !g.steadfast {
                 let held = g.break_ticks as f32 * dt;
                 if held >= BREAK_HOLD_S {
-                    g.state = RegState::Routing { since: tick };
-                    g.order = None;
-                    g.break_ticks = 0;
+                    g.on_break(tick);
                     info!(
                         "regiment {gi} BREAKS at morale {eff:.1} ({} of {} left)",
                         g.count, g.initial_count
@@ -637,16 +635,7 @@ fn change_state(gi: usize, g: &mut crate::orders::GroupData, eff: f32, tick: u32
             } else if (tick - since) as f32 * dt > RALLY_DELAY && eff > RALLY_AT {
                 // The situation genuinely improved: clear of enemies,
                 // contagion faded, the level climbed back. Rally.
-                g.state = RegState::Steady;
-                g.anchor = g.centroid;
-                // Re-dress the ranks where the rout ended, facing
-                // back the way they fled from.
-                g.facing = if g.team == 0 {
-                    0.0
-                } else {
-                    std::f32::consts::PI
-                };
-                g.reform = true;
+                g.on_rally();
                 info!(
                     "regiment {gi} rallies at morale {eff:.1} ({} left)",
                     g.count
@@ -751,5 +740,35 @@ mod tests {
         // The winning bonus runs from 0 up to a cap of EXCHANGE_WINNING
         // (+6); off both ends for the same reason as the losing test.
         assert!(f.exchange > 0.5 && f.exchange < EXCHANGE_WINNING - 0.5, "exchange {}", f.exchange);
+    }
+    /// Archers on a skirmish run whose morale sinks under the rout line
+    /// break with no order, no run and nothing parked; once the level is
+    /// back over the rally line they rally with no order where the rout
+    /// took them.
+    #[test]
+    fn a_break_ends_a_skirmish_run_and_a_rally_gives_no_order() {
+        use crate::orders::Order;
+        let mut g = GroupData::new(0, crate::unit_types::KIND_ARCHER, Vec2::ZERO, 200);
+        g.skirmish.active = true;
+        g.skirmish.saved = Some(Order::Move(Vec2::new(0.0, 250.0)));
+        g.order = Some(Order::Move(Vec2::new(0.0, -90.0)));
+        g.auto_order = true;
+        let mut tick = 0;
+        while !g.state.is_broken() {
+            change_state(0, &mut g, ROUT_AT - 1.0, tick, DT);
+            tick += 1;
+            assert!((tick as f32) * DT < BREAK_HOLD_S + 1.0, "it breaks once the level has held under the line");
+        }
+        assert!(g.order.is_none() && !g.auto_order);
+        assert!(!g.skirmish.active && g.skirmish.saved.is_none() && g.skirmish.hold.is_none());
+        assert!(g.skirmish.mode, "skirmish mode stays on");
+        g.centroid = Vec2::new(0.0, -80.0);
+        while g.state.is_broken() {
+            change_state(0, &mut g, RALLY_AT + 1.0, tick, DT);
+            tick += 1;
+            assert!((tick as f32) * DT < RALLY_DELAY + BREAK_HOLD_S + 2.0, "it rallies after the delay");
+        }
+        assert!(g.state == RegState::Steady && g.order.is_none() && g.reform);
+        assert_eq!(g.anchor, g.centroid);
     }
 }

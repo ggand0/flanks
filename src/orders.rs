@@ -141,15 +141,22 @@ pub struct SkirmishState {
     /// `skirmish_reactions`): the regiment's Move order is the run's,
     /// and its own order waits in `saved`.
     pub active: bool,
-    /// The run's own Move order, so an order anyone else writes during
-    /// the run is noticed and parked.
-    pub to: Option<Vec2>,
     /// The order the run parked, handed back when the run ends.
     pub saved: Option<Order>,
     /// The enemy block in the regiment's path that it stands and shoots
     /// at instead of walking into (the skirmish trigger's third case;
     /// with skirmish off, the attack order's close-in march alone).
     pub hold: Option<u32>,
+}
+
+impl SkirmishState {
+    /// Ends the run and the hold with nothing handed back; `mode` stays as
+    /// the player set it.
+    pub fn clear(&mut self) {
+        self.active = false;
+        self.saved = None;
+        self.hold = None;
+    }
 }
 
 /// An archer regiment's stand-off under an attack order (sim/job.rs).
@@ -414,6 +421,48 @@ impl GroupData {
     #[inline]
     pub fn march_order(&self) -> Option<Order> {
         if self.stands_with_order() { None } else { self.order }
+    }
+
+    /// It breaks on morale tick `tick`: it has no order and no mode of a
+    /// steady regiment, and nothing parked that could hand it an order
+    /// while it runs.
+    pub fn on_break(&mut self, tick: u32) {
+        self.state = RegState::Routing { since: tick };
+        self.break_ticks = 0;
+        self.order = None;
+        self.auto_order = false;
+        self.retarget = false;
+        self.skirmish.clear();
+        self.standoff.clear();
+        self.contact.clear();
+        self.charge.active = false;
+        self.charge.crashing = false;
+        self.charge.crash_ticks = 0;
+        self.charge.refused = false;
+        self.lane.fill = None;
+    }
+
+    /// It rallies where its rout ended: no order, its ranks dressed there
+    /// facing back the way it fled from.
+    pub fn on_rally(&mut self) {
+        self.state = RegState::Steady;
+        self.order = None;
+        self.auto_order = false;
+        self.anchor = self.centroid;
+        self.facing = if self.team == 0 { 0.0 } else { std::f32::consts::PI };
+        self.reform = true;
+    }
+
+    /// It halts where its block stands: its order dropped, and with it
+    /// the stand-off, the skirmish run and the order the run parked.
+    pub fn halt(&mut self) {
+        self.anchor = self.centroid;
+        self.order = None;
+        self.auto_order = false;
+        self.retarget = false;
+        self.lane.fill = None;
+        self.standoff.clear();
+        self.skirmish.clear();
     }
 
     pub fn new(team: u8, kind: u8, anchor: Vec2, count: usize) -> Self {
@@ -1956,9 +2005,7 @@ fn halt_key(
 /// Halt one regiment: its order dropped, its anchor where its block
 /// stands. Shared by `halt_selected` and a setup file's `halt` order.
 pub fn halt_regiment(gd: &mut GroupData) {
-    gd.anchor = gd.centroid;
-    gd.order = None;
-    gd.lane.fill = None;
+    gd.halt();
 }
 
 /// Shared by the Backspace hotkey and the Halt button (unit_cards.rs);

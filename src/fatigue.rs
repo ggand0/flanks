@@ -131,22 +131,68 @@ pub fn update_fatigue(mut groups: ResMut<Groups>, time: Res<Time>) {
         if g.count == 0 {
             continue;
         }
-        let moving = g.order.is_some();
-        let rate = if g.engaged {
-            FAT_FIGHT
-        } else if g.charge.active {
-            FAT_CHARGE
-        } else if g.state.is_broken() || moving {
-            // Broken regiments are running for their lives.
-            FAT_MOVE
-        } else {
-            -FAT_RECOVER
+        tire(g, dt);
+    }
+}
+
+/// One regiment's fatigue over `dt` seconds. A regiment that stands
+/// though it has an order (`GroupData::march_order`: archers standing
+/// off their target or holding at a block in their path, a held contact
+/// frame with nobody fighting) rests like one with no order.
+#[inline]
+fn tire(g: &mut crate::orders::GroupData, dt: f32) {
+    let moving = g.march_order().is_some();
+    let rate = if g.engaged {
+        FAT_FIGHT
+    } else if g.charge.active {
+        FAT_CHARGE
+    } else if g.state.is_broken() || moving {
+        // Broken regiments are running for their lives.
+        FAT_MOVE
+    } else {
+        -FAT_RECOVER
+    };
+    let mult = if rate > 0.0 {
+        TYPES[g.kind as usize].fatigue_rate
+    } else {
+        1.0
+    };
+    g.fatigue = (g.fatigue + rate * mult * dt).clamp(0.0, 100.0);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::orders::{GroupData, Order};
+
+    /// Archers under an attack order who stand off their target, or stand
+    /// at a block in their path, rest as a regiment with no order does;
+    /// archers marching on their target tire.
+    #[test]
+    fn archers_standing_under_an_attack_order_rest() {
+        let archers = || {
+            let mut g = GroupData::new(0, crate::unit_types::KIND_ARCHER, Vec2::ZERO, 200);
+            g.fatigue = 30.0;
+            g.order = Some(Order::Attack(1));
+            g
         };
-        let mult = if rate > 0.0 {
-            TYPES[g.kind as usize].fatigue_rate
-        } else {
-            1.0
-        };
-        g.fatigue = (g.fatigue + rate * mult * dt).clamp(0.0, 100.0);
+        let mut idle = archers();
+        idle.order = None;
+        tire(&mut idle, 1.0);
+        assert!(idle.fatigue < 30.0);
+
+        let mut standing = archers();
+        standing.standoff.active = true;
+        tire(&mut standing, 1.0);
+        assert_eq!(standing.fatigue, idle.fatigue);
+
+        let mut holding = archers();
+        holding.skirmish.hold = Some(1);
+        tire(&mut holding, 1.0);
+        assert_eq!(holding.fatigue, idle.fatigue);
+
+        let mut marching = archers();
+        tire(&mut marching, 1.0);
+        assert!(marching.fatigue > 30.0);
     }
 }

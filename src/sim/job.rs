@@ -1294,10 +1294,14 @@ fn retreat_point(
 
 /// The run ends where the regiment stands: its own order comes back, or
 /// it dresses where it stopped. A regiment that only held (no run, so
-/// no order parked) keeps the order it has.
+/// no order parked) keeps the order it has. A broken or wiped regiment
+/// gets nothing back: its order, anchor and ranks are the rout's.
 pub(crate) fn end_skirmish(gd: &mut GroupData) {
+    if gd.state.is_broken() || gd.count == 0 {
+        gd.skirmish.clear();
+        return;
+    }
     gd.skirmish.hold = None;
-    gd.skirmish.to = None;
     if !gd.skirmish.active {
         return;
     }
@@ -1523,7 +1527,6 @@ fn skirmish_act(gd: &mut GroupData, g: usize, look: SkirmishLook) {
             gd.skirmish.hold = None;
             gd.order = Some(crate::orders::Order::Move(p));
             gd.auto_order = true;
-            gd.skirmish.to = Some(p);
         } else {
             // Cornered: no room to run. The regiment stands and shoots
             // until room appears or the trigger lapses.
@@ -1662,7 +1665,10 @@ fn stand_off(groups: &mut Groups, g: usize, tracks: &crate::arrows::RegTracks, t
     if on_wall {
         // It stands where it is, as a fresh order in range does: the
         // frame freezes where the men stand, and nothing turns. Out of
-        // range its men shoot at will (`bows_target`).
+        // range its men shoot at will (`bows_target`). A regiment in its
+        // spots on the walk keeps its frame at the spots' origin: its
+        // centroid may lie metres off it, in a drum it stands on both
+        // sides of.
         if fresh || !gd.standoff.active {
             info!(
                 "regiment {g} stands on the wall for its target {target} (gap {:.1} m, in range {})",
@@ -1671,7 +1677,7 @@ fn stand_off(groups: &mut Groups, g: usize, tracks: &crate::arrows::RegTracks, t
             );
         }
         let gd = &mut groups.list[g];
-        if (fresh || !gd.standoff.active) && gd.anchor.distance(gd.centroid) > 2.0 {
+        if (fresh || !gd.standoff.active) && gd.lane.walk.is_none() && gd.anchor.distance(gd.centroid) > 2.0 {
             gd.anchor = gd.centroid;
         }
         gd.standoff.target = Some(target);
@@ -2544,5 +2550,109 @@ mod tests {
         assert_eq!((front, back), units_room(&groups, 0, &rect));
         assert_eq!(front, OPEN_ROOM_MAX);
         assert!((back - 5.0).abs() < 1e-4, "the room behind is {back}");
+    }
+    /// Archers in skirmish mode on a run to `to`, their own Move order to
+    /// `own` parked.
+    fn on_a_run(to: Vec2, own: Vec2) -> GroupData {
+        let mut gd = holder(Vec2::ZERO, Vec2::new(3.0, -8.0));
+        gd.skirmish.active = true;
+        gd.skirmish.saved = Some(crate::orders::Order::Move(own));
+        gd.order = Some(crate::orders::Order::Move(to));
+        gd.auto_order = true;
+        gd
+    }
+
+    /// The skirmish pass on tick 0, when regiment 0's look is due, with
+    /// nobody on the wall.
+    fn react(groups: &mut Groups, terrain: &Terrain) {
+        let on_wall = vec![false; groups.list.len()];
+        skirmish_reactions(groups, &crate::arrows::RegTracks::default(), terrain, None, &on_wall, 0);
+    }
+
+    /// A steady regiment whose run ends gets its own order back. One that
+    /// breaks on its run gets none, routing or rallied, and rallies where
+    /// its rout ended.
+    #[test]
+    fn archers_that_break_on_a_skirmish_run_get_no_order_back() {
+        use crate::orders::{Order, RegState};
+        let terrain = build_terrain(MapKind::Grassland);
+        let (to, own) = (Vec2::new(0.0, -90.0), Vec2::new(0.0, 250.0));
+        let mut steady = one(on_a_run(to, own));
+        react(&mut steady, &terrain);
+        assert!(steady.list[0].order == Some(Order::Move(own)), "with no enemy near the run ends and its own order is back");
+
+        let mut groups = one(on_a_run(to, own));
+        groups.list[0].on_break(7);
+        react(&mut groups, &terrain);
+        let gd = &groups.list[0];
+        assert!(gd.state == RegState::Routing { since: 7 });
+        assert!(gd.order.is_none() && gd.skirmish.saved.is_none() && !gd.skirmish.active, "routing: no order, nothing parked");
+        assert!(gd.skirmish.mode, "skirmish mode stays on");
+        // The rout carries it 60 m back before it rallies.
+        groups.list[0].centroid = Vec2::new(3.0, -68.0);
+        groups.list[0].on_rally();
+        react(&mut groups, &terrain);
+        let gd = &groups.list[0];
+        assert!(gd.order.is_none(), "rallied: no order");
+        assert_eq!(gd.anchor, gd.centroid);
+        assert!(gd.reform);
+
+        // A broken regiment that kept a run and a parked order: the end of
+        // the run hands nothing back and leaves its frame alone.
+        let mut gd = on_a_run(to, own);
+        (gd.state, gd.order) = (RegState::Shattered, None);
+        end_skirmish(&mut gd);
+        assert!(gd.order.is_none() && gd.skirmish.saved.is_none() && !gd.skirmish.active);
+        assert_eq!(gd.anchor, Vec2::ZERO);
+        assert!(!gd.reform);
+    }
+
+    /// Archers halted on a skirmish run stand where they are: the order
+    /// the run parked does not come back when the run would have ended.
+    #[test]
+    fn archers_halted_on_a_skirmish_run_keep_no_order() {
+        let terrain = build_terrain(MapKind::Grassland);
+        let mut groups = one(on_a_run(Vec2::new(0.0, -90.0), Vec2::new(0.0, 250.0)));
+        crate::orders::halt_regiment(&mut groups.list[0]);
+        let gd = &groups.list[0];
+        assert!(gd.order.is_none() && gd.skirmish.saved.is_none() && !gd.skirmish.active && !gd.auto_order);
+        assert_eq!(gd.anchor, gd.centroid);
+        react(&mut groups, &terrain);
+        let gd = &groups.list[0];
+        assert!(gd.order.is_none() && gd.skirmish.saved.is_none() && !gd.skirmish.active);
+        assert!(gd.skirmish.mode, "skirmish mode stays on");
+    }
+
+    /// Archers on the wall told to shoot, their men 5 m along the walk
+    /// from their frame: in their spots on the walk they keep the frame at
+    /// the spots' origin; with no spots the frame goes to where they stand.
+    #[test]
+    fn archers_in_their_spots_on_the_walk_keep_their_frame_when_told_to_shoot() {
+        let terrain = build_terrain(MapKind::WallDebug);
+        let at = Vec2::new(60.0, crate::town_layout::WALL_Z);
+        let stand = |spots: bool| {
+            let mut archers = holder(at, at + Vec2::new(5.0, 0.0));
+            archers.order = Some(crate::orders::Order::Attack(1));
+            if spots {
+                let kind = crate::unit_types::KIND_ARCHER;
+                let spacing = crate::formation::FormSpacing::Normal;
+                let pitch = crate::formation::lane_pitch(spacing, kind);
+                let offs = crate::formation::slot_offsets(200, 50, pitch, crate::formation::lane_stagger(spacing, kind));
+                let u0 = crate::town_layout::lane_u(at.x) - 24.5 * pitch.x;
+                archers.lane.walk = Some(crate::formation::WalkSpots::new(at, offs, u0, spacing, kind));
+            }
+            let out = at + Vec2::new(0.0, 80.0);
+            let mut enemy = GroupData::new(1, crate::unit_types::KIND_HEAVY, out, 200);
+            (enemy.shape, enemy.files, enemy.facing, enemy.centroid) = (FormShape::Rect, 50, facing_of(-Vec2::Y), out);
+            let mut groups = Groups { list: vec![archers, enemy] };
+            stand_off(&mut groups, 0, &crate::arrows::RegTracks::default(), &terrain, true);
+            groups.list.swap_remove(0)
+        };
+        let in_spots = stand(true);
+        assert!(in_spots.standoff.active && in_spots.standoff.target == Some(1));
+        assert_eq!(in_spots.anchor, in_spots.lane.walk.as_ref().expect("spots").at);
+        let loose = stand(false);
+        assert!(loose.standoff.active);
+        assert_eq!(loose.anchor, loose.centroid);
     }
 }
