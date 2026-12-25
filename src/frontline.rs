@@ -898,7 +898,7 @@ fn engagement(g: usize, group: &mut crate::orders::GroupData, tk: &GroupsTick) -
         group.retarget = true;
         group.melee_ticks = 0;
         if group.contact.active {
-            group.contact.active = false;
+            group.contact.clear();
             info!("regiment {g} releases its contact frame");
         }
         info!("regiment {g} breaks off for its new target");

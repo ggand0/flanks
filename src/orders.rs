@@ -85,7 +85,7 @@ pub struct ContactState {
     /// sideways while it fights.
     pub lateral: f32,
     /// When its contact frame was laid, its target's centre was a straight
-    /// walk from its block on its floor. Its men still running in after
+    /// walk from its block on its floor. Its men running in after
     /// the crash go on at the target only then (sim/job.rs `run_goals`):
     /// with stone between, they take their places in the frame.
     pub reach: bool,
@@ -206,6 +206,16 @@ pub struct LaneState {
     /// `take_spots`): the places its men stand in while its block is the
     /// lane's and faces out (`formation::walk_of`). None off the walk.
     pub walk: Option<crate::formation::WalkSpots>,
+}
+
+impl LaneState {
+    /// Drops its places on the lane when it leaves the walk or breaks.
+    pub fn clear(&mut self) {
+        self.active = false;
+        self.fill = None;
+        self.settled = None;
+        self.walk = None;
+    }
 }
 
 pub struct GroupData {
@@ -439,7 +449,7 @@ impl GroupData {
         self.charge.crashing = false;
         self.charge.crash_ticks = 0;
         self.charge.refused = false;
-        self.lane.fill = None;
+        self.lane.clear();
     }
 
     /// It rallies where its rout ended: no order, its ranks dressed there
@@ -812,8 +822,7 @@ pub fn order_regiments(groups: &mut Groups, selected: &[usize], target: Vec2) {
         let dest = target + (group.centroid - centroid);
         group.order = Some(Order::Move(dest));
         group.auto_order = false;
-        group.lane.fill = None;
-        group.lane.active = false;
+        group.lane.clear();
         // March facing the way we're going: the front rank leads.
         let dir = dest - group.centroid;
         if group.shape == FormShape::Rect && dir.length() > 1.0 {
@@ -1454,7 +1463,13 @@ impl SpotsTaken {
 fn walk_taken(groups: &Groups, lane: &Lane, team: u8, skip: &[usize]) -> Vec<Vec2> {
     let mut out = Vec::new();
     for (g, gd) in groups.list.iter().enumerate() {
-        if gd.team != team || gd.count == 0 || skip.contains(&g) || gd.shape != FormShape::Rect || gd.garrison.is_some() {
+        if gd.team != team
+            || gd.count == 0
+            || gd.state.is_broken()
+            || skip.contains(&g)
+            || gd.shape != FormShape::Rect
+            || gd.garrison.is_some()
+        {
             continue;
         }
         let at = match gd.order {
@@ -2696,5 +2711,22 @@ mod tests {
         let (goal, point, _) = groups.outline_contact(0, 2).expect("the centroids differ");
         let entry = crate::orders::outline_entry(&groups.list[2], Vec2::ZERO, Vec2::X);
         assert!((point.x - entry).abs() < 1e-4 && (goal.x - (entry - front)).abs() < 1e-4, "the goal {goal} lies on the target's outline");
+    }
+
+    /// A regiment that breaks on the walk gives up its spots: a steady
+    /// friendly regiment ordered to that stretch of the walk takes them.
+    #[test]
+    fn a_broken_regiment_leaves_its_spots_on_the_walk_free() {
+        let lane = walk();
+        let at = Vec2::new(1.0, crate::town_layout::WALL_Z);
+        let mut groups = Groups { list: vec![archers(100, at), archers(100, at - Vec2::new(0.0, 50.0))] };
+        assert!(lane_order(&mut groups, &lane, 0, 1.0, 1.0));
+        let first_spots = spots_of(&groups.list[0]);
+        assert_eq!(walk_taken(&groups, &lane, 0, &[1]).len(), 100);
+        groups.list[0].on_break(12);
+        assert!(!groups.list[0].lane.active && groups.list[0].lane.walk.is_none());
+        assert!(walk_taken(&groups, &lane, 0, &[1]).is_empty(), "a broken regiment holds no spots on the walk");
+        assert!(lane_order(&mut groups, &lane, 1, 1.0, 1.0));
+        assert_eq!(spots_of(&groups.list[1]), first_spots, "the fresh regiment takes the freed spots");
     }
 }
