@@ -477,16 +477,16 @@ mod tests {
 
     /// The grid's stood bit sits above the turn of his shoulders, the fall
     /// field between it and his regiment, and no field reads another; the
-    /// regiment keeps 17 bits.
+    /// regiment keeps 15 bits.
     #[test]
     fn the_stood_bit_and_the_fall_field_leave_the_width_and_the_regiment_alone() {
         use crate::spatial::{
             META_FALL_SHIFT, META_GROUP_SHIFT, META_POSE_SHIFT, META_STOOD, META_TURN_SHIFT, meta_fall, meta_group,
             meta_width,
         };
-        assert_eq!(META_STOOD, 1 << 9);
-        assert_eq!(META_FALL_SHIFT, 10);
-        assert_eq!(META_GROUP_SHIFT, 15);
+        assert_eq!(META_STOOD, 1 << 11);
+        assert_eq!(META_FALL_SHIFT, 12);
+        assert_eq!(META_GROUP_SHIFT, 17);
         let g = (1u32 << (32 - META_GROUP_SHIFT)) - 1;
         for stood in [false, true] {
             for d in [0, 2, 9, crate::sim::damage::DEATH_TICKS as u32, 31] {

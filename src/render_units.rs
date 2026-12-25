@@ -1219,7 +1219,7 @@ fn sync_instance_data(
                     };
                     chunk_scratch[bucket_of(kind, lod)].push(instance);
                     if !dying && let Some(Some(style)) = ring_style.get(gi) {
-                        chunk_rings.push((instance, style << 28 | (kind as u32) << 30));
+                        chunk_rings.push((instance, crate::selection_rings::ring_entry(*style, kind as u32)));
                     }
                 }
             });

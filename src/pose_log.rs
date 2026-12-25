@@ -29,7 +29,7 @@ use bevy::render::{
     renderer::RenderDevice,
 };
 
-use crate::render_units_gpu::{COUNTERS, GpuUnitBuffers, GpuUnitInput, SKEL_LODS, SMOOTH_BYTES, UnitAlloc};
+use crate::render_units_gpu::{COUNTERS, GpuUnitBuffers, GpuUnitInput, POSE_COUNTER, SKEL_LODS, SMOOTH_BYTES, UnitAlloc};
 use crate::unit_types::NUM_KINDS;
 
 /// The log's path, read once; `None` logs nothing.
@@ -53,9 +53,6 @@ const RECENT: u32 = 50;
 const RECORD_BYTES: usize = 48;
 /// Bytes of one instance record (render_units.rs InstanceData).
 const INSTANCE_BYTES: usize = 64;
-/// The build counters (unit_build.wgsl): the near pose slots taken per
-/// kind.
-const POSE_COUNTER: usize = 49;
 const NO_DRAW: u32 = 0xffff_ffff;
 
 const LAYOUT: &str = "\

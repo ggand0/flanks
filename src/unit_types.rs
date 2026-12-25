@@ -2,9 +2,9 @@
 //! this table by the `kind` SoA column.
 
 /// Unit kind ids (the `kind` column value and the render bucket index).
-/// NOTE: the spatial grid packs kind into a 2-bit meta field — archers
-/// take the LAST slot; a 5th kind requires widening it (spatial.rs
-/// META_KIND).
+/// The spatial grid packs the kind into a 4-bit meta field (spatial.rs
+/// META_KIND) and the unit renderer has room for 8 kinds
+/// (render_units_gpu.rs MAX_KINDS).
 pub const KIND_HEAVY: u8 = 0;
 pub const KIND_LIGHT: u8 = 1;
 pub const KIND_SPEAR: u8 = 2;

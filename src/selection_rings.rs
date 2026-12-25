@@ -49,8 +49,7 @@ use bevy::{
 };
 
 use crate::render_units::{ExtractedBucket, InstanceData};
-use crate::render_units_gpu::{GpuSyncConfig, GpuUnitBuffers, RING_ARG};
-use crate::unit_types::NUM_KINDS;
+use crate::render_units_gpu::{GpuSyncConfig, GpuUnitBuffers, KindF32, MAX_KINDS, RING_ARG, kinds_f32};
 
 /// Ring radius in metres, shared with the move preview's slot circles
 /// (orders.rs `draw_order_preview`), so a slot of the preview and the
@@ -82,7 +81,7 @@ pub fn ring_style(selected: bool, hover_enemy: bool, hover_own: bool) -> Option<
 }
 
 /// The CPU path's rings for this frame: the ringed soldiers' records, and
-/// one entry per ring (record index | style << 28 | kind << 30), filled by
+/// one entry per ring (`ring_entry` less the record index), filled by
 /// render_units.rs `sync_instance_data`.
 #[derive(Resource, Default)]
 pub struct CpuRings {
@@ -161,7 +160,7 @@ struct RingParams {
     /// Linear rgb and an alpha scale, per style.
     colors: [Vec4; 3],
     /// Per kind: how far a soldier's position stands above his feet.
-    half_heights: Vec4,
+    half_heights: KindF32,
     /// xy = the height field's origin, z = its cell, w = the ring radius.
     terrain: Vec4,
     /// xy = the height field's vertex counts, z = 1 with the facing point,
@@ -209,7 +208,7 @@ fn extract_rings(mut main_world: ResMut<MainWorld>, mut input: ResMut<RingInput>
             linear(green, 0.55),
             linear(Color::srgb(0.80, 0.30, 0.24), 1.0),
         ],
-        half_heights: Vec4::from_array(std::array::from_fn(crate::unit_types::half_height)),
+        half_heights: kinds_f32(crate::unit_types::half_height),
         terrain: Vec4::new(terrain.origin.x, terrain.origin.y, crate::terrain::CELL, RADIUS),
         grid: UVec4::new(terrain.verts.x, terrain.verts.y, FACING_POINT as u32, 0),
     };
@@ -538,7 +537,14 @@ impl Plugin for SelectionRingsPlugin {
     }
 }
 
-const _: () = assert!(NUM_KINDS == 4, "RingParams packs per-kind half heights in a vec4");
+/// The style and the kind of a ring entry, above the record index in its
+/// low 27 bits (unit_rings.wgsl `vertex`, unit_build.wgsl `append_ring`):
+/// two bits of style, three of kind.
+pub fn ring_entry(style: u32, kind: u32) -> u32 {
+    (style << 27) | (kind << 29)
+}
+
+const _: () = assert!(MAX_KINDS == 8, "a ring entry holds the kind in three bits");
 
 #[cfg(test)]
 mod tests {

@@ -26,40 +26,46 @@ const REBUILD_CHUNK: usize = 16_384;
 /// Cells per task of the rebuild's merge.
 const CELL_CHUNK: usize = 4096;
 
-/// Meta bits carried by each sorted unit. Kind is a 2-bit FIELD (up to 4
-/// unit kinds), not a flag — read it with `meta_kind`, never as a mask test.
+/// Meta bits carried by each sorted unit. Kind is a 4-bit FIELD (up to
+/// `MAX_META_KINDS` unit kinds), not a flag: read it with `meta_kind`,
+/// never as a mask test.
 pub const META_TEAM: u32 = 1 << 0;
 pub const META_KIND_SHIFT: u32 = 1;
-pub const META_KIND: u32 = 0b11 << META_KIND_SHIFT;
-pub const META_DYING: u32 = 1 << 3;
+pub const META_KIND: u32 = 0b1111 << META_KIND_SHIFT;
+/// How many unit kinds the kind field holds.
+pub const MAX_META_KINDS: usize = 16;
+const _: () = assert!(crate::unit_types::NUM_KINDS <= MAX_META_KINDS);
+pub const META_DYING: u32 = 1 << 5;
 /// Unit's regiment is in a wall stance: same-team wall pairs pack to a
 /// tighter separation rest distance (a shieldwall the physics would
 /// otherwise push back out to normal spacing).
-pub const META_WALL: u32 = 1 << 4;
+pub const META_WALL: u32 = 1 << 6;
 /// How far the unit is into his ready stance, a 2-bit FIELD (0 at ease
 /// to 3 ready, sim/soldier/body.rs `pose_level`): read it with `meta_pose`.
-pub const META_POSE_SHIFT: u32 = 5;
+pub const META_POSE_SHIFT: u32 = 7;
 pub const META_POSE: u32 = 0b11 << META_POSE_SHIFT;
 /// How far the unit has turned his shoulders to squeeze through a crack,
 /// a 2-bit FIELD (0 square to 3 turned, sim/soldier/body.rs `turn_level`), right
 /// above the pose so the two read together as his width level
 /// (`meta_width`).
-pub const META_TURN_SHIFT: u32 = 7;
+pub const META_TURN_SHIFT: u32 = 9;
 pub const META_TURN: u32 = 0b11 << META_TURN_SHIFT;
 /// He stood last tick: his own wish to move was under the speed of a step
 /// (sim/soldier/steer.rs `steer`, the `stood` column). Under the friction contact
 /// a standing soldier is braced against any body (`brace_pairs`).
-pub const META_STOOD: u32 = 1 << 9;
+pub const META_STOOD: u32 = 1 << 11;
 /// How far a dying soldier is through his fall, a 5-bit FIELD: his death
 /// clock (`death_t`, sim/damage.rs DEATH_TICKS down to 2 while the grid
 /// sees him), 0 for the living. Under the friction contact his body goes
 /// down with it (sim/soldier/body.rs `fall_share`). Read it with `meta_fall`.
-pub const META_FALL_SHIFT: u32 = 10;
+pub const META_FALL_SHIFT: u32 = 12;
 pub const META_FALL: u32 = 0b1_1111 << META_FALL_SHIFT;
 const _: () = assert!((crate::sim::damage::DEATH_TICKS as u32) < 32);
 /// The unit's regiment (index into `Groups::list`) fills the bits above
-/// the flags, 17 bits (131,071 regiments): read it with `meta_group`.
-pub const META_GROUP_SHIFT: u32 = 15;
+/// the flags, 15 bits (32,767 regiments): read it with `meta_group`.
+pub const META_GROUP_SHIFT: u32 = 17;
+/// How many regiments the regiment field holds.
+pub const MAX_META_GROUPS: usize = 1 << (32 - META_GROUP_SHIFT);
 
 /// The kind field of a `SortedUnit::meta` (index into `unit_types::TYPES`).
 #[inline]
@@ -164,6 +170,7 @@ impl SpatialGrid {
         group_wall: &[bool],
     ) {
         let n = positions.len();
+        assert!(group_wall.len() <= MAX_META_GROUPS, "the meta word holds {MAX_META_GROUPS} regiments");
         if n == 0 {
             self.dims = (0, 0);
             self.sorted.clear();
@@ -801,6 +808,39 @@ fn cell_index_for(origin: Vec2, dims: (usize, usize), p: Vec2) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every field of the meta word reads back what was packed, for each
+    /// of the kinds the kind field holds, and no field reads another.
+    #[test]
+    fn meta_fields_round_trip_for_every_kind() {
+        let top_group = (MAX_META_GROUPS - 1) as u32;
+        for kind in 0..MAX_META_KINDS as u32 {
+            for flags in 0..16u32 {
+                let (team, dying, wall, stood) = (flags & 1, flags >> 1 & 1, flags >> 2 & 1, flags >> 3 & 1);
+                for (pose, turn, fall, group) in [(0, 0, 0, 0), (3, 0, 31, top_group), (1, 2, 9, 5), (0, 3, 2, 1 << 14)] {
+                    let meta = (team * META_TEAM)
+                        | (kind << META_KIND_SHIFT)
+                        | (dying * META_DYING)
+                        | (wall * META_WALL)
+                        | (pose << META_POSE_SHIFT)
+                        | (turn << META_TURN_SHIFT)
+                        | (stood * META_STOOD)
+                        | (fall << META_FALL_SHIFT)
+                        | (group << META_GROUP_SHIFT);
+                    assert_eq!(meta & META_TEAM, team);
+                    assert_eq!(meta_kind(meta), kind as usize);
+                    assert_eq!(meta & META_DYING != 0, dying == 1);
+                    assert_eq!(meta & META_WALL != 0, wall == 1);
+                    assert_eq!(meta_pose(meta), pose as usize);
+                    assert_eq!((meta & META_TURN) >> META_TURN_SHIFT, turn);
+                    assert_eq!(meta_width(meta), (pose + 4 * turn) as usize);
+                    assert_eq!(meta & META_STOOD != 0, stood == 1);
+                    assert_eq!(meta_fall(meta), fall as u8);
+                    assert_eq!(meta_group(meta), group as usize);
+                }
+            }
+        }
+    }
 
     /// The eight-wide cut keeps the same men in the same order as the
     /// four-wide and one-at-a-time cut, over runs of every length, at the

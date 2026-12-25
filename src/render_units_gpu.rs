@@ -70,23 +70,42 @@ pub fn cpu_sweep(cfg: Res<GpuSyncConfig>) -> bool {
     !cfg.enabled || cfg.check
 }
 
-/// Words of the counts readback: 16 bucket totals, 16 fallen per bucket,
-/// the frame stamp, the soldier count, 1 if the occlusion test ran, one
-/// spare, the 16 caster list counts (cascade * 4 + kind), the 16 bucket
-/// counts of soldiers the occlusion test hid, then per bucket of their held
-/// level the soldiers drawn a level coarser (`FL_LOD_HIDDEN`), then the
-/// soldiers the rule sent coarser or back that frame.
-const READBACK_WORDS: usize = 85;
-
 /// Sun shadow cascades the build fills caster lists for, Bevy's maximum.
 pub const MAX_CASCADES: usize = bevy::pbr::MAX_CASCADES_PER_LIGHT;
 
-/// Caster lists: one per cascade and kind.
-const CASTER_LISTS: usize = MAX_CASCADES * NUM_KINDS;
+/// Unit kinds the build and pose shaders have room for (unit_build.wgsl,
+/// unit_pose_pass.wgsl): their uniforms, counters and draw arguments are
+/// laid out for this many, and the kinds in `unit_types::TYPES` use the
+/// first of them.
+pub const MAX_KINDS: usize = 8;
+const _: () = assert!(NUM_KINDS <= MAX_KINDS);
+
+/// Vec4s of a per-kind uniform value: a uniform array's elements are 16
+/// bytes apart, so the kinds go four to a vec4 (`set_kind_u32`).
+pub const MAX_KIND_VEC4S: usize = MAX_KINDS / 4;
+const _: () = assert!(MAX_KINDS.is_multiple_of(4));
+
+/// Camera buckets the shaders have room for, kind * NUM_LODS + level.
+pub const MAX_BUCKETS: usize = MAX_KINDS * NUM_LODS;
+
+/// Caster lists the shaders have room for: cascade * MAX_KINDS + kind.
+pub const MAX_CASTER_LISTS: usize = MAX_CASCADES * MAX_KINDS;
+
+/// The caster list of a cascade and a kind, as the build counts it and
+/// packs its uniform entries (unit_build.wgsl `append_casters`).
+pub const fn caster_list(cascade: usize, kind: usize) -> usize {
+    cascade * MAX_KINDS + kind
+}
+
+/// The draw arguments of a cascade's caster list for a kind, in both the
+/// expanded and the indexed argument buffers: after the camera's buckets.
+pub const fn caster_arg(cascade: usize, kind: usize) -> usize {
+    MAX_BUCKETS + caster_list(cascade, kind)
+}
 
 /// The selection rings' draw arguments, after the camera's buckets and
 /// the caster lists (selection_rings.rs).
-pub const RING_ARG: usize = NUM_BUCKETS + CASTER_LISTS;
+pub const RING_ARG: usize = MAX_BUCKETS + MAX_CASTER_LISTS;
 
 /// Indirect draw arguments: the camera's buckets, the caster lists, the
 /// selection rings.
@@ -96,7 +115,7 @@ pub const DRAW_ARGS: usize = RING_ARG + 1;
 const POSE_ARG: usize = DRAW_ARGS;
 
 /// Indexed draw arguments: the camera's buckets, then the caster lists.
-const INDEXED_ARGS: usize = NUM_BUCKETS + CASTER_LISTS;
+const INDEXED_ARGS: usize = MAX_BUCKETS + MAX_CASTER_LISTS;
 
 /// `FL_SPRITE`: per kind, the indexed draw of the dying and the fallen at
 /// a card bucket's level, after the caster lists' (unit_build.wgsl
@@ -110,20 +129,37 @@ const DEPTH_BINS: usize = 128;
 /// 4096 m, past which every soldier shares the last bin.
 const DEPTH_BIN_SPAN: f32 = 24.0;
 
-/// Build counters: per bucket the soldiers and the fallen, the caster
-/// lists, the ring count, the pose slots taken per kind, per bucket its
-/// depth bins, the far levels' pose slots per kind, then per bucket the
-/// soldiers the occlusion test hid, then per held level the soldiers drawn
-/// a level coarser, then the soldiers the rule sent coarser or back.
-pub(crate) const COUNTERS: usize = 2 * NUM_BUCKETS
-    + CASTER_LISTS
-    + 1
-    + NUM_KINDS
-    + NUM_BUCKETS * DEPTH_BINS
-    + NUM_KINDS
-    + NUM_BUCKETS
-    + NUM_BUCKETS
-    + 1;
+/// Build counters (`counts` in unit_build.wgsl), each the first word of its
+/// run: per bucket the soldiers, per bucket the fallen, the caster lists,
+/// the ring count, the near pose slots taken per kind, per bucket its depth
+/// bins, the far levels' pose slots per kind, per bucket the soldiers the
+/// occlusion test hid, per held level the soldiers drawn a level coarser,
+/// then the soldiers the rule sent coarser or back.
+const FALLEN_COUNTER: usize = MAX_BUCKETS;
+const CASTER_COUNTER: usize = FALLEN_COUNTER + MAX_BUCKETS;
+const RING_COUNTER: usize = CASTER_COUNTER + MAX_CASTER_LISTS;
+pub(crate) const POSE_COUNTER: usize = RING_COUNTER + 1;
+const BIN_COUNTER: usize = POSE_COUNTER + MAX_KINDS;
+const POSE_FAR_COUNTER: usize = BIN_COUNTER + MAX_BUCKETS * DEPTH_BINS;
+const HIDDEN_COUNTER: usize = POSE_FAR_COUNTER + MAX_KINDS;
+const COARSER_COUNTER: usize = HIDDEN_COUNTER + MAX_BUCKETS;
+const FLIP_COUNTER: usize = COARSER_COUNTER + MAX_BUCKETS;
+pub(crate) const COUNTERS: usize = FLIP_COUNTER + 1;
+
+/// The counts readback (`readback` in unit_build.wgsl), each the first word
+/// of its run: per bucket the soldiers, per bucket the fallen, four words
+/// (the frame stamp, the soldier count, 1 if the occlusion test ran, one
+/// spare), the caster list counts, per bucket the soldiers the occlusion
+/// test hid, per bucket of their held level the soldiers drawn a level
+/// coarser (`FL_LOD_HIDDEN`), then the soldiers the rule sent coarser or
+/// back that frame. A kind's buckets are the first `NUM_BUCKETS` of a run.
+const RB_FALLEN: usize = MAX_BUCKETS;
+const RB_META: usize = RB_FALLEN + MAX_BUCKETS;
+const RB_CASTERS: usize = RB_META + 4;
+const RB_HIDDEN: usize = RB_CASTERS + MAX_CASTER_LISTS;
+const RB_COARSER: usize = RB_HIDDEN + MAX_BUCKETS;
+const RB_FLIPS: usize = RB_COARSER + MAX_BUCKETS;
+const READBACK_WORDS: usize = RB_FLIPS + 1;
 
 /// Storage buffers the build pass binds (`init_gpu_unit_pipelines`), more
 /// than any other unit pass. A device that allows fewer per stage keeps the
@@ -149,7 +185,7 @@ pub(crate) const SKEL_LODS: usize = 2;
 /// Bytes of one set of per-bucket list entries in the bucket table: the
 /// camera's set, then one per cascade. A pulled draw binds one set, at a
 /// multiple of the storage offset alignment every device allows.
-const BUCKET_SET_BYTES: u64 = 256;
+const BUCKET_SET_BYTES: u64 = (MAX_BUCKETS * 16) as u64;
 
 /// Bytes of one soldier's smoothing state (`Smooth` in unit_build.wgsl).
 pub(crate) const SMOOTH_BYTES: usize = 60;
@@ -194,8 +230,57 @@ const REG_HOVERED: u32 = 4;
 /// The player's own regiment under the cursor or its card: faint rings.
 const REG_HOVER_OWN: u32 = 8;
 
+/// A value per kind in a uniform, four kinds to a vec4: kind k is lane
+/// `k & 3` of element `k >> 2`.
+type KindU32 = [UVec4; MAX_KIND_VEC4S];
+pub(crate) type KindF32 = [Vec4; MAX_KIND_VEC4S];
+
+/// A value per caster list in a uniform, packed as `KindU32` is: list
+/// `caster_list(cascade, kind)` is lane `list & 3` of element `list >> 2`.
+type CasterU32 = [UVec4; MAX_CASTER_LISTS / 4];
+
+/// Set kind `k`'s lane of a per-kind uniform value.
+fn set_kind_u32(v: &mut KindU32, k: usize, val: u32) {
+    v[k >> 2][k & 3] = val;
+}
+
+fn set_kind_f32(v: &mut KindF32, k: usize, val: f32) {
+    v[k >> 2][k & 3] = val;
+}
+
+/// A per-kind uniform value from each kind of `unit_types::TYPES`; the
+/// lanes past them are 0.
+fn kinds_u32(of: impl Fn(usize) -> u32) -> KindU32 {
+    let mut v = KindU32::default();
+    for k in 0..NUM_KINDS {
+        set_kind_u32(&mut v, k, of(k));
+    }
+    v
+}
+
+pub(crate) fn kinds_f32(of: impl Fn(usize) -> f32) -> KindF32 {
+    let mut v = KindF32::default();
+    for k in 0..NUM_KINDS {
+        set_kind_f32(&mut v, k, of(k));
+    }
+    v
+}
+
+/// A per-caster-list uniform value from each cascade and kind of
+/// `unit_types::TYPES`; the lanes past them are 0.
+fn casters_u32(of: impl Fn(usize, usize) -> u32) -> CasterU32 {
+    let mut v = CasterU32::default();
+    for c in 0..MAX_CASCADES {
+        for k in 0..NUM_KINDS {
+            let list = caster_list(c, k);
+            v[list >> 2][list & 3] = of(c, k);
+        }
+    }
+    v
+}
+
 /// The compute pass uniform (`Params` in unit_build.wgsl, same field order).
-#[derive(ShaderType, Clone, Copy, Default)]
+#[derive(ShaderType, Clone, Copy, Zeroable)]
 pub struct BuildParams {
     planes: [Vec4; 6],
     cam_pos: Vec3,
@@ -208,7 +293,7 @@ pub struct BuildParams {
     n_regs: u32,
     cull: u32,
     corpse_base: u32,
-    corpse_len: UVec4,
+    corpse_len: KindU32,
     corpse_cap: u32,
     /// The frame this pass belongs to, stamped into the readback.
     frame: u32,
@@ -217,21 +302,21 @@ pub struct BuildParams {
     /// render_units.rs BAND_FIGHTING.
     fighting: f32,
     /// [kind * 3 + set]: set 0 fine, 1 coarse, 2 plain.
-    bands: [Vec4; 12],
-    windup: Vec4,
+    bands: [Vec4; MAX_KINDS * 3],
+    windup: KindF32,
     /// Per kind: its cut's wind-up ticks (0 without a cut), and the
     /// seconds the cut takes to come back.
-    cut_windup: Vec4,
-    cut_return: Vec4,
+    cut_windup: KindF32,
+    cut_return: KindF32,
     /// Per kind, the step clips left, right, forward and backward: the
     /// ground one play covers in metres (0 without the clip, and for left
     /// and right with `FL_STEP_SIDE=0`), and its length in seconds.
-    step_travel: [Vec4; NUM_KINDS],
-    step_len: [Vec4; NUM_KINDS],
+    step_travel: [Vec4; MAX_KINDS],
+    step_len: [Vec4; MAX_KINDS],
     /// Per kind, the half steps to the left and to the right: x and y the
     /// ground one play covers (0 without the clip, with `FL_STEP_HALF=0` or
     /// with `FL_STEP_SIDE=0`), z and w its length in seconds.
-    step_half: [Vec4; NUM_KINDS],
+    step_half: [Vec4; MAX_KINDS],
     /// soldier/steer.rs STEP_FACE_SPEED, render_units.rs STEP_SETTLE_S.
     steps: Vec4,
     /// draw_ticks, death_ticks, hit_stagger_ticks, celebrate_base
@@ -250,7 +335,7 @@ pub struct BuildParams {
     parry: Vec4,
     /// x = first index slot of the bucket, y = mesh corners per soldier,
     /// w = soldiers per instance of its indexed draw (0: expanded).
-    buckets: [UVec4; NUM_BUCKETS],
+    buckets: [UVec4; MAX_BUCKETS],
     /// The camera's forward axis, for view depth.
     cam_fwd: Vec4,
     /// Where a soldier's shadow can fall: xz = the centre of the ground his
@@ -259,10 +344,10 @@ pub struct BuildParams {
     /// The view depths each cascade is sampled at, blend band included.
     cascade_near: Vec4,
     cascade_far: Vec4,
-    /// Per cascade, one entry per kind: the first slot of the caster list.
-    shadow_lists: [UVec4; MAX_CASCADES],
-    /// Per cascade and kind: corners per soldier of the level he casts with.
-    shadow_corners: [UVec4; MAX_CASCADES],
+    /// Per caster list: its first slot in the index list.
+    shadow_lists: CasterU32,
+    /// Per caster list: corners per soldier of the level he casts with.
+    shadow_corners: CasterU32,
     /// Cascades the build fills, 0 with shadows off.
     n_cascades: u32,
     /// render_units_shadow.rs CAST_LODS.
@@ -270,15 +355,15 @@ pub struct BuildParams {
     /// The first slot of the ring list in the index list.
     ring_base: u32,
     /// Per kind: the first entry of its region of the pose sources.
-    pose_src_base: UVec4,
+    pose_src_base: KindU32,
     /// Per kind: the slots in its region of the pose sources and of its
     /// pose buffer.
-    pose_cap: UVec4,
+    pose_cap: KindU32,
     /// 1 with the pose pass on.
     pose_pass: u32,
-    /// Per cascade and kind: soldiers per instance of the level he casts
-    /// with (0: expanded).
-    shadow_groups: [UVec4; MAX_CASCADES],
+    /// Per caster list: soldiers per instance of the level he casts with
+    /// (0: expanded).
+    shadow_groups: CasterU32,
     /// Depth bins per unit of log2 of the squared camera distance, 0 to
     /// keep every soldier in one bin.
     order: f32,
@@ -294,10 +379,10 @@ pub struct BuildParams {
     /// Per kind, the box the test projects (render_units_occlusion.rs
     /// `BOUNDS`): forward, back, sideways, up, standing and then dying or
     /// fallen, and how far down each reaches.
-    bound_live: [Vec4; NUM_KINDS],
-    bound_fall: [Vec4; NUM_KINDS],
-    bound_down_live: Vec4,
-    bound_down_fall: Vec4,
+    bound_live: [Vec4; MAX_KINDS],
+    bound_fall: [Vec4; MAX_KINDS],
+    bound_down_live: KindF32,
+    bound_down_fall: KindF32,
     /// `FL_LOD_HIDDEN` (render_units_occlusion.rs): x the mode, y the hold,
     /// w the frames since the last frame the test read a pyramid (the step
     /// of each man's count). z bit 0 under `FL_FALLEN_FAR`, bits 1 and 2 the
@@ -309,11 +394,11 @@ pub struct BuildParams {
     body_box: Vec4,
     /// Per kind, half the standing height: the feet lie that far below the
     /// record position (unit_glb.rs drops the model so).
-    half_height: Vec4,
+    half_height: KindF32,
     /// The box a settled body is tested with (render_units_occlusion.rs
     /// `SETTLED`), two entries per kind and way he fell: forward, back,
     /// right, left, then up and down.
-    bound_settled: [Vec4; NUM_KINDS * 4 * 2],
+    bound_settled: [Vec4; MAX_KINDS * 4 * 2],
     /// `FL_SPRITE`: x 1 when the last level of any kind is a card, y 1
     /// when the cards cast (`FL_SPRITE_SHADOW`). Then per kind, the dying
     /// and fallen draw at that level (`PullMesh::fallen`): the corners per
@@ -321,23 +406,31 @@ pub struct BuildParams {
     /// vertices per soldier; and the level a card that casts is posed for,
     /// the finest any cascade casts the kind with, so his pose serves each.
     sprite: UVec4,
-    sprite_corners: UVec4,
-    sprite_groups: UVec4,
-    sprite_verts: UVec4,
-    sprite_cast_lod: UVec4,
+    sprite_corners: KindU32,
+    sprite_groups: KindU32,
+    sprite_verts: KindU32,
+    sprite_cast_lod: KindU32,
+}
+
+/// Every field 0 but the pyramid's camera, the identity. (An array of 64
+/// has no `Default` of its own.)
+impl Default for BuildParams {
+    fn default() -> Self {
+        Self { occlude_clip: Mat4::IDENTITY, ..Zeroable::zeroed() }
+    }
 }
 
 /// The pose pass uniform (`Params` in unit_pose_pass.wgsl).
 #[derive(ShaderType, Clone, Copy, Default)]
 struct PoseParams {
-    src_base: UVec4,
-    stride: UVec4,
-    cap: UVec4,
+    src_base: KindU32,
+    stride: KindU32,
+    cap: KindU32,
     /// Per kind, how a man drawn at the last level is posed
     /// (`pose_body_mode`): 0 in full, 1 for his body alone, 2 for his body
     /// alone with every slot it leaves out filled with 1e30. Not 0 only
     /// where the kind's last level is all body (`PullMeshGpu::body_only`).
-    body: UVec4,
+    body: KindU32,
 }
 
 /// A man whose pose source level is the last one casts no shadow, so his
@@ -354,15 +447,30 @@ fn pose_body_mode() -> u32 {
     *MODE.get_or_init(|| crate::util::env_or("FL_POSE_BODY", 1_u32).min(2))
 }
 
-const _: () = assert!(NUM_KINDS == 4, "BuildParams and PoseParams pack per-kind values in vec4s");
-const _: () = assert!(COUNTERS == 2138, "unit_build.wgsl sizes `counts` for 2138");
-const _: () = assert!(DEPTH_BINS == 128, "unit_build.wgsl has 128 depth bins per bucket");
-const _: () = assert!(NUM_BUCKETS == 16, "unit_build.wgsl sizes its counters for 16 buckets");
+// The numbers unit_build.wgsl and unit_pose_pass.wgsl are written with.
+const _: () = assert!(MAX_KINDS == 8, "the shaders pack per-kind values in two vec4s");
+const _: () = assert!(MAX_BUCKETS == 32, "unit_build.wgsl sizes its counters for 32 buckets");
 const _: () = assert!(MAX_CASCADES == 4, "unit_build.wgsl sizes its cascades for 4");
-const _: () = assert!(
-    NUM_BUCKETS * 16 == BUCKET_SET_BYTES as usize,
-    "one bucket table set is 16 entries of 16 bytes"
-);
+const _: () = assert!(MAX_CASTER_LISTS == 32, "unit_build.wgsl has 32 caster lists");
+const _: () = assert!(DEPTH_BINS == 128, "unit_build.wgsl has 128 depth bins per bucket");
+const _: () = assert!(RING_COUNTER == 96, "unit_build.wgsl RING_COUNTER");
+const _: () = assert!(POSE_COUNTER == 97, "unit_build.wgsl and unit_pose_pass.wgsl POSE_COUNTER");
+const _: () = assert!(BIN_COUNTER == 105, "unit_build.wgsl BIN_COUNTER");
+const _: () = assert!(POSE_FAR_COUNTER == 4201, "unit_build.wgsl and unit_pose_pass.wgsl POSE_FAR_COUNTER");
+const _: () = assert!(HIDDEN_COUNTER == 4209, "unit_build.wgsl HIDDEN_COUNTER");
+const _: () = assert!(COARSER_COUNTER == 4241, "unit_build.wgsl COARSER_COUNTER");
+const _: () = assert!(FLIP_COUNTER == 4273, "unit_build.wgsl FLIP_COUNTER");
+const _: () = assert!(COUNTERS == 4274, "unit_build.wgsl sizes `counts` for 4274");
+const _: () = assert!(RING_ARG == 64, "unit_build.wgsl RING_ARG");
+const _: () = assert!(POSE_ARG == 65, "unit_build.wgsl POSE_ARG");
+const _: () = assert!(DRAW_ARGS + MAX_KINDS == 73, "unit_build.wgsl sizes `args` for 73");
+const _: () = assert!(SPRITE_FALLEN_ARGS == 64, "unit_build.wgsl `finish_sprite`");
+const _: () = assert!((INDEXED_ARGS + MAX_KINDS) * 5 == 360, "unit_build.wgsl sizes `indexed_args` for 360");
+const _: () = assert!(RB_META == 64 && RB_CASTERS == 68, "unit_build.wgsl `finalize`");
+const _: () = assert!(RB_HIDDEN == 100 && RB_COARSER == 132 && RB_FLIPS == 164, "unit_build.wgsl `finalize`");
+const _: () = assert!(READBACK_WORDS == 165, "unit_build.wgsl sizes `readback` for 165");
+// A pulled draw binds one set of the bucket table at a dynamic offset.
+const _: () = assert!(BUCKET_SET_BYTES.is_multiple_of(256), "a set starts at a multiple of the storage offset alignment");
 
 /// The soldier snapshot on the main world side. `records` is double
 /// buffered against the render world: extract swaps the two, so the
@@ -743,15 +851,9 @@ fn build_frame_params(
             p.bands[kind * 3 + set] = Vec4::new(t[0], t[1], t[2], 0.0);
         }
     }
-    p.windup = Vec4::from_array(std::array::from_fn(|k| {
-        crate::unit_types::TYPES[k].windup_ticks as f32
-    }));
-    p.cut_windup = Vec4::from_array(std::array::from_fn(|k| {
-        crate::unit_types::TYPES[k].cut_windup_ticks as f32
-    }));
-    p.cut_return = Vec4::from_array(std::array::from_fn(|k| {
-        crate::unit_types::TYPES[k].cut_return_s()
-    }));
+    p.windup = kinds_f32(|k| crate::unit_types::TYPES[k].windup_ticks as f32);
+    p.cut_windup = kinds_f32(|k| crate::unit_types::TYPES[k].cut_windup_ticks as f32);
+    p.cut_return = kinds_f32(|k| crate::unit_types::TYPES[k].cut_return_s());
     let mut answers = 0u32;
     let mut bow_kinds = 0u32;
     for (bucket, rig) in &rigs {
@@ -928,13 +1030,13 @@ fn occlusion_params(
     if hidden.mode != 0 {
         p.lod_hidden = UVec4::new(hidden.mode, hidden.hold, 0, 0);
         p.body_box = Vec4::new(hidden.half, hidden.top, BODY_CLEAR, 0.0);
-        p.half_height = Vec4::from_array(std::array::from_fn(crate::unit_types::half_height));
+        p.half_height = kinds_f32(crate::unit_types::half_height);
     }
     for (kind, [live, fall]) in BOUNDS.iter().enumerate() {
         p.bound_live[kind] = Vec4::new(live.fwd, live.back, live.side, live.up);
         p.bound_fall[kind] = Vec4::new(fall.fwd, fall.back, fall.side, fall.up);
-        p.bound_down_live[kind] = live.down;
-        p.bound_down_fall[kind] = fall.down;
+        set_kind_f32(&mut p.bound_down_live, kind, live.down);
+        set_kind_f32(&mut p.bound_down_fall, kind, fall.down);
         // `FL_SETTLED_BOX=0` tests a settled body with the falling box.
         for (way, s) in SETTLED[kind].iter().enumerate() {
             let k = (kind * 4 + way) * 2;
@@ -1075,24 +1177,24 @@ fn on_counts_readback(
     if words.len() < READBACK_WORDS {
         return;
     }
-    let fallen: [u32; NUM_BUCKETS] = std::array::from_fn(|b| words[NUM_BUCKETS + b]);
+    let fallen: [u32; NUM_BUCKETS] = std::array::from_fn(|b| words[RB_FALLEN + b]);
     let living: [u32; NUM_BUCKETS] = std::array::from_fn(|b| words[b].saturating_sub(fallen[b]));
-    let frame = words[2 * NUM_BUCKETS];
+    let frame = words[RB_META];
+    let hidden = &words[RB_HIDDEN..][..NUM_BUCKETS];
+    let coarser = &words[RB_COARSER..][..NUM_BUCKETS];
     counts.set_from_buckets(&living, &fallen);
-    counts.hidden = std::array::from_fn(|lod| {
-        words[52..68].iter().skip(lod).step_by(NUM_LODS).map(|&n| n as usize).sum()
-    });
-    counts.coarser = std::array::from_fn(|lod| {
-        words[68..84].iter().skip(lod).step_by(NUM_LODS).map(|&n| n as usize).sum()
-    });
-    counts.flips += words[84] as usize;
+    counts.hidden =
+        std::array::from_fn(|lod| hidden.iter().skip(lod).step_by(NUM_LODS).map(|&n| n as usize).sum());
+    counts.coarser =
+        std::array::from_fn(|lod| coarser.iter().skip(lod).step_by(NUM_LODS).map(|&n| n as usize).sum());
+    counts.flips += words[RB_FLIPS] as usize;
     counts.flip_frames += 1;
     // A frame the test ran on: the vertex runs it saved decide the next
     // probe, at least one per vertex of each hidden soldier's level (a
     // card's measured cost, CARD_RUNS), and for each soldier `FL_LOD_HIDDEN`
     // drew a level coarser the vertices his held level has over the one he
     // was drawn at.
-    if words[34] != 0 {
+    if words[RB_META + 2] != 0 {
         let mut verts = [0.0f32; NUM_BUCKETS];
         for m in &meshes {
             verts[m.bucket] = if m.card {
@@ -1101,19 +1203,20 @@ fn on_counts_readback(
                 m.indexed.as_ref().map_or(m.corners.len(), |i| i.vertices.len()) as f32
             };
         }
-        let hidden: f32 = (0..NUM_BUCKETS).map(|b| words[52 + b] as f32 * verts[b]).sum();
-        let coarser: f32 = (0..NUM_BUCKETS)
+        let hidden_runs: f32 = (0..NUM_BUCKETS).map(|b| hidden[b] as f32 * verts[b]).sum();
+        let coarser_runs: f32 = (0..NUM_BUCKETS)
             .filter(|b| b % NUM_LODS < NUM_LODS - 1)
-            .map(|b| words[68 + b] as f32 * (verts[b] - verts[b + 1]).max(0.0))
+            .map(|b| coarser[b] as f32 * (verts[b] - verts[b + 1]).max(0.0))
             .sum();
-        probe.active = hidden + coarser >= PROBE_RUNS;
+        probe.active = hidden_runs + coarser_runs >= PROBE_RUNS;
     }
     // The sun shadow casters per cascade, one count per kind, about every
     // two seconds next to the periodic log.
     stats.since_casters += 1;
-    if stats.since_casters >= 120 && words[36..52].iter().any(|&n| n > 0) {
+    let caster_counts = &words[RB_CASTERS..][..MAX_CASTER_LISTS];
+    if stats.since_casters >= 120 && caster_counts.iter().any(|&n| n > 0) {
         stats.since_casters = 0;
-        let casters: Vec<&[u32]> = words[36..52].chunks(NUM_KINDS).collect();
+        let casters: Vec<&[u32]> = caster_counts.chunks(MAX_KINDS).map(|c| &c[..NUM_KINDS]).collect();
         info!("  unit shadow casters per cascade, per kind: {casters:?}");
     }
     if !cfg.check {
@@ -2191,13 +2294,13 @@ impl UnitAlloc {
             args: storage_buffer(
                 device,
                 "unit draw args",
-                (DRAW_ARGS + NUM_KINDS) * 16,
+                (DRAW_ARGS + MAX_KINDS) * 16,
                 BufferUsages::INDIRECT | BufferUsages::COPY_DST,
             ),
             indexed_args: storage_buffer(
                 device,
                 "unit indexed draw args",
-                (INDEXED_ARGS + NUM_KINDS) * 20,
+                (INDEXED_ARGS + MAX_KINDS) * 20,
                 BufferUsages::INDIRECT,
             ),
             regiments: storage_buffer(
@@ -2265,7 +2368,7 @@ pub(crate) fn prepare_gpu_units(
     gpu_buffers: Res<RenderAssets<GpuShaderBuffer>>,
     globals: Res<GlobalsBuffer>,
     pyramid: Res<crate::render_units_occlusion::UnitDepthPyramid>,
-    mut body_logged: Local<Option<UVec4>>,
+    mut body_logged: Local<Option<[u32; NUM_KINDS]>>,
 ) {
     if !input.enabled {
         return;
@@ -2363,7 +2466,7 @@ pub(crate) fn prepare_gpu_units(
     // The bucket table: the camera's set, then one set per cascade whose
     // every level of a kind points at the cascade's caster list for it. The
     // casters draw the same triangles, grouped as their own mesh is.
-    let mut info = [[[0u32; 4]; NUM_BUCKETS]; 1 + MAX_CASCADES];
+    let mut info = [[[0u32; 4]; MAX_BUCKETS]; 1 + MAX_CASCADES];
     for mesh in &meshes {
         let b = mesh.bucket;
         let stride = alloc.pose_stride[b / NUM_LODS];
@@ -2377,35 +2480,32 @@ pub(crate) fn prepare_gpu_units(
     let mut params = input.params;
     params.corpse_base = alloc.live_cap as u32;
     params.corpse_cap = CORPSE_CAP as u32;
-    params.corpse_len = UVec4::from_array(input.corpse_len);
+    params.corpse_len = kinds_u32(|k| input.corpse_len[k]);
     params.buckets = info[0].map(UVec4::from_array);
-    params.shadow_lists = alloc.shadow_bases.map(UVec4::from_array);
+    params.shadow_lists = casters_u32(|c, kind| alloc.shadow_bases[c][kind]);
     params.ring_base = alloc.ring_base;
     let cast_with = |field: usize| {
-        input.shadow_levels.map(|levels| {
-            UVec4::from_array(std::array::from_fn(|kind| {
-                info[1][kind * NUM_LODS + levels[kind] as usize][field]
-            }))
-        })
+        casters_u32(|c, kind| info[1][kind * NUM_LODS + input.shadow_levels[c][kind] as usize][field])
     };
     params.shadow_corners = cast_with(1);
     params.shadow_groups = cast_with(3);
-    params.pose_src_base = UVec4::from_array(alloc.pose_src_base);
-    params.pose_cap = UVec4::from_array(alloc.pose_cap);
+    params.pose_src_base = kinds_u32(|k| alloc.pose_src_base[k]);
+    params.pose_cap = kinds_u32(|k| alloc.pose_cap[k]);
     params.pose_pass = input.pose_pass as u32;
     for mesh in &meshes {
         if mesh.fallen.is_some() {
             let kind = mesh.bucket / NUM_LODS;
             params.sprite.x = 1;
             params.sprite.y = crate::unit_glb::sprite_shadow() as u32;
-            params.sprite_cast_lod[kind] = input.shadow_levels[..(params.n_cascades as usize).min(MAX_CASCADES)]
+            let cast_lod = input.shadow_levels[..(params.n_cascades as usize).min(MAX_CASCADES)]
                 .iter()
                 .map(|levels| levels[kind])
                 .min()
                 .unwrap_or(0);
-            params.sprite_corners[kind] = mesh.fallen_count;
-            params.sprite_groups[kind] = mesh.fallen_shape.group;
-            params.sprite_verts[kind] = mesh.fallen_shape.verts;
+            set_kind_u32(&mut params.sprite_cast_lod, kind, cast_lod);
+            set_kind_u32(&mut params.sprite_corners, kind, mesh.fallen_count);
+            set_kind_u32(&mut params.sprite_groups, kind, mesh.fallen_shape.group);
+            set_kind_u32(&mut params.sprite_verts, kind, mesh.fallen_shape.verts);
         }
     }
     // The test reads last frame's pyramid with the camera it was drawn
@@ -2431,16 +2531,15 @@ pub(crate) fn prepare_gpu_units(
             body[mesh.bucket / NUM_LODS] = pose_body_mode();
         }
     }
-    let body = UVec4::from_array(body);
     if *body_logged != Some(body) {
         *body_logged = Some(body);
-        info!("unit pose: the last level posed for the body alone per kind {:?}", body.to_array());
+        info!("unit pose: the last level posed for the body alone per kind {body:?}");
     }
     buffers.pose_params.set(PoseParams {
-        src_base: UVec4::from_array(alloc.pose_src_base),
-        stride: UVec4::from_array(alloc.pose_stride),
-        cap: UVec4::from_array(alloc.pose_cap),
-        body,
+        src_base: kinds_u32(|k| alloc.pose_src_base[k]),
+        stride: kinds_u32(|k| alloc.pose_stride[k]),
+        cap: kinds_u32(|k| alloc.pose_cap[k]),
+        body: kinds_u32(|k| body[k]),
     });
     buffers.pose_params.write_buffer(&device, &queue);
 

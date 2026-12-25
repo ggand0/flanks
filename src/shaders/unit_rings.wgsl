@@ -18,8 +18,9 @@ struct RingParams {
     // Linear rgb and an alpha scale, per style: selected, own regiment
     // under the cursor, enemy under the cursor.
     colors: array<vec4<f32>, 3>,
-    // Per kind: how far a soldier's position stands above his feet.
-    half_heights: vec4<f32>,
+    // Per kind: how far a soldier's position stands above his feet. Four
+    // kinds to a vec4: kind k is lane k & 3 of element k >> 2.
+    half_heights: array<vec4<f32>, 2>,
     // xy = the height field's origin, z = its cell, w = the ring radius.
     terrain: vec4<f32>,
     // xy = the height field's vertex counts, z = 1 with the facing point,
@@ -28,7 +29,7 @@ struct RingParams {
 };
 
 @group(2) @binding(0) var<storage, read> records: array<Record>;
-// Record index | style << 28 | kind << 30, one per ring.
+// Record index | style << 27 | kind << 29, one per ring.
 @group(2) @binding(1) var<storage, read> entries: array<u32>;
 // The terrain's vertex heights, row-major [z][x] (terrain.rs).
 @group(2) @binding(2) var<storage, read> heights: array<f32>;
@@ -88,9 +89,9 @@ fn ground(x: f32, z: f32, level: f32) -> f32 {
 @vertex
 fn vertex(@builtin(vertex_index) vertex_index: u32) -> VertexOutput {
     let entry = entries[ring.grid.w + vertex_index / 6u];
-    let rec = records[entry & 0x0fffffffu];
-    let style = (entry >> 28u) & 3u;
-    let kind = entry >> 30u;
+    let rec = records[entry & 0x07ffffffu];
+    let style = (entry >> 27u) & 3u;
+    let kind = entry >> 29u;
 
     // Two triangles over [-1, 1]^2.
     var corners = array<vec2<f32>, 6>(
@@ -110,7 +111,7 @@ fn vertex(@builtin(vertex_index) vertex_index: u32) -> VertexOutput {
     let centre = rec.pos_scale.xyz;
     let xz = centre.xz + (right * local.x + fwd * local.y) * ring.terrain.w;
 
-    let feet = centre.y - ring.half_heights[kind];
+    let feet = centre.y - ring.half_heights[kind >> 2u][kind & 3u];
     var y = feet;
     if abs(feet - ground(centre.x, centre.z, feet)) < OFF_FIELD {
         y = ground(xz.x, xz.y, feet);
