@@ -2059,8 +2059,9 @@ fn loft_blocks(groups: &Groups, terrain: &Terrain) -> [Vec<crate::arrows::LoftBl
     // its men's bodies take up (its outer places and a body's hit radius
     // past them), the ground under its centroid, its men's height and its
     // rank pitch. A shooter's own regiment is in here too: that is what
-    // makes rear ranks loft over their own front rank, and a line one
-    // rank deep has nothing of its own before it.
+    // makes its ranks from the third on, counted from the edge the shot
+    // leaves it by, loft over the ranks ahead of them where the flat arc
+    // comes low enough to strike them (`arrows::OWN_FLAT_RANKS`).
     [0u8, 1u8].map(|tm| {
         groups
             .list

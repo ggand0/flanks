@@ -516,7 +516,7 @@ fn loose(f: &Field, s: &mut Soldier, st: &Step, out: &mut ChunkOut, shot: &crate
             (None, None) => terrain.height_at(aim.x, aim.y),
         };
         let to = Vec3::new(aim.x, to_floor + crate::arrows::AIM_HEIGHT * crate::unit_types::tallest(), aim.y);
-        crate::arrows::solve_shot(from, from_floor, to, to_floor, start, err * missile::MISS_SD, &bow, &blocks[team[i] as usize], terrain)
+        crate::arrows::solve_shot(from, from_floor, to, to_floor, start, err * missile::MISS_SD, &bow, group[i], &blocks[team[i] as usize], terrain)
     };
     let solved = launch(base, floor).or_else(|| man.filter(|_| unit_block.is_some()).and_then(|m| launch(pos_prev[m].xz(), None)));
     // No arc reaches the man without striking the ground, the wall or its
@@ -1393,7 +1393,7 @@ fn can_hit(f: &Field, i: usize, p: Vec2, m: u32, sees: u8) -> Option<bool> {
     let to = Vec3::new(at.x, to_floor + crate::arrows::AIM_HEIGHT * crate::unit_types::tallest(), at.y);
     use crate::unit_types::missile;
     let sd = bow.aim_err * missile::SIGHT_ERR[sees as usize] * missile::MISS_SD;
-    crate::arrows::solve_shot(from, own_floor(f, i, p), to, to_floor, start, sd, bow, &blocks[team[i] as usize], terrain).map(|(_, lob)| lob)
+    crate::arrows::solve_shot(from, own_floor(f, i, p), to, to_floor, start, sd, bow, f.group[i], &blocks[team[i] as usize], terrain).map(|(_, lob)| lob)
 }
 
 /// How much of man `m` archer `i` at `p` sees from where he would loose at
