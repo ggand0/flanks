@@ -299,11 +299,11 @@ pub struct LoftBlock {
     pub group: u32,
 }
 
-/// Solve a launch velocity from `from` to `to`: a speed in the 20..48 m/s
-/// band and an arc that fits, launched between 45 degrees down and 80 up
-/// (`missile::elevation_ok`). The flat
-/// low-root solution at full draw when it lies in that band and the path
-/// clears every friendly block and the ground en route; otherwise the
+/// Solve a launch velocity from `from` to `to` for the shooter's bow `bow`:
+/// a speed in its band (`MissileSpec::speed_min`, `speed_max`) and an arc
+/// that fits, launched in its elevation band (`MissileSpec::elevation_ok`).
+/// The flat low-root solution at full draw when it lies in that band and
+/// the path clears every friendly block and the ground en route; otherwise the
 /// slowest lofted arc that reaches, a high lob just over the crowd (the
 /// loft over friendlies), when it lies in the band and clears the ground;
 /// otherwise None: no arc in the band reaches the man without striking the
@@ -328,6 +328,7 @@ pub fn solve_shot(
     to_floor: f32,
     start: f32,
     spread: f32,
+    bow: &crate::unit_types::MissileSpec,
     blocks: &[LoftBlock],
     terrain: &crate::terrain::Terrain,
 ) -> Option<(Vec3, bool)> {
@@ -341,13 +342,13 @@ pub fn solve_shot(
     let apex = |tan: f32, vv: f32| tan * vv / (g * (1.0 + tan * tan));
     let line = Line { from, from_floor, dir, d, to_floor, start };
 
-    let mut vv = missile::SPEED_MAX * missile::SPEED_MAX;
+    let mut vv = bow.speed_max * bow.speed_max;
     let disc = vv * vv - g * (g * d * d + 2.0 * dy * vv);
     let mut lofted = disc <= 0.0;
     let mut tan = f32::MAX;
     if !lofted {
         tan = (vv - disc.sqrt()) / (g * d);
-        lofted = !missile::elevation_ok(tan) || !flat_clears(from, dir, d, blocks, |s| arc_y(s, tan, vv), terrain);
+        lofted = !bow.elevation_ok(tan) || !flat_clears(from, dir, d, blocks, |s| arc_y(s, tan, vv), terrain);
     }
     // Ground RISING above the shooter's feet blocks the flat shot where
     // the arc passes under a head standing on it: firing up a slope, the
@@ -368,10 +369,10 @@ pub fn solve_shot(
         // the minimum-energy 45 degrees, +15% keeps it a clean lob
         // instead of a grazing edge case.
         let vmin2 = g * (dy + (dy * dy + d * d).sqrt());
-        vv = (vmin2 * 1.15).clamp(missile::SPEED_MIN * missile::SPEED_MIN, missile::SPEED_MAX * missile::SPEED_MAX);
+        vv = (vmin2 * 1.15).clamp(bow.speed_min * bow.speed_min, bow.speed_max * bow.speed_max);
         let disc = vv * vv - g * (g * d * d + 2.0 * dy * vv);
         tan = (vv + disc.max(0.0).sqrt()) / (g * d);
-        if !missile::elevation_ok(tan)
+        if !bow.elevation_ok(tan)
             || !arc_clears(&line, |s| arc_y(s, tan, vv), apex(tan, vv), terrain, false)
             || !miss_clears(&line, tan, vv, spread, terrain)
         {
@@ -1366,9 +1367,14 @@ fn sync_stuck_instances(
 mod tests {
     use super::*;
 
-    /// The launch with no miss read (`solve_shot`).
+    /// The foot archer's bow.
+    fn archer_bow() -> &'static crate::unit_types::MissileSpec {
+        crate::unit_types::missile_of(crate::unit_types::KIND_ARCHER).expect("the archer has a bow")
+    }
+
+    /// The archer's launch with no miss read (`solve_shot`).
     fn solve_launch(from: Vec3, from_floor: f32, to: Vec3, to_floor: f32, start: f32, blocks: &[LoftBlock], terrain: &crate::terrain::Terrain) -> Option<Vec3> {
-        solve_shot(from, from_floor, to, to_floor, start, 0.0, blocks, terrain).map(|s| s.0)
+        solve_shot(from, from_floor, to, to_floor, start, 0.0, archer_bow(), blocks, terrain).map(|s| s.0)
     }
     use crate::terrain::{build_terrain, MapKind};
     use crate::town_layout::{FINE, WALK, WALL_Z};
@@ -1438,7 +1444,8 @@ mod tests {
         assert!(shot(3.0).is_none(), "a shot 3 m out: {:?}", shot(3.0));
         let far = shot(30.0).expect("a shot 30 m out");
         let e = far.y.atan2(far.xz().length()).to_degrees();
-        assert!((missile::ELEVATION_MIN..=missile::ELEVATION_MAX).contains(&e), "elevation {e}");
+        let bow = archer_bow();
+        assert!((bow.elevation_min..=bow.elevation_max).contains(&e), "elevation {e}");
     }
 
     /// Archers four ranks deep on the walk shooting down at a man 30 m out
