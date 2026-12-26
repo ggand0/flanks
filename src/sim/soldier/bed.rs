@@ -50,7 +50,7 @@ pub(crate) struct Bed {
     pub clear_blocks: Vec<Vec<crate::sim::job::ClearBlock>>,
     pub search_blocks: Vec<Vec<u32>>,
     pub blind_search: bool,
-    other_blocks: Vec<Vec<(u32, Vec2)>>,
+    pub other_blocks: Vec<Vec<(u32, Vec2)>>,
     sidearm: Vec<crate::sim::job::Sidearm>,
     pub blocks: [Vec<crate::arrows::LoftBlock>; 2],
     routes: Vec<Option<crate::sim::route::RouteView>>,
