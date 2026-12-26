@@ -60,13 +60,14 @@ pub(crate) fn spawn_arena(units: &mut Units, terrain: &Terrain, groups: &mut Gro
 /// FL_ARENA bookkeeping: per-lane strengths + the player's kills and
 /// damage per hit by sector, every 4 s once fighting starts.
 pub(super) fn arena_log(
+    config: Res<crate::game_state::BattleConfig>,
     dir_stats: Res<crate::sim::damage::DirTestStats>,
     units: Res<Units>,
     groups: Res<Groups>,
     clock: Res<BattleClock>,
     mut next: Local<PerBattle<f32>>,
 ) {
-    if std::env::var("FL_ARENA").is_err() || units.len() == 0 || groups.list.len() < 4 {
+    if config.scenario != crate::game_state::Scenario::Arena || units.len() == 0 || groups.list.len() < 4 {
         return;
     }
     let next = next.of(&clock);

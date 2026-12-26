@@ -87,8 +87,13 @@ pub fn spawn_surround_test(
 /// FL_TEST_SURROUND bookkeeping: per-capita survival of the encircled
 /// pocket (x < 0) vs the line fight (x > 0). Swing combat's acceptance
 /// criterion is the pocket dying clearly faster.
-pub(super) fn surround_test_log(units: Res<Units>, clock: Res<BattleClock>, mut next: Local<PerBattle<f32>>) {
-    if std::env::var("FL_TEST_SURROUND").is_err() {
+pub(super) fn surround_test_log(
+    config: Res<crate::game_state::BattleConfig>,
+    units: Res<Units>,
+    clock: Res<BattleClock>,
+    mut next: Local<PerBattle<f32>>,
+) {
+    if config.scenario != crate::game_state::Scenario::Surround {
         return;
     }
     let next = next.of(&clock);

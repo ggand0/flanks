@@ -231,13 +231,14 @@ type RoutpassTest = (f32, [(Option<f32>, Option<f32>); 2], bool);
 /// line (the mean lateral distance to their slots). Watched every
 /// frame: the time from the first passer in to the last out.
 pub(super) fn routpass_test_log(
+    config: Res<crate::game_state::BattleConfig>,
     units: Res<Units>,
     mut groups: ResMut<crate::orders::Groups>,
     stats: Res<crate::sim::SimStats>,
     clock: Res<BattleClock>,
     mut state: Local<PerBattle<RoutpassTest>>,
 ) {
-    if std::env::var("FL_TEST_ROUTPASS").is_err() || groups.list.len() < 2 {
+    if config.scenario != crate::game_state::Scenario::Routpass || groups.list.len() < 2 {
         return;
     }
     // The crossing regiment (FL_ROUTPASS_CROSS): the last friendly one.

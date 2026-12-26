@@ -314,7 +314,7 @@ pub fn do_spawn_battle(
     let env_fracs = ["FL_HEAVY_FRAC", "FL_SPEAR_FRAC", "FL_ARCHER_FRAC"]
         .iter()
         .any(|v| std::env::var(v).is_ok())
-        || crate::game_state::scripts_active();
+        || config.scripts_active();
 
     for team in 0..2u8 {
         let comp = army_comp(team, config, n_regs, env_fracs);

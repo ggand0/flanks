@@ -54,7 +54,7 @@ fn config() -> Option<&'static Config> {
 /// Whether soldier `i` is traced on this tick: his regiment is listed, the
 /// tick is in range and a multiple of FL_TRACE_STEP, and his index is a
 /// multiple of FL_TRACE_EVERY.
-#[inline]
+#[inline(always)]
 pub(super) fn traced(f: &Field, i: usize) -> bool {
     match config() {
         None => false,
@@ -95,7 +95,7 @@ pub(super) struct Rec {
 
 /// At the tick's start, before `begin`: a record for a traced soldier,
 /// None for any other.
-#[inline]
+#[inline(always)]
 pub(super) fn open(f: &Field, s: &Soldier) -> Option<Box<Rec>> {
     if !traced(f, s.i) {
         return None;

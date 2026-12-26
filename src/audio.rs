@@ -1409,7 +1409,7 @@ fn regiment_sounds(
         // Charge. When the charge ends its group sound fades out over
         // M2TW's 1 s (`unit_charge fadeout 1`) instead of playing its
         // clip out; yells already started play to their end.
-        let charging = gd.charging && alive;
+        let charging = gd.charge.active && alive;
         let charge_tag = CHARGE_TAG | g as u64;
         if st.prev_charging[g] && !charging {
             mixer.fade_tag(charge_tag, CHARGE_FADE_OUT_S);
@@ -1693,10 +1693,10 @@ fn clip_log(
         let Some(gd) = groups.list.get(g as usize) else { return "no unit".into() };
         let mut s = vec![if gd.team == 0 { "own" } else { "enemy" }, crate::unit_types::kind_name(gd.kind)];
         for (on, name) in [
-            (gd.charging, "charging"),
-            (gd.crashing, "crashing"),
+            (gd.charge.active, "charging"),
+            (gd.charge.crashing, "crashing"),
             (gd.engaged, "engaged"),
-            (gd.contact, "contact"),
+            (gd.contact.active, "contact"),
             (gd.state.is_broken(), "broken"),
             (gd.celebrate > 0, "celebrating"),
         ] {

@@ -20,7 +20,7 @@
 //!   --max-men N a headless run refuses a battle of more than N soldiers
 //!               (exit 75), for runs beside a running game
 //!   --physics M how bodies in contact act on each other: hybrid (the
-//!               default), friction or old (`Physics`)
+//!               default) or friction (`Physics`)
 //!
 //! Every FL_ switch keeps working beside these. An unknown flag prints the
 //! usage and quits with exit code 2.
@@ -30,13 +30,9 @@ use bevy::prelude::*;
 use crate::game_state::{BattleClock, SimSet};
 
 /// How bodies in contact act on each other, from `--physics`
-/// (sim/soldier/ `friction_contact`, `friction_share`).
+/// (sim/soldier/ `physics_line`, `friction_share`).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum Physics {
-    /// The shared contact: a soldier and the body he runs into share their
-    /// closing speed by weight at any speed, and a spring keeps bodies
-    /// apart.
-    Old,
     /// The friction contact alone.
     Friction,
     /// The friction contact, and two bodies that close faster than
@@ -92,7 +88,7 @@ impl Args {
 }
 
 const USAGE: &str = "usage: flanks [--ticks N] [--seed N] [--headless [--max-men N] | --speed X] [--shots N [--shots-dir DIR]]
-              [--video FILE [--video-fps F]] [--physics hybrid|friction|old]
+              [--video FILE [--video-fps F]] [--physics hybrid|friction]
   --ticks N   run N sim ticks of the battle, print its hash at tick N, then quit
   --seed N    fix the spawn offsets (as FL_SEED=N) and the enemy army's roll
   --headless  run the sim with no window as fast as it goes; needs --ticks,
@@ -111,8 +107,7 @@ const USAGE: &str = "usage: flanks [--ticks N] [--seed N] [--headless [--max-men
   --physics M how bodies in contact act on each other:
               hybrid    the friction contact, and bodies that close faster than
                         3 m/s share their closing speed (the default)
-              friction  the friction contact alone
-              old       the shared contact";
+              friction  the friction contact alone";
 
 static ARGS: std::sync::OnceLock<Args> = std::sync::OnceLock::new();
 
@@ -168,12 +163,11 @@ fn parse(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
                 }
             }
             "--physics" => {
-                let v = it.next().ok_or("--physics needs hybrid, friction or old")?;
+                let v = it.next().ok_or("--physics needs hybrid or friction")?;
                 args.physics = match v.as_str() {
                     "hybrid" => Physics::Hybrid,
                     "friction" => Physics::Friction,
-                    "old" => Physics::Old,
-                    _ => return Err(format!("--physics needs hybrid, friction or old, got {v:?}")),
+                    _ => return Err(format!("--physics needs hybrid or friction, got {v:?}")),
                 };
             }
             "-h" | "--help" => {
@@ -382,7 +376,7 @@ mod tests {
         assert!(parsed("--headless --ticks 9 --video a.mp4 --max-men 500").is_err(), "not with the renderer");
         assert_eq!(parsed("--physics hybrid"), Ok(Args::default()));
         assert_eq!(parsed("--physics friction"), Ok(Args { physics: Physics::Friction, ..default() }));
-        assert_eq!(parsed("--physics old"), Ok(Args { physics: Physics::Old, ..default() }));
+        assert!(parsed("--physics old").is_err());
         assert!(parsed("--physics").is_err());
         assert!(parsed("--physics spring").is_err());
     }

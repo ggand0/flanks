@@ -14,15 +14,18 @@ struct Record {
     anim2: vec4<f32>,
 };
 
+// A value per kind is two vec4s, four kinds each: kind k is lane k & 3 of
+// element k >> 2, for the 8 kinds the build has room for
+// (render_units_gpu.rs MAX_KINDS).
 struct Params {
     // Per kind: the first entry of its region in `pose_src`, pose slots
     // per soldier in its pose buffer, and the slots in its region.
-    src_base: vec4<u32>,
-    stride: vec4<u32>,
-    cap: vec4<u32>,
+    src_base: array<vec4<u32>, 2>,
+    stride: array<vec4<u32>, 2>,
+    cap: array<vec4<u32>, 2>,
     // Per kind, how a man drawn at the last level is posed
     // (unit_pose.wgsl `pose_write`).
-    body: vec4<u32>,
+    body: array<vec4<u32>, 2>,
 };
 
 @group(0) @binding(0) var<uniform> params: Params;
@@ -38,8 +41,11 @@ struct Params {
 // x = the kind this dispatch poses.
 @group(3) @binding(10) var<uniform> kind: vec4<u32>;
 
-const POSE_COUNTER: u32 = 49u;
-const POSE_FAR_COUNTER: u32 = 53u + 16u * 128u;
+// As in unit_build.wgsl: 32 buckets, 32 caster lists and the ring count
+// before the near slots, then 8 kinds and 32 buckets of 128 depth bins
+// before the far ones.
+const POSE_COUNTER: u32 = 97u;
+const POSE_FAR_COUNTER: u32 = 105u + 32u * 128u;
 
 @compute @workgroup_size(64)
 fn pose(@builtin(global_invocation_id) gid: vec3<u32>) {
@@ -52,18 +58,18 @@ fn pose(@builtin(global_invocation_id) gid: vec3<u32>) {
     // The near slots, then the far ones from the back of the region.
     var slot = gid.x;
     if gid.x >= near {
-        slot = params.cap[k] - 1u - (gid.x - near);
+        slot = params.cap[k >> 2u][k & 3u] - 1u - (gid.x - near);
     }
-    let src = pose_src[params.src_base[k] + slot];
+    let src = pose_src[params.src_base[k >> 2u][k & 3u] + slot];
     let r = records[src & 0x3fffffffu];
     pose_write(
-        slot * params.stride[k],
+        slot * params.stride[k >> 2u][k & 3u],
         r.pos_scale,
         r.color,
         r.anim,
         r.anim2,
         globals.time,
         src >> 30u,
-        params.body[k],
+        params.body[k >> 2u][k & 3u],
     );
 }

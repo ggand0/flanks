@@ -465,41 +465,41 @@ pub fn spawn(units: &mut Units, terrain: &Terrain, groups: &mut Groups) {
                 let at = spots::BEHIND_TOWN + Vec2::new(x, 0.0);
                 crate::regiments::spawn_regiment(units, terrain, &mut list, 0, KIND_HEAVY, at, CASE_MEN, -1.0);
             }
-            list[0].skirmish = false;
+            list[0].skirmish.mode = false;
         }
         "walls_under" => {
             let at = Vec2::new(spots::STAIR_FOOT_EAST.x + 36.0, crate::town_layout::WALL_Z - 12.0);
             crate::regiments::spawn_regiment(units, terrain, &mut list, 0, KIND_ARCHER, at, CASE_MEN, -1.0);
-            list[0].skirmish = false;
+            list[0].skirmish.mode = false;
         }
         "walls_gate" => {
             // Three ranks deep, so the whole block stands on the walk.
             crate::regiments::spawn_regiment(units, terrain, &mut list, 0, KIND_ARCHER, GATE_CROSS_START, CASE_MEN, -1.0);
             list[0].files = GATE_CROSS_FILES;
             crate::formation::snap_to_slots(units, terrain, 0, &mut list[0]);
-            list[0].skirmish = false;
+            list[0].skirmish.mode = false;
         }
         "walls_cross" => {
             for at in [CROSS_WEST_START, CROSS_EAST_START] {
                 crate::regiments::spawn_regiment(units, terrain, &mut list, 0, KIND_ARCHER, at, CASE_MEN, -1.0);
             }
-            list[0].skirmish = false;
-            list[1].skirmish = false;
+            list[0].skirmish.mode = false;
+            list[1].skirmish.mode = false;
         }
         "walls_long" | "walls_two_long" => {
             crate::regiments::spawn_regiment(units, terrain, &mut list, 0, KIND_ARCHER, LONG_START, LONG_MEN, -1.0);
             list[0].files = LONG_FILES;
             crate::formation::snap_to_slots(units, terrain, 0, &mut list[0]);
-            list[0].skirmish = false;
+            list[0].skirmish.mode = false;
             if scene == "walls_two_long" {
                 crate::regiments::spawn_regiment(units, terrain, &mut list, 0, KIND_ARCHER, LONG2_START, LONG_MEN, -1.0);
-                list[1].skirmish = false;
+                list[1].skirmish.mode = false;
             }
         }
         "walls_archers" | "walls_rout" => {
             crate::regiments::spawn_regiment(units, terrain, &mut list, 0, KIND_ARCHER, spots::PLAZA, 60, -1.0);
             crate::regiments::spawn_regiment(units, terrain, &mut list, 1, KIND_HEAVY, ARCHERS_TARGET, 300, 1.0);
-            list[0].skirmish = false;
+            list[0].skirmish.mode = false;
             list[1].hold = true;
             if scene == "walls_rout" {
                 // A regiment of the archers' army far behind the town, so
@@ -514,7 +514,7 @@ pub fn spawn(units: &mut Units, terrain: &Terrain, groups: &mut Groups) {
         "walls_behind" => {
             for at in BEHIND_STARTS {
                 crate::regiments::spawn_regiment(units, terrain, &mut list, 0, KIND_ARCHER, at, 100, -1.0);
-                list.last_mut().expect("just spawned").skirmish = false;
+                list.last_mut().expect("just spawned").skirmish.mode = false;
             }
         }
         "walls_duel" => {
@@ -524,7 +524,7 @@ pub fn spawn(units: &mut Units, terrain: &Terrain, groups: &mut Groups) {
                 let g = list.len() - 1;
                 let gd = &mut list[g];
                 (gd.anchor, gd.facing, gd.files) = (at, facing, files);
-                (gd.hold, gd.fire_at_will, gd.skirmish) = (true, true, false);
+                (gd.hold, gd.fire_at_will, gd.skirmish.mode) = (true, true, false);
                 crate::formation::snap_to_slots(units, terrain, g as u32, gd);
             };
             stand(&mut list, 0, DUEL_WALL, 0.0, DUEL_WALL_FILES);
@@ -1244,7 +1244,7 @@ fn log_progress(
                 hi = hi.max(place);
                 off_walk += usize::from(!lane.contains(place));
             }
-            let pending = match &gd.lane_fill {
+            let pending = match &gd.lane.fill {
                 Some(crate::formation::LaneFill::Pending(v)) => v.len(),
                 Some(_) => alive,
                 None => 0,
@@ -1435,8 +1435,8 @@ fn log_assault(groups: &Groups, units: &Units, terrain: &Terrain, secs: f32) {
     info!(
         "[assault] {secs:.0} s: archers {} men, {on_walk} on the walk, {knives} with the knife out, running {}, standing to shoot at {:?}, order {}",
         a.count,
-        a.skirmishing,
-        a.skirmish_hold,
+        a.skirmish.active,
+        a.skirmish.hold,
         order_text(a.order),
     );
 }
@@ -1564,7 +1564,7 @@ fn dump_men(
 /// (sim/soldier/).
 fn sim_frame(groups: &Groups, routes: &crate::sim::route::Routes, g: usize) -> Vec2 {
     let gd = &groups.list[g];
-    let order = if gd.standoff || gd.skirmish_hold.is_some() || gd.contact {
+    let order = if gd.stands_with_order() {
         None
     } else {
         groups.goal(g).map(|goal| routes.frame(g, goal))

@@ -85,8 +85,14 @@ pub(crate) fn spawn_pile_test(units: &mut Units, terrain: &Terrain, groups: &mut
 
 /// FL_TEST_PILE bookkeeping every 4 s: victim strength + how many of
 /// the six attackers are actually fighting.
-pub(super) fn pile_test_log(groups: Res<Groups>, units: Res<Units>, clock: Res<BattleClock>, mut next: Local<PerBattle<f32>>) {
-    if std::env::var("FL_TEST_PILE").is_err() || groups.list.len() < 2 {
+pub(super) fn pile_test_log(
+    config: Res<crate::game_state::BattleConfig>,
+    groups: Res<Groups>,
+    units: Res<Units>,
+    clock: Res<BattleClock>,
+    mut next: Local<PerBattle<f32>>,
+) {
+    if !matches!(config.scenario, crate::game_state::Scenario::Pile | crate::game_state::Scenario::PileWide | crate::game_state::Scenario::PileTwo) || groups.list.len() < 2 {
         return;
     }
     let next = next.of(&clock);
@@ -97,7 +103,7 @@ pub(super) fn pile_test_log(groups: Res<Groups>, units: Res<Units>, clock: Res<B
     *next = t + 1.0;
     let n = groups.list.len() - 1;
     let engaged = groups.list[1..].iter().filter(|g| g.engaged).count();
-    let charging = groups.list[1..].iter().filter(|g| g.charging).count();
+    let charging = groups.list[1..].iter().filter(|g| g.charge.active).count();
     let v = &groups.list[0];
     // How far the victim block has moved along its own facing since
     // spawn (z = 60, facing -z): negative = pushed back.
@@ -164,6 +170,6 @@ pub(super) fn pile_test_log(groups: Res<Groups>, units: Res<Units>, clock: Res<B
         .count();
     info!(
         "[pile-test] t={t:.0}s orange {} alive, center {moved:+.2} front {front:+.2} rear {back:+.2} m along its facing, contact {}, engaged {} | blues engaged {engaged}/{n}, charging {charging}, past its far side {past}, orange away from the fight (>8 m) {out}, melee {} fp {:?}",
-        v.count, v.contact, v.engaged, v.melee_ticks, v.fight_point
+        v.count, v.contact.active, v.engaged, v.melee_ticks, v.fight_point
     );
 }

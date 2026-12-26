@@ -26,40 +26,46 @@ const REBUILD_CHUNK: usize = 16_384;
 /// Cells per task of the rebuild's merge.
 const CELL_CHUNK: usize = 4096;
 
-/// Meta bits carried by each sorted unit. Kind is a 2-bit FIELD (up to 4
-/// unit kinds), not a flag — read it with `meta_kind`, never as a mask test.
+/// Meta bits carried by each sorted unit. Kind is a 4-bit FIELD (up to
+/// `MAX_META_KINDS` unit kinds), not a flag: read it with `meta_kind`,
+/// never as a mask test.
 pub const META_TEAM: u32 = 1 << 0;
 pub const META_KIND_SHIFT: u32 = 1;
-pub const META_KIND: u32 = 0b11 << META_KIND_SHIFT;
-pub const META_DYING: u32 = 1 << 3;
+pub const META_KIND: u32 = 0b1111 << META_KIND_SHIFT;
+/// How many unit kinds the kind field holds.
+pub const MAX_META_KINDS: usize = 16;
+const _: () = assert!(crate::unit_types::NUM_KINDS <= MAX_META_KINDS);
+pub const META_DYING: u32 = 1 << 5;
 /// Unit's regiment is in a wall stance: same-team wall pairs pack to a
 /// tighter separation rest distance (a shieldwall the physics would
 /// otherwise push back out to normal spacing).
-pub const META_WALL: u32 = 1 << 4;
+pub const META_WALL: u32 = 1 << 6;
 /// How far the unit is into his ready stance, a 2-bit FIELD (0 at ease
 /// to 3 ready, sim/soldier/body.rs `pose_level`): read it with `meta_pose`.
-pub const META_POSE_SHIFT: u32 = 5;
+pub const META_POSE_SHIFT: u32 = 7;
 pub const META_POSE: u32 = 0b11 << META_POSE_SHIFT;
 /// How far the unit has turned his shoulders to squeeze through a crack,
 /// a 2-bit FIELD (0 square to 3 turned, sim/soldier/body.rs `turn_level`), right
 /// above the pose so the two read together as his width level
 /// (`meta_width`).
-pub const META_TURN_SHIFT: u32 = 7;
+pub const META_TURN_SHIFT: u32 = 9;
 pub const META_TURN: u32 = 0b11 << META_TURN_SHIFT;
 /// He stood last tick: his own wish to move was under the speed of a step
 /// (sim/soldier/steer.rs `steer`, the `stood` column). Under the friction contact
 /// a standing soldier is braced against any body (`brace_pairs`).
-pub const META_STOOD: u32 = 1 << 9;
+pub const META_STOOD: u32 = 1 << 11;
 /// How far a dying soldier is through his fall, a 5-bit FIELD: his death
 /// clock (`death_t`, sim/damage.rs DEATH_TICKS down to 2 while the grid
 /// sees him), 0 for the living. Under the friction contact his body goes
 /// down with it (sim/soldier/body.rs `fall_share`). Read it with `meta_fall`.
-pub const META_FALL_SHIFT: u32 = 10;
+pub const META_FALL_SHIFT: u32 = 12;
 pub const META_FALL: u32 = 0b1_1111 << META_FALL_SHIFT;
 const _: () = assert!((crate::sim::damage::DEATH_TICKS as u32) < 32);
 /// The unit's regiment (index into `Groups::list`) fills the bits above
-/// the flags, 17 bits (131,071 regiments): read it with `meta_group`.
-pub const META_GROUP_SHIFT: u32 = 15;
+/// the flags, 15 bits (32,767 regiments): read it with `meta_group`.
+pub const META_GROUP_SHIFT: u32 = 17;
+/// How many regiments the regiment field holds.
+pub const MAX_META_GROUPS: usize = 1 << (32 - META_GROUP_SHIFT);
 
 /// The kind field of a `SortedUnit::meta` (index into `unit_types::TYPES`).
 #[inline]
@@ -164,6 +170,7 @@ impl SpatialGrid {
         group_wall: &[bool],
     ) {
         let n = positions.len();
+        assert!(group_wall.len() <= MAX_META_GROUPS, "the meta word holds {MAX_META_GROUPS} regiments");
         if n == 0 {
             self.dims = (0, 0);
             self.sorted.clear();
@@ -447,23 +454,6 @@ impl SpatialGrid {
         false
     }
 
-    /// How many units the cells `for_each_candidate` reads for `center`
-    /// and `radius` hold.
-    #[inline]
-    pub fn box_len(&self, center: Vec2, radius: f32) -> usize {
-        if self.dims.0 == 0 {
-            return 0;
-        }
-        let (cx0, cy0) = self.cell_coords(center - radius);
-        let (cx1, cy1) = self.cell_coords(center + radius);
-        let mut men = 0;
-        for cy in cy0..=cy1 {
-            let row = cy * self.dims.0;
-            men += (self.starts[row + cx1 + 1] - self.starts[row + cx0]) as usize;
-        }
-        men
-    }
-
     /// Every unit in grid order: his rank is his slot here.
     #[inline]
     pub fn sorted(&self) -> &[SortedUnit] {
@@ -480,47 +470,48 @@ impl SpatialGrid {
     /// visits the units of the cells `for_each_candidate` reads for
     /// `center` and `radius`, in the same order, and the rank of every
     /// man it visits who is not `cut.me` and is within his team's cut (not
-    /// d2 >= `same_cut2` for a friend, `foe_cut2` for a foe) is written to
-    /// `out`, in that order, and the count returned. Eight or four men at
+    /// d2 >= `same_cut2` for a friend, `foe_cut2` for a foe) is put in
+    /// `out`, in that order, in place of what it held. Eight or four men at
     /// a time, with the same arithmetic as one at a time.
-    ///
-    /// # Safety
-    /// `out` has room for every man in the cells of the box (`box_len`).
     #[inline]
-    pub unsafe fn kept_in_box(&self, center: Vec2, radius: f32, cut: &KeepCut, out: *mut u32) -> usize {
+    pub fn kept_in_box(&self, center: Vec2, radius: f32, cut: &KeepCut, out: &mut Vec<u32>) {
+        out.clear();
         #[cfg(target_arch = "x86_64")]
         if simd_avx2() {
-            // SAFETY: the CPU has AVX2; the rest is the caller's.
+            // SAFETY: the CPU has AVX2 and POPCNT.
             return unsafe { self.kept_in_box_avx2(center, radius, cut, out) };
         }
         let lanes = KeepLanes::new(center, cut);
-        // SAFETY: the caller's.
-        self.kept_rows(center, radius, |s, e, n| unsafe {
-            keep_run(&self.sorted[s..e], s as u32, center, cut, &lanes, out, n)
+        // SAFETY: `kept_rows` gives the room `keep_run` asks for.
+        self.kept_rows(center, radius, out, |s, e, o, n| unsafe {
+            keep_run(&self.sorted[s..e], s as u32, center, cut, &lanes, o, n)
         })
     }
 
     /// `kept_in_box` eight candidates at a time, on a CPU with AVX2.
     ///
     /// # Safety
-    /// The CPU has AVX2, and `out` is as for `kept_in_box`.
+    /// The CPU has AVX2 and POPCNT.
     #[cfg(target_arch = "x86_64")]
-    #[target_feature(enable = "avx2")]
-    unsafe fn kept_in_box_avx2(&self, center: Vec2, radius: f32, cut: &KeepCut, out: *mut u32) -> usize {
+    #[target_feature(enable = "avx2,popcnt")]
+    unsafe fn kept_in_box_avx2(&self, center: Vec2, radius: f32, cut: &KeepCut, out: &mut Vec<u32>) {
         let lanes = KeepLanes::new(center, cut);
         let lanes8 = KeepLanes8::new(center, cut);
-        // SAFETY: the caller's.
-        self.kept_rows(center, radius, |s, e, n| unsafe {
-            keep_run8(&self.sorted[s..e], s as u32, center, cut, &lanes, &lanes8, out, n)
+        // SAFETY: the caller's CPU; `kept_rows` gives the room `keep_run8`
+        // asks for.
+        self.kept_rows(center, radius, out, |s, e, o, n| unsafe {
+            keep_run8(&self.sorted, s, e, center, cut, &lanes, &lanes8, o, n)
         })
     }
 
     /// The walk of `kept_in_box`: each row's run of `sorted` over the box,
-    /// `run(start, end, count)` returning the new count.
+    /// `run(start, end, list, count)` writing from `list[count]` on and
+    /// returning the new count, with room in `out` for the count, the
+    /// row's men and KEEP_SLACK. `out` ends with the count's ranks.
     #[inline(always)]
-    fn kept_rows(&self, center: Vec2, radius: f32, mut run: impl FnMut(usize, usize, usize) -> usize) -> usize {
+    fn kept_rows(&self, center: Vec2, radius: f32, out: &mut Vec<u32>, mut run: impl FnMut(usize, usize, *mut u32, usize) -> usize) {
         if self.dims.0 == 0 {
-            return 0;
+            return;
         }
         let (cx0, cy0) = self.cell_coords(center - radius);
         let (cx1, cy1) = self.cell_coords(center + radius);
@@ -529,9 +520,14 @@ impl SpatialGrid {
             let row = cy * self.dims.0;
             let s = self.starts[row + cx0] as usize;
             let e = self.starts[row + cx1 + 1] as usize;
-            n = run(s, e, n);
+            // SAFETY: the first `n` are written, and the list keeps them
+            // if it grows for this row.
+            unsafe { out.set_len(n) };
+            out.reserve(e - s + KEEP_SLACK);
+            n = run(s, e, out.as_mut_ptr(), n);
         }
-        n
+        // SAFETY: the first `n` are written.
+        unsafe { out.set_len(n) };
     }
 }
 
@@ -544,6 +540,10 @@ pub struct KeepCut {
     pub foe_cut2: f32,
 }
 
+/// How many ranks past the box's men `kept_in_box` may write: its last
+/// eight-wide store of a row starts at most seven men before the row's end.
+const KEEP_SLACK: usize = 8;
+
 /// The cut runs eight men at a time where the CPU has AVX2, unless
 /// FL_SIMD=sse2 keeps it on four at a time (the same numbers either way;
 /// the switch is for checking that).
@@ -551,8 +551,41 @@ pub struct KeepCut {
 #[inline]
 fn simd_avx2() -> bool {
     static A: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *A.get_or_init(|| std::arch::is_x86_feature_detected!("avx2") && !std::env::var("FL_SIMD").is_ok_and(|v| v == "sse2"))
+    *A.get_or_init(|| {
+        std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("popcnt")
+            && !std::env::var("FL_SIMD").is_ok_and(|v| v == "sse2")
+    })
 }
+
+/// For each keep mask of eight men, the lanes it keeps in their order,
+/// then the others: the permutation that packs the kept ranks to the front.
+#[cfg(target_arch = "x86_64")]
+static PACK8: [[u32; 8]; 256] = {
+    let mut t = [[0u32; 8]; 256];
+    let mut m = 0;
+    while m < 256 {
+        let mut w = 0;
+        let mut lane = 0;
+        while lane < 8 {
+            if m >> lane & 1 != 0 {
+                t[m][w] = lane as u32;
+                w += 1;
+            }
+            lane += 1;
+        }
+        let mut lane = 0;
+        while lane < 8 {
+            if m >> lane & 1 == 0 {
+                t[m][w] = lane as u32;
+                w += 1;
+            }
+            lane += 1;
+        }
+        m += 1;
+    }
+    t
+};
 
 /// `KeepCut` in all four lanes, set once for a man's walk.
 #[cfg(target_arch = "x86_64")]
@@ -679,18 +712,24 @@ impl KeepLanes8 {
     }
 }
 
-/// `keep_run` eight men at a time, the same arithmetic in each lane, and
-/// the rest of the run four at a time and one at a time as there.
+/// `keep_run` over the run `sorted[s..e]`, eight men at a time with the
+/// same arithmetic in each lane. The kept ranks of each eight are packed to
+/// the front in their order (`PACK8`) and stored as one, and the count
+/// advanced by how many were kept. The last few men of the run go as one
+/// more eight whose lanes past the run's end are left out, where `sorted`
+/// holds eight men from there; else four at a time and one at a time as in
+/// `keep_run`.
 ///
 /// # Safety
-/// The CPU has AVX2, and `out` has room for `n` plus every man of the
-/// run.
+/// The CPU has AVX2 and POPCNT, and `out` has room for `n` plus every man
+/// of the run plus KEEP_SLACK.
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
+#[target_feature(enable = "avx2,popcnt")]
 #[allow(clippy::too_many_arguments)] // the run and the man's cut
 unsafe fn keep_run8(
-    units: &[SortedUnit],
-    start: u32,
+    sorted: &[SortedUnit],
+    s: usize,
+    e: usize,
     center: Vec2,
     cut: &KeepCut,
     lanes: &KeepLanes,
@@ -701,12 +740,12 @@ unsafe fn keep_run8(
     use std::arch::x86_64::*;
     let KeepLanes8 { px, pz, team, me, sc2, fc2 } = *lanes8;
     let one = _mm256_set1_epi32(META_TEAM as i32);
-    let ub = units.as_ptr() as *const f32;
-    let mut k = 0;
-    // SAFETY: the loads read units k..k + 8, within the run; the stores
-    // are the caller's.
-    unsafe {
-        while k + 8 <= units.len() {
+    let lane_ids = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
+    let ub = sorted.as_ptr() as *const f32;
+    // The keep mask of men k..k + 8 of `sorted`, one bit a man.
+    let keep_of = |k: usize| {
+        // SAFETY: the callers read only men within `sorted`.
+        unsafe {
             // Men k..k + 4 in the low half of each register, k + 4..k + 8
             // in the high half, so lane j holds man k + j.
             let pair = |a: usize| _mm256_insertf128_ps::<1>(_mm256_castps128_ps256(_mm_loadu_ps(ub.add(4 * (k + a)))), _mm_loadu_ps(ub.add(4 * (k + a + 4))));
@@ -721,15 +760,34 @@ unsafe fn keep_run8(
             let same = _mm256_castsi256_ps(_mm256_cmpeq_epi32(_mm256_and_si256(meta, one), team));
             let cut2 = _mm256_or_ps(_mm256_and_ps(same, sc2), _mm256_andnot_ps(same, fc2));
             let is_me = _mm256_castsi256_ps(_mm256_cmpeq_epi32(idx, me));
-            let keep = _mm256_movemask_ps(_mm256_or_ps(_mm256_cmp_ps::<_CMP_GE_OQ>(d2, cut2), is_me)) ^ 0xFF;
-            for lane in 0..8 {
-                *out.add(n) = start + (k + lane) as u32;
-                n += (keep >> lane) as usize & 1;
-            }
-            k += 8;
+            (_mm256_movemask_ps(_mm256_or_ps(_mm256_cmp_ps::<_CMP_GE_OQ>(d2, cut2), is_me)) ^ 0xFF) as usize
         }
-        keep_run(&units[k..], start + k as u32, center, cut, lanes, out, n)
+    };
+    // The ranks k..k + 8 that `keep` keeps, packed to the front of
+    // `out[n..n + 8]`, and the new count.
+    let pack = |k: usize, keep: usize, n: usize| {
+        // SAFETY: `out[n..n + 8]` is within the room the caller gives.
+        unsafe {
+            let ranks = _mm256_add_epi32(_mm256_set1_epi32(k as i32), lane_ids);
+            let perm = _mm256_loadu_si256(PACK8[keep].as_ptr() as *const __m256i);
+            _mm256_storeu_si256(out.add(n) as *mut __m256i, _mm256_permutevar8x32_epi32(ranks, perm));
+        }
+        n + keep.count_ones() as usize
+    };
+    let mut k = s;
+    while k + 8 <= e {
+        n = pack(k, keep_of(k), n);
+        k += 8;
     }
+    if k < e {
+        if k + 8 <= sorted.len() {
+            n = pack(k, keep_of(k) & ((1 << (e - k)) - 1), n);
+        } else {
+            // SAFETY: the caller's.
+            n = unsafe { keep_run(&sorted[k..e], k as u32, center, cut, lanes, out, n) };
+        }
+    }
+    n
 }
 
 #[inline]
@@ -745,4 +803,79 @@ fn cell_coords_for(origin: Vec2, dims: (usize, usize), p: Vec2) -> (usize, usize
 fn cell_index_for(origin: Vec2, dims: (usize, usize), p: Vec2) -> usize {
     let (cx, cy) = cell_coords_for(origin, dims, p);
     cy * dims.0 + cx
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every field of the meta word reads back what was packed, for each
+    /// of the kinds the kind field holds, and no field reads another.
+    #[test]
+    fn meta_fields_round_trip_for_every_kind() {
+        let top_group = (MAX_META_GROUPS - 1) as u32;
+        for kind in 0..MAX_META_KINDS as u32 {
+            for flags in 0..16u32 {
+                let (team, dying, wall, stood) = (flags & 1, flags >> 1 & 1, flags >> 2 & 1, flags >> 3 & 1);
+                for (pose, turn, fall, group) in [(0, 0, 0, 0), (3, 0, 31, top_group), (1, 2, 9, 5), (0, 3, 2, 1 << 14)] {
+                    let meta = (team * META_TEAM)
+                        | (kind << META_KIND_SHIFT)
+                        | (dying * META_DYING)
+                        | (wall * META_WALL)
+                        | (pose << META_POSE_SHIFT)
+                        | (turn << META_TURN_SHIFT)
+                        | (stood * META_STOOD)
+                        | (fall << META_FALL_SHIFT)
+                        | (group << META_GROUP_SHIFT);
+                    assert_eq!(meta & META_TEAM, team);
+                    assert_eq!(meta_kind(meta), kind as usize);
+                    assert_eq!(meta & META_DYING != 0, dying == 1);
+                    assert_eq!(meta & META_WALL != 0, wall == 1);
+                    assert_eq!(meta_pose(meta), pose as usize);
+                    assert_eq!((meta & META_TURN) >> META_TURN_SHIFT, turn);
+                    assert_eq!(meta_width(meta), (pose + 4 * turn) as usize);
+                    assert_eq!(meta & META_STOOD != 0, stood == 1);
+                    assert_eq!(meta_fall(meta), fall as u8);
+                    assert_eq!(meta_group(meta), group as usize);
+                }
+            }
+        }
+    }
+
+    /// The eight-wide cut keeps the same men in the same order as the
+    /// four-wide and one-at-a-time cut, over runs of every length, at the
+    /// start, in the middle and at the end of the column.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn eight_wide_cut_keeps_the_same_men() {
+        if !simd_avx2() {
+            return;
+        }
+        let mut seed = 1u32;
+        let mut rnd = || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 8) as f32 / (1u32 << 24) as f32
+        };
+        let sorted: Vec<SortedUnit> =
+            (0..40).map(|k| SortedUnit { x: rnd() * 4.0, z: rnd() * 4.0, idx: k, meta: (rnd() < 0.5) as u32 }).collect();
+        let center = Vec2::new(2.0, 2.0);
+        let cut = KeepCut { team_bit: 1, me: 7, same_cut2: 1.0, foe_cut2: 2.25 };
+        let lanes = KeepLanes::new(center, &cut);
+        for s in 0..sorted.len() {
+            for e in s..=sorted.len() {
+                let mut wide = vec![u32::MAX; e - s + KEEP_SLACK];
+                let mut narrow = vec![u32::MAX; e - s];
+                // SAFETY: the CPU has AVX2 and POPCNT (`simd_avx2`), and each
+                // list has the room the two walks ask for.
+                let (nw, nn) = unsafe {
+                    let lanes8 = KeepLanes8::new(center, &cut);
+                    (
+                        keep_run8(&sorted, s, e, center, &cut, &lanes, &lanes8, wide.as_mut_ptr(), 0),
+                        keep_run(&sorted[s..e], s as u32, center, &cut, &lanes, narrow.as_mut_ptr(), 0),
+                    )
+                };
+                assert_eq!(wide[..nw], narrow[..nn], "run {s}..{e}");
+            }
+        }
+    }
 }

@@ -57,13 +57,12 @@ use bevy::{
 use bevy::render::extract_resource::{ExtractResource, ExtractResourcePlugin};
 
 use crate::render_units::{
-    CustomPipeline, DrawMeshInstanced, ExtractedBucket, LodBands, LodConfig, NUM_BUCKETS, NUM_LODS,
+    CustomPipeline, DrawMeshInstanced, ExtractedBucket, LodBands, LodConfig, NUM_LODS,
     PullPipelineKey, UnitMeshKey,
 };
 use crate::render_units_gpu::{
     GpuUnitBuffers, GpuUnitInput, MAX_CASCADES, PullMeshGpu, PulledBucketGpu,
 };
-use crate::unit_types::NUM_KINDS;
 
 /// The scene's sun as the unit vertex shader needs it (`Sun` in
 /// unit_instancing.wgsl): Bevy binds its lights uniform to the fragment
@@ -457,7 +456,7 @@ impl<P: PhaseItem> RenderCommand<P> for DrawCasterList {
             return RenderCommandResult::Skip;
         };
         let kind = pulled.bucket as usize / NUM_LODS;
-        let list = NUM_BUCKETS + cascade_index * NUM_KINDS + kind;
+        let list = crate::render_units_gpu::caster_arg(cascade_index, kind);
         pass.set_bind_group(3, group, &[]);
         match &pulled.shadow_index {
             Some(index) => {

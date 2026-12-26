@@ -82,7 +82,7 @@ pub fn spawn(units: &mut Units, terrain: &Terrain, list: &mut Vec<crate::orders:
         let g = list.len() - 1;
         let gd = &mut list[g];
         (gd.anchor, gd.facing, gd.files) = (centre, crate::formation::facing_of(face), files);
-        (gd.hold, gd.fire_at_will, gd.skirmish) = (true, false, false);
+        (gd.hold, gd.fire_at_will, gd.skirmish.mode) = (true, false, false);
         crate::formation::snap_to_slots(units, terrain, g as u32, gd);
     }
     if std::env::var("FL_LOOPS_ARCHERS").is_ok_and(|v| v == "1") {
@@ -91,7 +91,7 @@ pub fn spawn(units: &mut Units, terrain: &Terrain, list: &mut Vec<crate::orders:
         let g = list.len() - 1;
         let gd = &mut list[g];
         (gd.anchor, gd.facing, gd.files) = (centre, crate::formation::facing_of(Vec2::NEG_Y), 40);
-        (gd.hold, gd.fire_at_will, gd.skirmish) = (true, true, false);
+        (gd.hold, gd.fire_at_will, gd.skirmish.mode) = (true, true, false);
         crate::formation::snap_to_slots(units, terrain, g as u32, gd);
     }
     reserve(units, terrain, list, x);
@@ -103,7 +103,7 @@ pub fn spawn(units: &mut Units, terrain: &Terrain, list: &mut Vec<crate::orders:
 pub(crate) fn reserve(units: &mut Units, terrain: &Terrain, list: &mut Vec<crate::orders::GroupData>, x: f32) {
     crate::regiments::spawn_regiment(units, terrain, list, 0, KIND_LIGHT, Vec2::new(x, WALL_Z - 100.0), 20, -1.0);
     let gd = list.last_mut().expect("just spawned");
-    (gd.hold, gd.skirmish) = (true, false);
+    (gd.hold, gd.skirmish.mode) = (true, false);
 }
 
 /// The scene's counts, per class of archer (`class_of`): the arrows loosed

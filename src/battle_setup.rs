@@ -154,7 +154,7 @@ impl BattleSetup {
             ai_enabled: config.ai_enabled,
             at_ease_attack: config.at_ease_attack,
             engage_near: config.engage_near,
-            open_sides: from_env().is_some_and(|s| s.open_sides),
+            open_sides: for_battle(config.scenario).is_some_and(|s| s.open_sides),
             // The field units: a tower's garrison is the battle's own.
             units: groups
                 .list
@@ -171,7 +171,7 @@ impl BattleSetup {
                     spacing: g.chosen_spacing(),
                     hold: g.hold,
                     fire_at_will: g.fire_at_will,
-                    skirmish: g.skirmish,
+                    skirmish: g.skirmish.mode,
                     script: None,
                     walk: crate::formation::walk_of(g)
                         .filter(|w| w.at == g.anchor)
@@ -242,13 +242,13 @@ impl BattleSetup {
             let gd = &mut groups.list[g];
             gd.hold = p.hold;
             gd.fire_at_will = p.fire_at_will;
-            gd.skirmish = p.skirmish;
+            gd.skirmish.mode = p.skirmish;
             let anchor = Vec2::new(p.x, p.z);
-            gd.walk = p.walk.as_ref().map(|w| {
+            gd.lane.walk = p.walk.as_ref().map(|w| {
                 let offs = w.spots.iter().map(|q| Vec2::new(q[0], q[1]) - anchor).collect();
                 crate::formation::WalkSpots::new(anchor, offs, w.file_u0, p.spacing, gd.kind)
             });
-            if gd.walk.is_some()
+            if gd.lane.walk.is_some()
                 || (gd.anchor, gd.facing, gd.files, gd.shape, gd.spacing)
                     != (anchor, p.facing, p.files, p.shape, p.spacing)
             {

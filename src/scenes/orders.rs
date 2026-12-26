@@ -41,6 +41,7 @@ type OrdersTest = (u32, Option<(u32, f32)>, Vec<(usize, Vec2)>);
 pub(super) fn test_orders_script(
     clock: Res<BattleClock>,
     units: Res<Units>,
+    terrain: Res<crate::terrain::Terrain>,
     mut groups: ResMut<Groups>,
     mut selection: ResMut<Selection>,
     mut state: Local<PerBattle<OrdersTest>>,
@@ -55,13 +56,14 @@ pub(super) fn test_orders_script(
             // Enclosure stroke around a spot inside the blue army: must
             // promote to whole regiments.
             let center = Vec2::new(-150.0, -90.0);
-            let stroke: Vec<Vec2> = (0..28)
+            let stroke: Vec<Vec3> = (0..28)
                 .map(|k| {
                     let a = k as f32 / 28.0 * std::f32::consts::TAU;
-                    center + Vec2::new(a.cos(), a.sin()) * 45.0
+                    let p = center + Vec2::new(a.cos(), a.sin()) * 45.0;
+                    Vec3::new(p.x, terrain.height_at(p.x, p.y), p.y)
                 })
                 .collect();
-            select_along_line(&stroke, &units, &groups, &mut selection);
+            select_along_line(&stroke, &terrain, &units, &groups, &mut selection);
             info!(
                 "[test] enclosure selected {} regiments ({} units)",
                 selection.regiments.iter().filter(|s| **s).count(),

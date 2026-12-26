@@ -30,7 +30,7 @@
 //! - Drum towers and the gatehouse: read from their models (town_fill.rs).
 //!   A man in one stands on the floor at his own feet, the room, a door,
 //!   a recess, a stair's tread or the roof, and the model's stone stops
-//!   his body (terrain.rs `floor_at`, `body_free_on`). The vertex grid
+//!   his body (terrain.rs `floor_at`, `body_step_on`). The vertex grid
 //!   and the readers without a man's feet see a drum at the walk's height:
 //!   its doors, room and hall clear, the rest solid; seen from above it is
 //!   still its roof with a passage at the walk's height (`Piece::top`).
@@ -1289,7 +1289,7 @@ impl FineGround {
     /// floor: his floor's distance to stone or a drop (`Floor::sdf`) between
     /// the four cells' centres around the point, a corner with no floor
     /// within a step of his own taking his cell's, as his body reads it
-    /// (terrain.rs `body_free_on`). None off the drums' floor cells.
+    /// (terrain.rs `room_on`). None off the drums' floor cells.
     pub fn room_at(&self, x: f32, z: f32, feet: f32) -> Option<f32> {
         use crate::town_fill::pick;
         let here = self.floors(x, z)?;
@@ -3044,7 +3044,7 @@ fn sill_edge(fine: &FineGround, ground: &impl Fn(Vec2) -> f32, mouth: Vec2, face
 /// are open (`GAP_OPEN`), and he stands a body clear of every other gap's
 /// place and every other cover spot. A gap with no such spot on that side
 /// takes one on the other; one with none on either has none. The spots are
-/// read every sixty-fourth of a metre. `stone` says
+/// read every sixty-fourth of a metre. `stone` tells
 /// whether the world point holds stone at the height.
 fn find_covers(fine: &FineGround, t: &DrumTower, gaps: &mut [Gap], field: &Field, stone: &impl Fn(Vec2, f32) -> bool) {
     use crate::town_fill::pick;
@@ -3110,13 +3110,6 @@ fn find_covers(fine: &FineGround, t: &DrumTower, gaps: &mut [Gap], field: &Field
     }
 }
 
-/// The narrow ways in the drums with an entrance: a floor a body stands on where
-/// two bodies do not fit abreast, no floor within a body of it (on its own
-/// floor, a step either way) being a body clear of stone (`Floor::sdf`),
-/// flagged `FL_NARROW`. On every floor of the drum a man's centre walks to,
-/// `Floor::along` is the walking distance to it from the drum's first door
-/// (`FineGround::field`), which grows up a stair from its foot to its head:
-/// how far in along the way a man there stands.
 /// The ledges on the drums' roofs that are no standing floor: a floor
 /// raised over the roof, less than a step, where the body a man stands in
 /// fits nowhere that the roof's body-wide floor joins (the field of the
@@ -3160,8 +3153,8 @@ fn mark_ledges(fine: &mut FineGround) {
     // room of every roof floor near one (`Floor::sdf`) is at most the way
     // from its cell's centre to the ledge's nearest raised sub-sample, read
     // as the floors' own distance to stone is (town_fill.rs). Read without
-    // it, the room beside a ledge grew toward it, and a man who came there
-    // could step nowhere his room did not fall.
+    // it, the room beside a ledge grows toward it, and a man who comes there
+    // can step nowhere his room does not fall.
     use crate::town_fill::{col_top, SDF_REACH, SLICE, SUB, SUB_M};
     // Per ledge cell, its sub-samples raised over the roof, its floor and
     // its roof's.
@@ -3229,6 +3222,13 @@ fn mark_ledges(fine: &mut FineGround) {
     bevy::log::info!("[terrain] drum roofs: {} cells of ledges no body stands on closed, {capped} roof floors beside them read against them, {dropped} roof places dropped", marks.len());
 }
 
+/// The narrow ways in the drums with an entrance: a floor a body stands on where
+/// two bodies do not fit abreast, no floor within a body of it (on its own
+/// floor, a step either way) being a body clear of stone (`Floor::sdf`),
+/// flagged `FL_NARROW`. On every floor of the drum a man's centre walks to,
+/// `Floor::along` is the walking distance to it from the drum's first door
+/// (`FineGround::field`), which grows up a stair from its foot to its head:
+/// how far in along the way a man there stands.
 fn mark_narrow(fine: &mut FineGround) {
     use crate::town_fill::pick;
     let body = crate::sim::soldier::ready_body();
@@ -3836,9 +3836,6 @@ mod tests {
                         (-n..=n).flat_map(|k| (-n..=n).map(move |i| ((i as f32 * FINE).clamp(-e, e), (k as f32 * FINE).clamp(-e, e)))).collect();
                     if reach.iter().any(|&(dx, dz)| on_floors(q + Vec2::new(dx, dz))) {
                         continue;
-                    }
-                    for (dx, dz) in [(1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0), (0.6, 0.8)] {
-                        assert_eq!(t.body_free_on(q.x, q.y, fe, r, dx, dz), t.body_free(q.x, q.y, r, dx, dz), "{map:?} at {q}: body free");
                     }
                     assert_eq!(t.body_touch_on(q, r, fe), t.body_touch(q, r), "{map:?} at {q}: body touch");
                     // The shift off blocked ground, where it ends with the

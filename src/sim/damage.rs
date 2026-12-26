@@ -113,16 +113,10 @@ pub fn twitch_of(flash: u8) -> (u8, f32) {
         (flash >> 4, f32::from(flash & 15) / f32::from(TWITCH_TICKS))
     }
 }
-/// Charge impact. A charge-flagged hit shoves its victim along
-/// the blow: displacement = KNOCKBACK * m_a/(m_a+m_v), applied straight
-/// to position (next tick's separation resolves the pile — same pipe as
-/// all overlap). Heavy into light ~0.55 m: the line visibly DENTS.
+/// Charge impact. A charge-flagged hit shoves its victim along the blow:
+/// he comes to rest KNOCKBACK * m_a/(m_a+m_v) metres on, from a shove on
+/// his speed (`apply`). Heavy into light ~0.55 m: the line visibly DENTS.
 const CHARGE_KNOCKBACK: f32 = 0.9;
-/// The farthest the apply pass moves a man after the job wrote his
-/// position (the charge shove above, at most): the job's list of men
-/// near the map edge (sim/mod.rs) reaches this much further in, so the
-/// death sweep's candidates hold every man the shove could carry out.
-pub const KNOCKBACK_MARGIN: f32 = CHARGE_KNOCKBACK;
 /// Braced walls barely budge (0.25x knockback) and never stagger.
 const WALL_KNOCKBACK_RESIST: f32 = 0.25;
 /// Stagger: a charge-flagged hit cancels the victim's swing and locks
@@ -322,13 +316,22 @@ pub const CHAIN_DEPTHS: usize = 5;
 
 impl Default for DirTestStats {
     fn default() -> Self {
+        Self::for_scenario(crate::game_state::Scenario::from_env())
+    }
+}
+
+impl DirTestStats {
+    /// Empty stats for a battle of `scenario`: only the direction test and
+    /// the arena count their blows.
+    pub fn for_scenario(scenario: crate::game_state::Scenario) -> Self {
+        use crate::game_state::Scenario;
         Self {
             kills: [[0; 3]; 2],
             hits: [[0; 3]; 2],
             dmg: [[0.0; 3]; 2],
             outcomes: [[0; NUM_OUTCOMES]; 2],
             chain: [0; CHAIN_DEPTHS],
-            enabled: std::env::var("FL_TEST_DIR").is_ok() || std::env::var("FL_ARENA").is_ok(),
+            enabled: matches!(scenario, Scenario::Dir | Scenario::Arena),
         }
     }
 }
@@ -345,8 +348,6 @@ pub struct ApplyContext<'a> {
     pub wall: &'a [u8],
     /// Regiments too tired for a charge bonus.
     pub fat_nocharge: &'a [bool],
-    pub bounds_min: Vec2,
-    pub bounds_max: Vec2,
     pub combat_scale: f32,
     pub tick_seed: u32,
     pub terrain: &'a Terrain,
@@ -522,6 +523,18 @@ impl Apply<'_, '_> {
             return;
         }
         let (pos_prev, yaw) = (self.pos_prev, self.yaw);
+        // On a map with cliffs two men close in plan may stand a storey
+        // apart, one on the wall's walk and one at its foot: no warning
+        // and no blow passes between them.
+        if self.ctx.terrain.kind.has_blocked_ground()
+            && crate::sim::soldier::levels_apart(
+                pos_prev[v].y - pos_prev[a].y,
+                crate::unit_types::half_height(self.kind[v] as usize),
+                crate::unit_types::half_height(self.kind[a] as usize),
+            )
+        {
+            return;
+        }
         let fwd = Vec2::new(yaw[v].sin(), yaw[v].cos());
         let dir = (pos_prev[a].xz() - pos_prev[v].xz()).normalize_or_zero();
         let along = fwd.dot(dir);
@@ -814,11 +827,10 @@ impl Apply<'_, '_> {
         v_defending: bool,
     ) -> (f32, bool) {
         let Apply {
-            pos, vel, imposed, team, kind, group, hp, swing, swing_t, flash, death_t, groups, ctx, cstats, sounds, ..
+            vel, imposed, team, kind, group, hp, swing, swing_t, flash, death_t, groups, ctx, cstats, sounds, ..
         } = self;
         let (v, a, dir, front) = (blow.v, blow.a, blow.dir, blow.front);
-        let (bounds_min, bounds_max, combat_scale, terrain) =
-            (ctx.bounds_min, ctx.bounds_max, ctx.combat_scale, ctx.terrain);
+        let combat_scale = ctx.combat_scale;
         let pa = &TYPES[kind[a] as usize];
         let pv = &TYPES[kind[v] as usize];
         let dmg = BASE_DMG[pa.weapon as usize] * ev.jit * combat_scale;
@@ -853,34 +865,18 @@ impl Apply<'_, '_> {
                 let m_a = pa.mass;
                 let m_v = pv.mass;
                 let resist = if braced { WALL_KNOCKBACK_RESIST } else { 1.0 };
-                if crate::sim::soldier::friction_contact() {
-                    // Under the friction contact the blow is a shove on
-                    // his speed, and into what the contacts put into
-                    // it, so his feet and legs take it back over about
-                    // a third of a second, like any push, and the men
-                    // behind him catch him (sim/soldier/steer.rs
-                    // `held_total`, `shove_speed`). A shove on his
-                    // position in one tick would throw a reeling man
-                    // again at a second blow.
-                    let d = CHARGE_KNOCKBACK * (m_a / (m_a + m_v)) * resist;
-                    let push = -dir * crate::sim::soldier::shove_speed(d, ctx.dt);
-                    vel[v] += Vec3::new(push.x, 0.0, push.y);
-                    imposed[v] = (imposed[v] + push)
-                        .clamp_length_max(crate::sim::soldier::STEP_PACE);
-                } else {
-                    let shove = -dir * CHARGE_KNOCKBACK * (m_a / (m_a + m_v)) * resist;
-                    let mut nx = (pos[v].x + shove.x).clamp(bounds_min.x, bounds_max.x);
-                    let mut nz = (pos[v].z + shove.y).clamp(bounds_min.y, bounds_max.y);
-                    // Charges can't knock a man into the river or
-                    // through a terrace riser: the shove just dies.
-                    let hh = crate::unit_types::half_height(kind[v] as usize);
-                    let feet = pos[v].y - hh;
-                    if !terrain.body_free_on(nx, nz, feet, terrain.body_radius(), shove.x, shove.y) {
-                        nx = pos[v].x;
-                        nz = pos[v].z;
-                    }
-                    pos[v] = Vec3::new(nx, terrain.floor_at(nx, nz, feet) + hh, nz);
-                }
+                // The blow is a shove on his speed, and into what the
+                // contacts put into it, so his feet and legs take it back
+                // over about a third of a second, like any push, and the
+                // men behind him catch him (sim/soldier/steer.rs
+                // `held_total`, `shove_speed`). A shove on his position in
+                // one tick would throw a reeling man again at a second
+                // blow.
+                let d = CHARGE_KNOCKBACK * (m_a / (m_a + m_v)) * resist;
+                let push = -dir * crate::sim::soldier::shove_speed(d, ctx.dt);
+                vel[v] += Vec3::new(push.x, 0.0, push.y);
+                imposed[v] = (imposed[v] + push)
+                    .clamp_length_max(crate::sim::soldier::STEP_PACE);
             }
             // An impaled runner is STOPPED, not thrown — his
             // momentum went into the point; the stagger is the
@@ -907,5 +903,66 @@ impl Apply<'_, '_> {
             }
         }
         (dmg, died)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::terrain::{build_terrain, MapKind};
+    use crate::town_layout::{WALK, WALL_Z};
+    use crate::unit_types::KIND_LIGHT;
+
+    /// A soldier at the foot of the wall facing an enemy half a metre in
+    /// front of him in plan, `up` metres above him, both ready; the
+    /// enemy's warning of a swing and then his blow are applied. Returns
+    /// the soldier's swing state after the warning, and after the blow his
+    /// health against a full one and his flash.
+    fn struck(up: f32) -> (u8, f32, f32, u8) {
+        let terrain = build_terrain(MapKind::WallDebug);
+        let foot = Vec2::new(0.0, WALL_Z - 6.0);
+        let mut units = Units::default();
+        crate::units::push_unit(&mut units, &terrain, 0, 0, KIND_LIGHT, 0, foot.x, foot.y, foot);
+        crate::units::push_unit(&mut units, &terrain, 1, 1, KIND_LIGHT, 1, foot.x, foot.y + 0.5, foot);
+        for k in 0..2 {
+            units.swing[k] = crate::units::SWING_READY;
+            units.swing_t[k] = 0;
+            units.yaw[k] = 0.0;
+        }
+        let above = units.pos[0] + Vec3::new(0.0, up, 0.5);
+        units.pos[1] = above;
+        units.pos_prev[1] = above;
+        let mut groups = Groups {
+            list: vec![crate::orders::GroupData::new(0, KIND_LIGHT, foot, 1), crate::orders::GroupData::new(1, KIND_LIGHT, foot, 1)],
+        };
+        let ctx = ApplyContext {
+            wall: &[0, 0],
+            fat_nocharge: &[false, false],
+            combat_scale: 1.0,
+            tick_seed: 1,
+            terrain: &terrain,
+            dt: 1.0 / 30.0,
+        };
+        let (mut cstats, mut dir_stats) = (crate::combat::CombatStats::default(), DirTestStats::default());
+        let event = |warn: u8| DamageEvent { victim: 0, attacker: 1, jit: 1.0, charge: false, impale: false, warn, chain: 0 };
+        apply_damage(&mut [vec![event(8)]], &mut units, &mut groups, &ctx, &mut cstats, &mut dir_stats, None);
+        let answer = units.swing[0] & crate::units::SWING_STATE_MASK;
+        units.swing[0] = crate::units::SWING_READY;
+        let full = units.hp[0];
+        apply_damage(&mut [vec![event(0)]], &mut units, &mut groups, &ctx, &mut cstats, &mut dir_stats, None);
+        (answer, units.hp[0], full, units.flash[0])
+    }
+
+    /// An enemy on the ground in front of a soldier warns him and strikes
+    /// him: he raises his guard, and the blow hurts him or is turned. The
+    /// same enemy on the wall's walk above him does neither.
+    #[test]
+    fn no_warning_and_no_blow_passes_between_levels() {
+        let (answer, hp, full, flash) = struck(0.0);
+        assert_eq!(answer, crate::units::SWING_DEFEND, "he answers the man in front of him");
+        assert!(hp < full || flash != 0, "the blow reaches him");
+        let (answer, hp, full, flash) = struck(WALK);
+        assert_eq!(answer, crate::units::SWING_READY, "he answers the man above him");
+        assert_eq!((hp, flash), (full, 0), "the blow from above reaches him");
     }
 }

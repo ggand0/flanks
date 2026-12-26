@@ -42,22 +42,6 @@ pub enum Scenario {
     Scene,
 }
 
-/// The env var of every scripted scenario, as the scripts launch them.
-const SCENARIO_ENVS: [&str; 13] = [
-    "FL_DEMO",
-    "FL_TEST_SURROUND",
-    "FL_TEST_ROUT",
-    "FL_TEST_DIR",
-    "FL_ARENA",
-    "FL_TEST_CHARGE",
-    "FL_TEST_PILE",
-    "FL_TEST_JOIN",
-    "FL_TEST_ROUTPASS",
-    "FL_TEST_PUSH",
-    "FL_TEST_ARCHERY",
-    "FL_TEST_RETARGET",
-    "FL_SCENE",
-];
 
 impl Scenario {
     const ALL: &[Scenario] = &[
@@ -100,8 +84,7 @@ impl Scenario {
         }
     }
 
-    /// The env var this scenario sets: its test logging and the systems
-    /// that stand down for scripts key off it. The pile-on variants share
+    /// The env var that launches this scenario. The pile-on variants share
     /// FL_TEST_PILE and differ in their `PileSetup`.
     fn env_key(self) -> Option<&'static str> {
         match self {
@@ -161,6 +144,10 @@ pub struct BattleConfig {
     /// kind (KIND_* indexed), summing to at most `n_slots()`.
     pub player_regs: [usize; crate::unit_types::NUM_KINDS],
     pub enemy: EnemyComp,
+    /// The launch asked for a test battery (`FL_TEST_FRONT`,
+    /// `FL_TEST_ORDERS`, `FL_TEST_FORM` or `FL_TEST_PATH`), which scripts
+    /// every battle of the session. Read once, when the config is made.
+    pub battery_scripts: bool,
 }
 
 impl BattleConfig {
@@ -168,6 +155,13 @@ impl BattleConfig {
     /// size buys at the current regiment size.
     pub fn n_slots(&self) -> usize {
         (self.units_per_team / self.reg_size).max(1)
+    }
+
+    /// Any scripted scenario or test battery owns the battle: automatic
+    /// order sources (ai.rs) stand down. The Demo's script orders only the
+    /// player's side, so the AI plays the enemy there.
+    pub fn scripts_active(&self) -> bool {
+        !matches!(self.scenario, Scenario::Normal | Scenario::Demo) || self.battery_scripts
     }
 }
 
@@ -185,6 +179,9 @@ impl Default for BattleConfig {
             engage_near: engage_near_env(),
             map: MapKind::from_env(),
             scenario: Scenario::from_env(),
+            battery_scripts: ["FL_TEST_FRONT", "FL_TEST_ORDERS", "FL_TEST_FORM", "FL_TEST_PATH"]
+                .iter()
+                .any(|key| std::env::var(key).is_ok()),
         };
         if let Some(setup) = crate::battle_setup::for_battle(config.scenario) {
             setup.apply_config(&mut config);
@@ -222,23 +219,13 @@ pub enum GameState {
 #[derive(Resource, Default)]
 pub struct Deployment {
     pub active: bool,
+    /// The battle's setup deploys out to the map's sides (the demo
+    /// battle), so a line can close the corridors past its ends.
+    pub open_sides: bool,
 }
 
 pub fn deploying(d: Res<Deployment>) -> bool {
     d.active
-}
-
-/// Any scripted scenario or test battery owns the battle: automatic
-/// order sources (ai.rs) stand down. The Demo's script orders only the
-/// player's side, so the AI still plays the enemy there. Deliberately NOT
-/// cached: menu scenario buttons change the env between battles
-/// (sync_scenario_env).
-pub fn scripts_active() -> bool {
-    !matches!(Scenario::from_env(), Scenario::Normal | Scenario::Demo)
-        || std::env::var("FL_TEST_FRONT").is_ok()
-        || std::env::var("FL_TEST_ORDERS").is_ok()
-        || std::env::var("FL_TEST_FORM").is_ok()
-        || std::env::var("FL_TEST_PATH").is_ok()
 }
 
 #[derive(SystemSet, Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -482,6 +469,7 @@ impl Plugin for GameShellPlugin {
             .add_systems(OnEnter(GameState::Menu), spawn_menu)
             .add_systems(OnEnter(GameState::Battle), spawn_deploy_ui.after(setup_battle))
             .add_systems(OnEnter(GameState::Results), spawn_results)
+            .add_systems(OnExit(GameState::Battle), unpause_after_battle)
             .add_systems(
                 Update,
                 (
@@ -507,7 +495,11 @@ impl Plugin for GameShellPlugin {
                             .and_then(not(time_paused))
                             .and_then(crate::settings::settings_closed),
                     ),
-                    transition_to_results.run_if(in_state(GameState::Battle)),
+                    // Before the pause menu's buttons: a Quit to Menu press
+                    // lifts the pause, and the count must not then reach
+                    // three seconds in the same frame and send the game to
+                    // the results.
+                    transition_to_results.before(pause_buttons).run_if(in_state(GameState::Battle)),
                     results_buttons.run_if(in_state(GameState::Results)),
                     button_hover_style,
                 ),
@@ -770,8 +762,8 @@ fn spawn_option_text(button: &mut ChildSpawnerCommands, value: &str) {
 /// Units screen; scripted scenarios and FL_DEPLOY=0 skip deployment and
 /// the picker both and drop straight into the fight. An `FL_SETUP` file
 /// brings its own armies, so it skips the picker and keeps deployment.
-fn start_target(plan: &LaunchPlan) -> GameState {
-    if scripts_active()
+fn start_target(config: &BattleConfig, plan: &LaunchPlan) -> GameState {
+    if config.scripts_active()
         || !plan.deployment
         || crate::battle_setup::for_battle(Scenario::Normal).is_some()
     {
@@ -781,22 +773,19 @@ fn start_target(plan: &LaunchPlan) -> GameState {
     }
 }
 
-/// Start a normal battle from the menu. A previous debug-scenario
-/// battle leaves its env var set until setup_battle syncs, so clear
-/// the scenario envs now: the picker decision must see the chosen
-/// scenario, not the stale one. Launch-only battery envs
-/// (FL_TEST_FRONT and kin) are not scenario envs and still skip the
+/// Start a normal battle from the menu. The scenario is set first, so
+/// the picker decision sees the chosen one and not the last battle's.
+/// A launch with a test battery (FL_TEST_FRONT and kin) skips the
 /// picker on purpose.
 fn start_normal_battle(config: &mut BattleConfig, plan: &LaunchPlan, next: &mut NextState<GameState>) {
     config.scenario = Scenario::Normal;
-    sync_scenario_env(Scenario::Normal);
-    next.set(start_target(plan));
+    next.set(start_target(config, plan));
 }
 
 /// The launch's own start, looked at on the menu's first frame only: a
 /// scripted scenario or the Demo starts at once, and with
 /// `LaunchPlan::autostart` a normal battle starts without a key press. A
-/// test battle from the menu leaves its scenario's env var set, and a
+/// test battle from the menu leaves its scenario in the config, and a
 /// later visit to the menu must not start it again.
 ///
 /// With autostart, `FL_AUTOSTART_MAP=<name>` picks the battle's map as the
@@ -814,7 +803,7 @@ fn launch_start(
         return;
     }
     *done = true;
-    if scripts_active() || Scenario::from_env() == Scenario::Demo {
+    if config.scripts_active() || config.scenario == Scenario::Demo {
         next.set(GameState::Battle);
     } else if plan.autostart {
         if let Some(map) = std::env::var("FL_AUTOSTART_MAP").ok().and_then(|n| MapKind::named(&n))
@@ -1037,28 +1026,16 @@ fn debug_scenario_buttons(
     }
 }
 
-fn sync_scenario_env(scenario: Scenario) {
-    for key in SCENARIO_ENVS {
-        unsafe {
-            if scenario.env_key() == Some(key) {
-                std::env::set_var(key, "1");
-            } else {
-                std::env::remove_var(key);
-            }
-        }
-    }
-}
-
 // ── Battle lifecycle ──
 
 #[allow(clippy::too_many_arguments)]
 pub fn setup_battle(
     plan: Res<LaunchPlan>,
     mut units: ResMut<Units>,
-    terrain: Res<Terrain>,
+    mut terrain: ResMut<Terrain>,
     mut groups: ResMut<Groups>,
     mut stats: ResMut<CombatStats>,
-    mut selection: ResMut<Selection>,
+    (mut selection, mut control_groups): (ResMut<Selection>, Option<ResMut<crate::selection::ControlGroups>>),
     mut outcome: ResMut<BattleOutcome>,
     mut corpses: Option<ResMut<Corpses>>,
     mut dir_stats: ResMut<DirTestStats>,
@@ -1066,7 +1043,7 @@ pub fn setup_battle(
     mut deploy: ResMut<Deployment>,
     mut script: ResMut<crate::battle_setup::SetupScript>,
     config: Res<BattleConfig>,
-    mut routes: ResMut<crate::sim::route::Routes>,
+    (mut routes, mut pipeline): (ResMut<crate::sim::route::Routes>, ResMut<crate::sim::TickPipeline>),
     (mut arrows, mut arrow_spawns, mut stuck): (
         ResMut<crate::arrows::Arrows>,
         ResMut<crate::arrows::ArrowSpawns>,
@@ -1076,21 +1053,30 @@ pub fn setup_battle(
 ) {
     clock.tick = 0;
     clock.battle = clock.battle.wrapping_add(1);
-    // A new world: any sim tick job still computing on the old one is
-    // recognized as stale by the generation and dropped.
+    // A new world. The sim tick job computing on the old one is waited
+    // for and dropped first, and the tick count starts again.
+    pipeline.reset_for_battle();
     let generation = units.generation.wrapping_add(1);
     *units = Units::default();
     units.generation = generation;
+    routes.reset_for_battle(generation);
     *stats = CombatStats::default();
-    *dir_stats = DirTestStats::default();
+    *dir_stats = DirTestStats::for_scenario(config.scenario);
     *selection = Selection::default();
+    // The number keys' groups are of the last battle's regiments.
+    if let Some(control_groups) = control_groups.as_mut() {
+        control_groups.0.clear();
+    }
     outcome.0 = None;
     if let Some(corpses) = corpses.as_mut() {
         corpses.clear();
     }
     crate::arrows::reset(&mut arrows, &mut arrow_spawns, &mut stuck);
     virt_time.unpause();
-    sync_scenario_env(config.scenario);
+    // The last battle's craters go: the same map as it was built.
+    if terrain.is_deformed() {
+        *terrain = terrain.rebuilt();
+    }
     // The walkability grid first: the layout keeps regiments off blocked
     // ground, and the first tick then finds the grid built.
     if crate::sim::route::enabled() {
@@ -1106,15 +1092,16 @@ pub fn setup_battle(
     }
     // The towers' garrisons, after the armies and their set-up, which list
     // the field units only.
-    if crate::garrison::in_battle(config.scenario) {
+    if crate::garrison::in_battle(&config) {
         crate::garrison::spawn(&mut units, &terrain, &mut groups);
     }
     // Scripted scenarios and test batteries start fighting immediately;
     // a normal battle and the Demo open in deployment unless the launch
     // skips it (FL_DEPLOY=0, the headless shell).
     deploy.active = matches!(config.scenario, Scenario::Normal | Scenario::Demo)
-        && !scripts_active()
+        && !config.scripts_active()
         && plan.deployment;
+    deploy.open_sides = crate::battle_setup::for_battle(config.scenario).is_some_and(|s| s.open_sides);
     if deploy.active {
         info!("deployment phase: place your regiments, then begin the battle");
     }
@@ -1224,15 +1211,23 @@ fn begin_battle(
     info!("deployment done: battle begins at t={:.1}s", time.elapsed_secs());
 }
 
+/// The results screen, three seconds after the battle is decided. The
+/// seconds are real ones, but a paused game does not count them: the
+/// pause menu stays up until the player leaves it.
 fn transition_to_results(
     outcome: Res<BattleOutcome>,
     time: Res<Time<Real>>,
+    virt_time: Res<Time<Virtual>>,
+    clock: Res<BattleClock>,
     mut next: ResMut<NextState<GameState>>,
-    mut delay: Local<Option<f32>>,
+    mut delay: Local<PerBattle<Option<f32>>>,
 ) {
+    let delay = delay.of(&clock);
     if outcome.0.is_some() {
         let elapsed = delay.get_or_insert(0.0);
-        *elapsed += time.delta_secs();
+        if !virt_time.is_paused() {
+            *elapsed += time.delta_secs();
+        }
         if *elapsed >= 3.0 {
             *delay = None;
             next.set(GameState::Results);
@@ -1240,6 +1235,11 @@ fn transition_to_results(
     } else {
         *delay = None;
     }
+}
+
+/// No battle leaves the game paused behind it, whichever way it ends.
+fn unpause_after_battle(mut virt_time: ResMut<Time<Virtual>>) {
+    virt_time.unpause();
 }
 
 // ── Pause ──
@@ -1271,6 +1271,7 @@ fn spawn_pause_overlay(commands: &mut Commands) {
             BackgroundColor(Color::srgba(0.02, 0.03, 0.05, 0.75)),
             GlobalZIndex(20),
             PauseRoot,
+            DespawnOnExit(GameState::Battle),
         ))
         .with_children(|p| {
             p.spawn((
@@ -1499,6 +1500,262 @@ mod tests {
             set_army_size(&mut config, per_team);
             assert_eq!(config.reg_size, reg_size, "{per_team} a side");
         }
+    }
+
+    /// A game paused while the three seconds to the results run stays in
+    /// the battle with its pause menu. Unpaused, it goes to the results,
+    /// and leaving the battle takes the pause menu and the pause with it.
+    #[test]
+    fn a_paused_battle_waits_with_the_results() {
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, bevy::state::app::StatesPlugin))
+            .insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(std::time::Duration::from_millis(500)))
+            .insert_resource(BattleOutcome(Some(0)))
+            .insert_resource(BattleClock::default())
+            .init_state::<GameState>()
+            .add_systems(Update, transition_to_results.run_if(in_state(GameState::Battle)))
+            .add_systems(OnExit(GameState::Battle), unpause_after_battle);
+        let state = |app: &App| *app.world().resource::<State<GameState>>().get();
+        let pause_roots = |app: &mut App| app.world_mut().query::<&PauseRoot>().iter(app.world()).count();
+        let pause = |app: &mut App| {
+            app.world_mut().resource_mut::<Time<Virtual>>().pause();
+            spawn_pause_overlay(&mut app.world_mut().commands());
+            app.world_mut().flush();
+        };
+        app.world_mut().resource_mut::<NextState<GameState>>().set(GameState::Battle);
+        app.update();
+        assert_eq!(state(&app), GameState::Battle);
+
+        pause(&mut app);
+        for _ in 0..12 {
+            app.update();
+        }
+        assert_eq!(state(&app), GameState::Battle, "six paused seconds");
+        assert_eq!(pause_roots(&mut app), 1);
+
+        // Unpaused with the menu left up, as the transition would find it
+        // if anything else lifted the pause.
+        app.world_mut().resource_mut::<Time<Virtual>>().unpause();
+        for _ in 0..5 {
+            app.update();
+        }
+        assert_eq!(state(&app), GameState::Battle, "under three seconds unpaused");
+        for _ in 0..4 {
+            app.update();
+        }
+        assert_eq!(state(&app), GameState::Results);
+        assert_eq!(pause_roots(&mut app), 0, "the pause menu goes with the battle");
+        assert!(!app.world().resource::<Time<Virtual>>().is_paused());
+
+        // A battle left while paused, by any road, leaves no pause behind.
+        app.world_mut().resource_mut::<NextState<GameState>>().set(GameState::Battle);
+        app.update();
+        pause(&mut app);
+        app.world_mut().resource_mut::<NextState<GameState>>().set(GameState::Menu);
+        app.update();
+        assert_eq!(state(&app), GameState::Menu);
+        assert_eq!(pause_roots(&mut app), 0);
+        assert!(!app.world().resource::<Time<Virtual>>().is_paused());
+    }
+
+    /// Each enemy regiment 14 m before the player's regiment of the same
+    /// place in its army, and every regiment ordered to attack the one it
+    /// faces: the battle is a melee from its first seconds.
+    fn close_in(mut units: ResMut<Units>, mut groups: ResMut<Groups>, terrain: Res<Terrain>) {
+        let of_team = |team: u8| -> Vec<usize> {
+            (0..groups.list.len()).filter(|&g| groups.list[g].team == team).collect()
+        };
+        for (p, e) in of_team(0).into_iter().zip(of_team(1)) {
+            let (ours, theirs) = (groups.list[p].anchor, groups.list[e].anchor);
+            let gd = &mut groups.list[e];
+            gd.anchor = ours + (theirs - ours).normalize() * 14.0;
+            gd.order = Some(crate::orders::Order::Attack(p as u32));
+            crate::formation::snap_to_slots(&mut units, &terrain, e as u32, gd);
+            groups.list[p].order = Some(crate::orders::Order::Attack(e as u32));
+        }
+    }
+
+    /// The sim as the headless run loads it, one tick per update, with a
+    /// small battle of foot regiments that shoot nothing and start in
+    /// reach of each other (`close_in`).
+    fn small_battle_app() -> App {
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, bevy::state::app::StatesPlugin))
+            .insert_resource(LaunchPlan { autostart: false, deployment: false })
+            .add_plugins(crate::shells::SimPlugins)
+            .insert_resource(crate::shells::fixed_time())
+            .insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(crate::shells::fixed_time().timestep()))
+            .add_systems(OnEnter(GameState::Battle), close_in.after(setup_battle));
+        let mut config = app.world_mut().resource_mut::<BattleConfig>();
+        config.units_per_team = 400;
+        config.reg_size = 100;
+        config.ai_enabled = true;
+        config.scenario = Scenario::Normal;
+        config.player_regs = [2, 2, 0, 0];
+        config.enemy = EnemyComp::Manual([2, 2, 0, 0]);
+        // The start-up systems first: they build the map the battle is set
+        // up on.
+        app.update();
+        app
+    }
+
+    /// Start a battle on `map`; its first tick runs in the same update.
+    fn start_battle(app: &mut App, map: MapKind) {
+        // The map as the menu's Map row picks it, built before the battle.
+        app.world_mut().resource_mut::<BattleConfig>().map = map;
+        app.world_mut().write_message(MapChanged(map));
+        app.update();
+        assert!(app.world().resource::<Terrain>().kind == map);
+        app.world_mut().resource_mut::<NextState<GameState>>().set(GameState::Battle);
+        app.update();
+    }
+
+    /// Run the battle to its `ticks`th tick. `losses` adds that many
+    /// deaths to every regiment's tally on each of the first 30 ticks, as
+    /// the damage pass counts them.
+    fn run_to(app: &mut App, ticks: u32, losses: u32) {
+        for _ in 0..ticks + 20 {
+            let tick = app.world().resource::<BattleClock>().tick;
+            if tick == ticks {
+                return;
+            }
+            if losses > 0 && tick < 30 {
+                for g in app.world_mut().resource_mut::<Groups>().list.iter_mut() {
+                    g.recent_deaths += losses;
+                }
+            }
+            app.update();
+        }
+        panic!("the battle did not reach tick {ticks}");
+    }
+
+    /// The nearest point along one of eight directions from `from` that
+    /// lies 30 m past blocked ground: a straight walk there is barred.
+    fn behind_blocked_ground(terrain: &Terrain, from: Vec2) -> Vec2 {
+        let (lo, hi) = (terrain.min() + Vec2::splat(40.0), terrain.max() - Vec2::splat(40.0));
+        let mut best: Option<(f32, Vec2)> = None;
+        for dir in (0..8).map(|k| Vec2::from_angle(k as f32 * std::f32::consts::FRAC_PI_4)) {
+            let mut barred = false;
+            let mut clear = 0.0;
+            for step in 1..300 {
+                let d = step as f32 * 4.0;
+                let p = from + dir * d;
+                if p.cmplt(lo).any() || p.cmpgt(hi).any() {
+                    break;
+                }
+                if terrain.blocked_at(p.x, p.y) {
+                    barred = true;
+                    clear = 0.0;
+                } else if barred {
+                    clear += 4.0;
+                    if clear >= 30.0 {
+                        if best.is_none_or(|(b, _)| d < b) {
+                            best = Some((d, p));
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        best.expect("the map has blocked ground").1
+    }
+
+    /// How many men have died or are dying.
+    fn losses(app: &App) -> usize {
+        let world = app.world();
+        let units = world.resource::<Units>();
+        let spawned: usize = world.resource::<Groups>().list.iter().map(|g| g.initial_count).sum();
+        spawned - units.pos.len() + units.death_t.iter().filter(|&&t| t > 0).count()
+    }
+
+    /// The state hash, every regiment's morale and the ground's heights.
+    fn battle_state(app: &App) -> (u64, Vec<u32>, Vec<u32>) {
+        let world = app.world();
+        (
+            crate::sim::state_hash_value(world.resource::<Units>()),
+            world.resource::<Groups>().list.iter().map(|g| g.morale.to_bits()).collect(),
+            world.resource::<Terrain>().heights().iter().map(|h| h.to_bits()).collect(),
+        )
+    }
+
+    /// A second battle of one session plays as the first battle of a new
+    /// session does: nothing of the first one's losses, craters, tick
+    /// counts, routes or map reaches it. The first battle is on the 2048 m
+    /// town map and is left on an odd tick with the player's regiments on
+    /// routes round the houses; the second is a melee on the smaller field
+    /// of blocks.
+    #[test]
+    fn a_second_battle_plays_as_a_first() {
+        const TICKS: u32 = 240;
+        let mut fresh = small_battle_app();
+        start_battle(&mut fresh, MapKind::Obstacles);
+        run_to(&mut fresh, TICKS, 0);
+        let want = battle_state(&fresh);
+        assert!(app_men(&fresh) > 0, "the battle has men");
+        assert!(losses(&fresh) > 0, "the battle is a melee");
+
+        let mut app = small_battle_app();
+        app.insert_resource(crate::selection::ControlGroups(vec![vec![true, false]]));
+        start_battle(&mut app, MapKind::Town);
+        run_to(&mut app, 30, 20);
+        // The player's regiments are sent to the far side of the town, so
+        // the battle is left with routes of several waypoints.
+        let terrain = app.world().resource::<Terrain>().clone();
+        for g in app.world_mut().resource_mut::<Groups>().list.iter_mut().filter(|g| g.team == 0) {
+            g.order = Some(crate::orders::Order::Move(behind_blocked_ground(&terrain, g.centroid)));
+        }
+        // Not a multiple of the eight ticks between two looks of a
+        // regiment, nor of the audit's sixty.
+        run_to(&mut app, 157, 0);
+        {
+            let routes = app.world().resource::<crate::sim::route::Routes>();
+            let n = app.world().resource::<Groups>().list.len();
+            assert!(
+                (0..n).any(|g| routes.route_of(g).is_some_and(|(points, k)| k + 1 < points.len())),
+                "the first battle is left with a regiment on a route of several waypoints"
+            );
+        }
+        assert!(app.world().resource::<crate::selection::ControlGroups>().0.is_empty(), "control groups cleared on battle setup");
+        app.world_mut().resource_mut::<crate::selection::ControlGroups>().0.push(vec![true]);
+        {
+            let mut terrain = app.world_mut().resource_mut::<Terrain>();
+            let mid = (terrain.min() + terrain.max()) * 0.5;
+            terrain.carve_crater(mid, 8.0, 3.0);
+        }
+        app.update();
+        let first = battle_state(&app);
+        assert_ne!(first.1, want.1, "the first battle's losses moved its morale");
+        assert_ne!(first.2, want.2, "the first battle carved the ground");
+        app.world_mut().resource_mut::<NextState<GameState>>().set(GameState::Results);
+        app.update();
+        start_battle(&mut app, MapKind::Obstacles);
+        run_to(&mut app, TICKS, 0);
+        let second = battle_state(&app);
+        assert_eq!(second.0, want.0, "state hash");
+        assert_eq!(second.1, want.1, "regiment morale");
+        assert!(second.2 == want.2, "the ground's heights");
+        assert!(app.world().resource::<crate::selection::ControlGroups>().0.is_empty(), "control groups cleared for second battle");
+    }
+
+    #[test]
+    fn ai_follows_scenario_and_menu_toggle_across_battles() {
+        let mut config = BattleConfig {
+            ai_enabled: true,
+            scenario: Scenario::Arena,
+            battery_scripts: false,
+            ..default()
+        };
+        assert!(!crate::ai::ai_enabled(&config), "arena holds the enemy AI");
+        config.scenario = Scenario::Normal;
+        assert!(crate::ai::ai_enabled(&config), "a normal battle after the arena turns the AI back on");
+        config.scenario = Scenario::Demo;
+        assert!(crate::ai::ai_enabled(&config), "the demo keeps the enemy AI");
+        config.ai_enabled = false;
+        assert!(!crate::ai::ai_enabled(&config), "the menu AI toggle turns it off");
+    }
+
+    fn app_men(app: &App) -> usize {
+        app.world().resource::<Units>().pos.len()
     }
 
     #[test]

@@ -367,7 +367,7 @@ pub fn apply_camera_transform(
     eye.y += cam.lift;
     *transform = Transform::from_translation(eye).looking_at(cam.focus, Vec3::Y);
     // FL_CAM_EYE=x,y,z with FL_CAM_AT=x,y,z: the eye at that world point
-    // looking at the other, for stills inside a tower or under a roof,
+    // looking at the other, for images inside a tower or under a roof,
     // where the orbit's eye is kept over the stone.
     if let Some((eye, at)) = free_pose() {
         *transform = Transform::from_translation(eye).looking_at(at, Vec3::Y);

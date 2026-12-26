@@ -622,7 +622,7 @@ mod tests {
                     };
                     let Some(w) = want(c) else { continue };
                     // Away from an edge: the cell and its eight neighbours
-                    // have the same top by hand and, but under a house's
+                    // have the same top by hand and, except under a house's
                     // pitched roof, by the model, and the
                     // cell is half a metre inside the bounds.
                     let even = around.iter().all(|&(dx, dz)| {

@@ -83,12 +83,13 @@ type RetargetTest = Option<(u32, Vec<(usize, usize, usize)>)>;
 /// regiment's distance to both. It runs on the sim tick and times itself
 /// by the battle clock, so two runs of one binary retarget on the same tick.
 pub(super) fn test_retarget_script(
+    config: Res<crate::game_state::BattleConfig>,
     units: Res<Units>,
     clock: Res<BattleClock>,
     mut groups: ResMut<Groups>,
     mut state: Local<PerBattle<RetargetTest>>,
 ) {
-    let scenario = std::env::var("FL_TEST_RETARGET").is_ok();
+    let scenario = config.scenario == crate::game_state::Scenario::Retarget;
     let at_s = std::env::var("FL_RETARGET_AT").ok().and_then(|v| v.parse::<f32>().ok());
     let Some(at) = at_s.or(scenario.then_some(20.0)) else {
         return;
