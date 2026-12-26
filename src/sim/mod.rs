@@ -509,6 +509,7 @@ fn integrate_chunks(job: &mut TickJob, terrain: &Terrain) {
     let bounds_max = job.bounds_max;
     let faces_spearwall = job.faces_spearwall;
     let engage_near = job.engage_near;
+    let blind_search = job.blind_search;
     let TickJob {
         pos_in, speed, team, kind, group, home, vel_in, yaw_in, yaw_prev_in, target_in, swing_in, swing_t_in,
         flash_in, death_t_in, ammo_in, out_form_in, sight_in, chain_in, way_in, pose_in, stuck_in, aim_in, place,
@@ -516,7 +517,7 @@ fn integrate_chunks(job: &mut TickJob, terrain: &Terrain) {
         ammo, out_form, sight, chain, way, pose, stuck, aim, imposed, stood, bay, run_in, quarry, orders, run_goal, anchors,
         reg_broken, press, moving, passing, stance, focus, engaged, contact, fight_point, fight_line,
         melee_ticks, hold, wall_archers, assault, threat, form_face, wall, charging, fat_speed, fat_nocharge, shoot_at, blocks,
-        target_members, search_blocks, other_blocks, sidearm, clear_members, dead, at_edge, grid, events, arrow_spawns,
+        target_members, search_blocks, other_blocks, sidearm, clear_members, clear_blocks, dead, at_edge, grid, events, arrow_spawns,
         way_asks, routes, nav, ..
     } = job;
     let team = &team[..];
@@ -562,13 +563,14 @@ fn integrate_chunks(job: &mut TickJob, terrain: &Terrain) {
         shoot_at: &shoot_at[..],
         target_members: &target_members[..],
         clear_members: &clear_members[..],
+        clear_blocks: &clear_blocks[..],
         search_blocks: &search_blocks[..],
         other_blocks: &other_blocks[..],
         sidearm: &sidearm[..],
         death_snap: death_t_in,
         out_form: &out_form_in[..],
         blocks: &*blocks,
-        faces_spearwall, engage_near, dt, tick_seed, tick, bounds_min, bounds_max,
+        faces_spearwall, engage_near, blind_search, dt, tick_seed, tick, bounds_min, bounds_max,
         paths: route::KernelRoutes { routes: &routes[..], nav: nav.as_deref() },
     };
     let f = &field;
@@ -807,7 +809,8 @@ pub fn step_sim(
                 terrain_arc,
                 time.delta_secs(),
                 scale.0,
-                config.is_some_and(|c| c.engage_near),
+                config.as_ref().is_some_and(|c| c.engage_near),
+                config.is_some_and(|c| c.blind_search),
                 pipeline.tick,
             );
             // update_field rebuilt the resource inline this tick.
@@ -963,7 +966,8 @@ pub fn kick_tick(
         terrain_arc,
         time.delta_secs(),
         scale.0,
-        config.is_some_and(|c| c.engage_near),
+        config.as_ref().is_some_and(|c| c.engage_near),
+        config.is_some_and(|c| c.blind_search),
         pipeline.tick,
     );
     job.field_wanted = true;
@@ -1014,7 +1018,7 @@ mod tests {
         tick: u32,
     ) {
         let tracks = crate::arrows::RegTracks::default();
-        prepare_tick(job, units, groups, &tracks, routes, terrain, 1.0 / 30.0, 1.0, false, tick);
+        prepare_tick(job, units, groups, &tracks, routes, terrain, 1.0 / 30.0, 1.0, false, false, tick);
         job.field_wanted = false;
         job.sums_wanted = false;
         run_tick_job(job);
@@ -1041,7 +1045,7 @@ mod tests {
         // A tick on which neither regiment looks about.
         let tick = (1..).find(|t: &u32| !t.is_multiple_of(job::ARCHER_LOOK) && !(t + 1).is_multiple_of(job::ARCHER_LOOK)).unwrap();
         let prepared = |mut job: TickJob| {
-            prepare_tick(&mut job, &units, &mut groups(), &tracks, &mut route::Routes::default(), &terrain, 1.0 / 30.0, 1.0, false, tick);
+            prepare_tick(&mut job, &units, &mut groups(), &tracks, &mut route::Routes::default(), &terrain, 1.0 / 30.0, 1.0, false, false, tick);
             job
         };
         let fresh = prepared(TickJob::default());

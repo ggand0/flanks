@@ -30,7 +30,9 @@ pub(crate) struct ShootAt {
     pub(crate) t: usize,
     /// The men shoot the clear men of the regiment's `search_blocks`
     /// (sim/mod.rs `clear_members`, sim/soldier/fight.rs `pick_quarry`): the
-    /// target is in melee, or coming for the regiment.
+    /// target is in melee, or coming for the regiment. A man who looks for
+    /// a new one picks none he does not see, unless the battle's set-up
+    /// turns blind search fire on (sim/soldier/mod.rs `Field::blind_search`).
     pub(crate) search: bool,
 }
 
@@ -290,6 +292,11 @@ pub struct TickJob {
     /// (`BattleConfig::engage_near`): a soldier standing at his place goes
     /// for an enemy he sees, and his comrades follow him.
     pub(crate) engage_near: bool,
+    /// The battle's set-up turns on "Blind search fire"
+    /// (`BattleConfig::blind_search`): in a search, an archer who finds no
+    /// man he may shoot at and sees lobs blind at a point clear of the
+    /// searched block's `clear_blocks`.
+    pub(crate) blind_search: bool,
     pub(crate) tick_seed: u32,
     pub(crate) tick: u32,
     pub(crate) bounds_min: Vec2,
@@ -425,6 +432,7 @@ pub(crate) fn prepare_tick(
     dt: f32,
     combat_scale: f32,
     engage_near: bool,
+    blind_search: bool,
     tick: u32,
 ) {
     // A job kept from another battle remembers that battle's regiments:
@@ -442,6 +450,7 @@ pub(crate) fn prepare_tick(
     job.dt = dt;
     job.combat_scale = combat_scale;
     job.engage_near = engage_near;
+    job.blind_search = blind_search;
     job.terrain = Some(terrain_arc.clone());
     let terrain: &Terrain = terrain_arc;
 

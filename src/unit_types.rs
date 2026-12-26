@@ -93,7 +93,9 @@ pub mod missile {
     /// The bow's miss as a multiple of `AIM_ERR`, by how many of the four
     /// points up the man's body the archer sees (arrows.rs `seen`): the
     /// less he sees, the worse he shoots. Index 0, a man he does not see
-    /// at all, is the blind shot at a spot of the man's unit.
+    /// at all, is the blind shot at a spot of the man's unit; in a search
+    /// an archer picks such a man anew only where the battle's set-up turns
+    /// blind search fire on (sim/soldier/mod.rs `Field::blind_search`).
     pub const SIGHT_ERR: [f32; 5] = [6.0, 4.0, 3.0, 2.0, 1.0];
     /// Missile damage curve, CALIBRATED against archery-range logs.
     /// Arrows use a steeper factor multiplier than melee:

@@ -40,6 +40,12 @@ pub struct BattleSetup {
     /// `BattleConfig::engage_near`); off when the file does not say.
     #[serde(default)]
     pub engage_near: bool,
+    /// In a search, an archer who finds no man he may shoot at and sees
+    /// lobs blind at a point of a searched block clear of his friends
+    /// (game_state.rs `BattleConfig::blind_search`); off when the file does
+    /// not say.
+    #[serde(default)]
+    pub blind_search: bool,
     /// The player's deployment zone reaches the map's sides instead of
     /// stopping at the side margins.
     #[serde(default)]
@@ -154,6 +160,7 @@ impl BattleSetup {
             ai_enabled: config.ai_enabled,
             at_ease_attack: config.at_ease_attack,
             engage_near: config.engage_near,
+            blind_search: config.blind_search,
             open_sides: for_battle(config.scenario).is_some_and(|s| s.open_sides),
             // The field units: a tower's garrison is the battle's own.
             units: groups
@@ -199,7 +206,8 @@ impl BattleSetup {
     /// becomes hand-picked counts, so the spawner builds exactly the saved
     /// units instead of rolling a style; an unlisted one keeps the menu's.
     /// `FL_AT_EASE=1` keeps the automatic attack on over the file's off,
-    /// and `FL_ENGAGE_NEAR=1` the soldiers' going for a nearby enemy.
+    /// `FL_ENGAGE_NEAR=1` the soldiers' going for a nearby enemy, and
+    /// `FL_BLIND_SEARCH=1` the searching archers' blind lob.
     pub fn apply_config(&self, config: &mut BattleConfig) {
         config.map = self.map;
         config.units_per_team = self.units_per_team;
@@ -207,6 +215,7 @@ impl BattleSetup {
         config.ai_enabled = self.ai_enabled;
         config.at_ease_attack = self.at_ease_attack || crate::game_state::at_ease_env();
         config.engage_near = self.engage_near || crate::game_state::engage_near_env();
+        config.blind_search = self.blind_search || crate::game_state::blind_search_env();
         config.player_regs = self.counts(PLAYER_TEAM);
         if self.lists_team(1 - PLAYER_TEAM) {
             config.enemy = EnemyComp::Manual(self.counts(1 - PLAYER_TEAM));
@@ -465,6 +474,7 @@ fn demo_setup() -> BattleSetup {
         ai_enabled: true,
         at_ease_attack: true,
         engage_near: false,
+        blind_search: false,
         open_sides: true,
         units,
         orders: Vec::new(),
@@ -660,6 +670,7 @@ mod tests {
             enemy: EnemyComp::Style(1),
             at_ease_attack: true,
             engage_near: true,
+            blind_search: true,
             ..default()
         };
         config.player_regs = crate::regiments::frac_comp(config.n_slots());
@@ -683,6 +694,7 @@ mod tests {
         loaded.apply_config(&mut fresh);
         assert!(fresh.at_ease_attack, "the automatic attack comes back on");
         assert!(fresh.engage_near, "the going for a nearby enemy comes back on");
+        assert!(fresh.blind_search, "the blind lob in a search comes back on");
         let (mut units2, mut groups2) = spawn(&fresh, &terrain);
         assert!(loaded.place(&mut groups2, &mut units2, &terrain).is_some());
 
@@ -892,6 +904,7 @@ mod tests {
             ai_enabled: false,
             at_ease_attack: false,
             engage_near: false,
+            blind_search: false,
             open_sides: false,
             units: Vec::new(),
             orders: vec![
@@ -942,6 +955,7 @@ mod tests {
             ai_enabled: false,
             at_ease_attack: false,
             engage_near: false,
+            blind_search: false,
             open_sides: false,
             units: Vec::new(),
             orders,
@@ -954,5 +968,6 @@ mod tests {
         assert!(old.orders.is_empty(), "a file without orders reads");
         assert!(!old.at_ease_attack, "a file without the automatic attack has it off");
         assert!(!old.engage_near, "a file without the going for a nearby enemy has it off");
+        assert!(!old.blind_search, "a file without the blind lob in a search has it off");
     }
 }
