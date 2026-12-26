@@ -74,6 +74,12 @@ fn a_scripted_scene_repeats() {
 }
 
 #[test]
+fn the_archery_range_prints_its_tally() {
+    let run = headless(&[("FL_TEST_ARCHERY", "1")]);
+    assert!(run.out.contains("[archery-tally] tick 600 loosed "), "no tally line for tick 600:\n{}", run.out);
+}
+
+#[test]
 fn the_thread_count_changes_nothing() {
     let default = headless(AI);
     let six = headless(&[AI, &[("FL_THREADS", "6")]].concat());

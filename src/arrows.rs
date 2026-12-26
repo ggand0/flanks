@@ -699,6 +699,7 @@ fn update_arrows(
     time: Res<Time>,
     mut sounds: Option<ResMut<crate::audio::SoundEvents>>,
     mut marks: ResMut<ArrowMarks>,
+    config: Option<Res<crate::game_state::BattleConfig>>,
     mut tick: Local<u32>,
 ) {
     let _timed = Timed(&ARROW_UPDATE_NS, std::time::Instant::now());
@@ -1042,15 +1043,10 @@ fn update_arrows(
     if strike_log() && tick.is_multiple_of(300) {
         log_alive(*tick, &units, &stats);
     }
-    if tally_log() && tick.is_multiple_of(120) {
+    // The archery range logs its calibration tally every 4 s of sim time.
+    if tick.is_multiple_of(120) && config.is_some_and(|c| c.scenario == crate::game_state::Scenario::Archery) {
         log_tally(*tick, &stats, arrows.len());
     }
-}
-
-/// FL_TEST_ARCHERY logs the calibration tally every 4 s of sim time.
-fn tally_log() -> bool {
-    static T: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *T.get_or_init(|| std::env::var("FL_TEST_ARCHERY").is_ok())
 }
 
 /// FL_LOG_ARROWS=1 logs every arrow loosed (where from, how fast) and
