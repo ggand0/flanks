@@ -1062,10 +1062,11 @@ pub fn setup_battle(
     mut script: ResMut<crate::battle_setup::SetupScript>,
     config: Res<BattleConfig>,
     (mut routes, mut pipeline): (ResMut<crate::sim::route::Routes>, ResMut<crate::sim::TickPipeline>),
-    (mut arrows, mut arrow_spawns, mut stuck): (
+    (mut arrows, mut arrow_spawns, mut stuck, mut arrow_stats): (
         ResMut<crate::arrows::Arrows>,
         ResMut<crate::arrows::ArrowSpawns>,
         ResMut<crate::arrows::StuckArrows>,
+        ResMut<crate::arrows::ArrowStats>,
     ),
     mut clock: ResMut<BattleClock>,
 ) {
@@ -1089,7 +1090,7 @@ pub fn setup_battle(
     if let Some(corpses) = corpses.as_mut() {
         corpses.clear();
     }
-    crate::arrows::reset(&mut arrows, &mut arrow_spawns, &mut stuck);
+    crate::arrows::reset(&mut arrows, &mut arrow_spawns, &mut stuck, &mut arrow_stats);
     virt_time.unpause();
     // The last battle's craters go: the same map as it was built.
     if terrain.is_deformed() {

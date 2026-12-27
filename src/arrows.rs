@@ -169,7 +169,8 @@ pub struct RegTracks {
     pub vel: Vec<Vec2>,
 }
 
-/// Per-tick counters: audio budgets and the overlay read these.
+/// Per-tick counters, which the audio budgets and the overlay read, and the
+/// battle's totals (`reset`).
 #[derive(Resource, Default)]
 pub struct ArrowStats {
     /// Arrows loosed this tick.
@@ -180,10 +181,10 @@ pub struct ArrowStats {
     pub hits: usize,
     /// Looses dropped at the pool cap (cumulative; should stay 0).
     pub dropped: u64,
-    /// Since the start, for the archery tally: arrows loosed, and by the
+    /// Since the battle's start, for the archery tally: arrows loosed, and by the
     /// victim's team and kind the men struck, wounded and killed.
     pub loosed_total: u64,
-    /// Arrows loosed since the start, by the shooters' team.
+    /// Arrows loosed since the battle's start, by the shooters' team.
     pub loosed_team: [u64; 2],
     pub struck: [[u32; crate::unit_types::NUM_KINDS]; 2],
     pub wounded: [[u32; crate::unit_types::NUM_KINDS]; 2],
@@ -1328,13 +1329,15 @@ pub(crate) fn ammo_tally(
     }
 }
 
-/// Clear every arrow resource for a fresh battle (setup_battle calls).
-pub fn reset(arrows: &mut Arrows, spawns: &mut ArrowSpawns, stuck: &mut StuckArrows) {
+/// Clear every arrow resource for a fresh battle (setup_battle calls), the
+/// tally with them.
+pub fn reset(arrows: &mut Arrows, spawns: &mut ArrowSpawns, stuck: &mut StuckArrows, stats: &mut ArrowStats) {
     arrows.clear();
     for buf in &mut spawns.0 {
         buf.clear();
     }
     stuck.clear();
+    *stats = ArrowStats::default();
 }
 
 /// Refill the live-arrow bucket every frame, interpolated between fixed
@@ -1508,6 +1511,21 @@ mod tests {
     }
     use crate::terrain::{build_terrain, MapKind};
     use crate::town_layout::{FINE, WALK, WALL_Z};
+
+    /// A fresh battle has no arrow in the air, queued or in the ground, and
+    /// a tally of nothing.
+    #[test]
+    fn a_reset_leaves_no_arrow_and_an_empty_tally() {
+        let (mut arrows, mut stuck) = (Arrows::default(), StuckArrows::default());
+        let spawn = ArrowSpawn { pos: Vec3::ZERO, vel: Vec3::Y, team: 0, group: 0, shooter: 0, lob: false };
+        let mut spawns = ArrowSpawns(vec![vec![spawn]]);
+        let mut stats = ArrowStats { loosed: 1, landed: 2, hits: 3, dropped: 4, loosed_total: 5, loosed_team: [6, 7], ..default() };
+        (stats.struck[1][0], stats.wounded[1][0], stats.killed[1][0]) = (3, 2, 1);
+        reset(&mut arrows, &mut spawns, &mut stuck, &mut stats);
+        assert!(arrows.len() == 0 && spawns.0.iter().all(|b| b.is_empty()) && stuck.data.is_empty());
+        assert_eq!((stats.loosed, stats.landed, stats.hits, stats.dropped, stats.loosed_total, stats.loosed_team), (0, 0, 0, 0, 0, [0, 0]));
+        assert!([stats.struck, stats.wounded, stats.killed].iter().flatten().flatten().all(|&n| n == 0));
+    }
 
     /// The pitch of a launch above the flat: rise over run.
     fn climb(v: Vec3) -> f32 {
