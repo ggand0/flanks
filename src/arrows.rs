@@ -393,9 +393,9 @@ pub fn solve_shot(
         let disc = vv * vv - g * (g * d * d + 2.0 * dy * vv);
         tan = (vv + disc.max(0.0).sqrt()) / (g * d);
         if !bow.elevation_ok(tan)
+            || !lob_clears(from, dir, tan, vv, spread, own, blocks, terrain)
             || !arc_clears(&line, |s| arc_y(s, tan, vv), apex(tan, vv), terrain, false)
             || !miss_clears(&line, tan, vv, spread, terrain)
-            || !lob_clears(from, dir, tan, vv, spread, own, blocks, terrain)
         {
             return None;
         }
@@ -554,6 +554,7 @@ fn block_floor_at(b: &LoftBlock, q: Vec2, terrain: &crate::terrain::Terrain) -> 
 /// (`far`). Per block a slab test of the block widened for that distance,
 /// and for a block the line then crosses two heights read, up to three
 /// slab tests more and at most ten roots.
+#[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn lob_clears(
     from: Vec3,
