@@ -2063,26 +2063,36 @@ fn clear_blocks_near(
 #[inline]
 fn loft_blocks(groups: &Groups, terrain: &Terrain) -> [Vec<crate::arrows::LoftBlock>; 2] {
     // Friendly blocks per team for the loft-over-friendlies check
-    // (arrows.rs `flat_clears`), and the enemy's for a blind shot's aim
+    // (arrows.rs `flat_clears`) and the lob's (`lob_clears`), and the enemy's for a blind shot's aim
     // (soldier/fight.rs `loose`): every live formed regiment as the ground
     // its men's bodies take up (its outer places and a body's hit radius
     // past them), the ground under its centroid, its men's height and its
     // rank pitch. A shooter's own regiment is in here too: that is what
     // makes its ranks from the third on, counted from the edge the shot
     // leaves it by, loft over the ranks ahead of them where the flat arc
-    // comes low enough to strike them (`arrows::OWN_FLAT_RANKS`).
+    // comes low enough to strike them (`arrows::OWN_FLAT_RANKS`). A tower's
+    // garrison is the disc of its drum at the roof's floor: its men stand on
+    // the roof and at the loops below, inside the stone, so the mean of
+    // their feet (`GroupData::floor`) is a height none of them stands at.
+    let drum = |g: &GroupData| terrain.fine()?.towers().get(g.garrison.as_ref()?.drum as usize);
     [0u8, 1u8].map(|tm| {
         groups
             .list
             .iter()
             .enumerate()
             .filter(|(_, g)| g.team == tm && g.count > 0 && !g.state.is_broken())
-            .map(|(k, g)| crate::arrows::LoftBlock {
-                rect: crate::formation::block_rect_with(g, g.centroid, crate::arrows::HIT_RADIUS),
-                floor: block_floor(terrain, g),
-                head: 2.0 * crate::unit_types::half_height(g.kind as usize),
-                rank: crate::formation::grid(g).2.y,
-                group: k as u32,
+            .map(|(k, g)| {
+                let (rect, floor) = match drum(g) {
+                    Some(t) => (crate::formation::BlockRect { centre: t.centre, fwd: Vec2::ZERO, half_w: t.radius, half_d: t.radius }, t.roof),
+                    None => (crate::formation::block_rect_with(g, g.centroid, crate::arrows::HIT_RADIUS), block_floor(terrain, g)),
+                };
+                crate::arrows::LoftBlock {
+                    rect,
+                    floor,
+                    head: 2.0 * crate::unit_types::half_height(g.kind as usize),
+                    rank: crate::formation::grid(g).2.y,
+                    group: k as u32,
+                }
             })
             .collect()
     })
@@ -2539,6 +2549,28 @@ mod tests {
         assert!(!near[1][0].clears(at_foot, ground + crate::town_layout::WALK, half, r), "a man on the walk's level is clear");
         let by_friend = Vec2::new(120.0, z + 22.0);
         assert!(!near[1][1].clears(by_friend, terrain.height_at(by_friend.x, by_friend.y), half, r));
+    }
+
+    /// The loft test reads a tower's garrison as the disc of its drum at the
+    /// roof's floor, which every man of it on the roof stands on and inside,
+    /// and its men at the loops stand a storey below.
+    #[test]
+    fn a_garrisons_loft_block_is_its_drums_roof() {
+        let terrain = build_terrain(MapKind::WallDebug);
+        let towers = terrain.fine().expect("the wall's fine ground").towers();
+        let (mut units, mut groups) = (Units::default(), Groups { list: Vec::new() });
+        crate::garrison::spawn(&mut units, &terrain, &mut groups);
+        assert_eq!(groups.list.len(), towers.len());
+        let blocks = loft_blocks(&groups, &terrain);
+        for (g, t) in towers.iter().enumerate() {
+            let b = blocks[crate::garrison::DEFENDER as usize][g];
+            assert_eq!((b.group, b.rect.centre, b.rect.fwd, b.rect.half_w, b.rect.half_d), (g as u32, t.centre, Vec2::ZERO, t.radius, t.radius));
+            let hold = groups.list[g].garrison.as_ref().expect("a garrison");
+            let (up, down): (Vec<&Vec3>, Vec<&Vec3>) = hold.posts.iter().chain(&hold.reserve).partition(|p| (p.y - b.floor).abs() < 0.1);
+            assert_eq!(down.len(), t.loops.len(), "drum {g}: men off the roof");
+            assert!(down.iter().all(|p| p.y < b.floor - b.head), "drum {g}: the men at the loops");
+            assert!(up.iter().all(|p| b.rect.distance(p.xz()) == 0.0), "drum {g}: the men on the roof");
+        }
     }
 
     /// On the wall walk the block stands six ranks deep at the lane's
