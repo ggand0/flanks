@@ -877,6 +877,40 @@ fn passes_block(fine: &crate::town_layout::FineGround, from: Vec2, dir: Vec2, s:
     fine.passes_over(from + dir * s, low) && [next, next + side, next - side].into_iter().all(|q| fine.passes_over(q, low))
 }
 
+/// The men of a list read together in the look out over the battlement
+/// (sim/soldier/fight.rs `pick_quarry`).
+pub const OUT_CHUNK: usize = 8;
+
+/// Whether no man of `chunk` can be kept in the look out over the
+/// battlement of an archer at `p` who faces `out`: each stands out of his
+/// reach (`reach2`, squared, with a thousandth to spare), or, once three
+/// are kept, farther off the way he faces than `last`, the cosine of the
+/// third (behind him, or with a smaller cosine by more than a thousandth
+/// of its square). The tests each man gets there turn every
+/// one of them away. False for a short chunk. The same sums for all eight,
+/// with no branch among them.
+#[inline(never)]
+pub fn none_to_keep(pos: &[Vec3], p: Vec2, out: Vec2, reach2: f32, last: f32, chunk: &[u32]) -> bool {
+    if chunk.len() != OUT_CHUNK {
+        return false;
+    }
+    let (mut x, mut z) = ([0.0f32; OUT_CHUNK], [0.0f32; OUT_CHUNK]);
+    for (j, &m) in chunk.iter().enumerate() {
+        let q = pos[m as usize];
+        (x[j], z[j]) = (q.x - p.x, q.z - p.y);
+    }
+    // With fewer than three kept a man on any bearing is kept.
+    let bar = if last > 1e-3 { last * last * (1.0 - 1e-5) * 0.999 } else { f32::NEG_INFINITY };
+    let far = reach2 * 1.001;
+    let mut keep = false;
+    for j in 0..OUT_CHUNK {
+        let (along, d2) = (x[j] * out.x + z[j] * out.y, x[j] * x[j] + z[j] * z[j]);
+        let off = (bar > 0.0) & ((along <= 0.0) | (along * along < bar * d2));
+        keep |= !((d2 > far) | off);
+    }
+    !keep
+}
+
 /// The points up a man's body an archer looks for, as shares of the
 /// man's height over his feet: near the feet, the waist, the chest and
 /// the head.

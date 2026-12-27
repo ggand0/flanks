@@ -1337,23 +1337,7 @@ fn pick_quarry(
     // parapet (`out_bearing`), whom the random tries pass by when the
     // target stands along the wall from him.
     if let Some(out) = out_bearing(f, i, p) {
-        let mut near: [(f32, u32); QUARRY_TRIES as usize] = [(f32::NEG_INFINITY, u32::MAX); QUARRY_TRIES as usize];
-        for &b in blocks {
-            for &m in list_of(b) {
-                let to = f.pos_prev[m as usize].xz() - p;
-                // Most men stand farther off the way he faces than the three
-                // kept, which this tells without a root.
-                let (last, along) = (near[QUARRY_TRIES as usize - 1].0, to.dot(out));
-                if last > 1e-3 && (along <= 0.0 || along * along < last * last * to.length_squared() * (1.0 - 1e-5)) {
-                    continue;
-                }
-                let c = to.normalize_or_zero().dot(out);
-                if c > near[QUARRY_TRIES as usize - 1].0 && quarry_ok(f, p, my_team, reach2, shot, blocks, m) {
-                    near[QUARRY_TRIES as usize - 1] = (c, m);
-                    near.sort_by(|x, y| y.0.total_cmp(&x.0));
-                }
-            }
-        }
+        let near = men_out(f, p, out, my_team, reach2, shot, blocks);
         for &(_, m) in near.iter().filter(|e| e.1 != u32::MAX) {
             let sees = sight(f, i, p, m as usize);
             if sees == 0 && shot.search {
@@ -1369,6 +1353,38 @@ fn pick_quarry(
         }
     }
     other_quarry(f, i, p, gi, reach2, shot.search).or_else(|| blind_quarry(f, i, p, gi, shot))
+}
+
+/// The men of `blocks` an archer at `p` may shoot (`quarry_ok`) who stand
+/// nearest the way `out` he faces, QUARRY_TRIES of them, each with the
+/// cosine of his bearing off it, the nearest first; `u32::MAX` where there
+/// are fewer. In a search the blocks' clear men, else their living ones.
+/// One pass over the blocks' men, eight at a time: a chunk none of whom
+/// can be kept is passed over whole (arrows.rs `none_to_keep`).
+#[inline(never)]
+fn men_out(f: &Field, p: Vec2, out: Vec2, my_team: u8, reach2: f32, shot: &crate::sim::job::ShootAt, blocks: &[u32]) -> [(f32, u32); QUARRY_TRIES as usize] {
+    let mut near = [(f32::NEG_INFINITY, u32::MAX); QUARRY_TRIES as usize];
+    let lists = blocks.iter().map(|&b| if shot.search { &f.clear_members[b as usize][..] } else { &f.target_members[b as usize][..] });
+    for chunk in lists.flat_map(|l| l.chunks(crate::arrows::OUT_CHUNK)) {
+        if crate::arrows::none_to_keep(f.pos_prev, p, out, reach2, near[QUARRY_TRIES as usize - 1].0, chunk) {
+            continue;
+        }
+        for &m in chunk {
+            let to = f.pos_prev[m as usize].xz() - p;
+            // Most men stand farther off the way he faces than the three
+            // kept, which this tells without a root.
+            let (last, along) = (near[QUARRY_TRIES as usize - 1].0, to.dot(out));
+            if last > 1e-3 && (along <= 0.0 || along * along < last * last * to.length_squared() * (1.0 - 1e-5)) {
+                continue;
+            }
+            let c = to.normalize_or_zero().dot(out);
+            if c > near[QUARRY_TRIES as usize - 1].0 && quarry_ok(f, p, my_team, reach2, shot, blocks, m) {
+                near[QUARRY_TRIES as usize - 1] = (c, m);
+                near.sort_by(|x, y| y.0.total_cmp(&x.0));
+            }
+        }
+    }
+    near
 }
 
 /// In a search with blind search fire on (`Field::blind_search`), with no
