@@ -474,6 +474,7 @@ pub(crate) fn prepare_tick(
         &job.clear_members,
         &mut job.archer_scans,
         kept_clear_blocks,
+        blind_search,
         tick,
     );
     let t3 = std::time::Instant::now();
@@ -1641,6 +1642,7 @@ fn archer_fire_solutions(
     clear_members: &[Vec<u32>],
     scans: &mut Vec<ArcherScan>,
     kept_clear_blocks: Vec<Vec<ClearBlock>>,
+    blind_search: bool,
     tick: u32,
 ) -> FireSolutions {
     let n_groups = groups.list.len();
@@ -1669,13 +1671,15 @@ fn archer_fire_solutions(
         .map(|(g, others)| bows_target(gl, g, tracks, (terrain, nav), on_wall[g], &dry, &mut scans[g], &mut search_blocks[g], others, tick))
         .collect();
     // The card's firing mark: a fire solution, arrows to spend on it and,
-    // in a search, clear men to shoot (the lists of the last tick run).
+    // in a search, clear men to shoot (the lists of the last tick run) or,
+    // with blind search fire on, a searched block with living men, which
+    // his men lob blind at (soldier/fight.rs `blind_quarry`).
     for (g, s) in shoot_at.iter().enumerate() {
         let has_men = s.as_ref().is_some_and(|s| {
             !s.search
                 || search_blocks[g]
                     .iter()
-                    .any(|&b| clear_members.get(b as usize).is_some_and(|m| !m.is_empty()))
+                    .any(|&b| (blind_search && groups.list[b as usize].count > 0) || clear_members.get(b as usize).is_some_and(|m| !m.is_empty()))
         });
         groups.list[g].firing = has_men && groups.list[g].ammo_left > 0;
     }
@@ -2487,6 +2491,32 @@ mod tests {
         };
         assert_eq!(shoot(false), (Some(1), vec![2]), "at will: the nearer block, the other as well");
         assert_eq!(shoot(true), (Some(1), vec![]), "ordered: the ordered block only");
+    }
+
+    /// Archers whose only enemy in range is in melee and has no clear man
+    /// show as firing only with blind search fire on; with a clear man they
+    /// do with it on or off, and with no arrows with neither.
+    #[test]
+    fn a_unit_that_only_lobs_blind_shows_as_firing() {
+        let terrain = build_terrain(MapKind::Grassland);
+        let firing = |blind_search: bool, clear: &[u32], arrows: u32| {
+            let mut archers = holder(Vec2::ZERO, Vec2::ZERO);
+            (archers.floor, archers.ammo_left) = (terrain.height_at(0.0, 0.0), arrows);
+            let at = Vec2::new(0.0, 60.0);
+            let mut enemy = GroupData::new(1, crate::unit_types::KIND_HEAVY, at, 200);
+            (enemy.shape, enemy.files, enemy.facing) = (FormShape::Rect, 50, facing_of(-Vec2::Y));
+            (enemy.centroid, enemy.floor, enemy.engaged) = (at, terrain.height_at(at.x, at.y), true);
+            let mut groups = Groups { list: vec![archers, enemy] };
+            let tracks = crate::arrows::RegTracks::default();
+            let members = [Vec::new(), clear.to_vec()];
+            let fire = archer_fire_solutions(&mut groups, &tracks, &terrain, None, &[false; 2], &[false, true], &members, &mut Vec::new(), Vec::new(), blind_search, 0);
+            assert_eq!((fire.shoot_at[0].as_ref().map(|s| (s.t, s.search)), &fire.search_blocks[0][..]), (Some((1, true)), &[1][..]), "the archers search the enemy");
+            groups.list[0].firing
+        };
+        assert!(!firing(false, &[], 100), "no clear man, off");
+        assert!(firing(true, &[], 100), "no clear man, on");
+        assert!(firing(false, &[7], 100) && firing(true, &[7], 100), "a clear man");
+        assert!(!firing(true, &[], 0), "no arrows");
     }
 
     /// An enemy block at the foot of the wall below archers on its walk
