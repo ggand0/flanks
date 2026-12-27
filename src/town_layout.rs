@@ -726,6 +726,10 @@ pub struct FineGround {
     /// has none, as the map was built. A line that passes over it meets
     /// nothing in the cell (`walk_stone`).
     col_tops: Vec<f32>,
+    /// Per block, laid out as `col_base`: the highest of its cells'
+    /// `col_tops`, infinite for a block with no columns. A line that passes
+    /// over it meets nothing in the block (`passes_over`).
+    block_tops: Vec<f32>,
     /// Per cell with a column, laid out as `col`: where in `sub` its
     /// sixteen sub-samples' columns are (`u32::MAX` where they are all the
     /// cell's), row by row, a sixteenth of a metre each: a cell the face
@@ -1823,6 +1827,18 @@ impl FineGround {
         })
     }
 
+    /// Whether a line whose reader asks about no height under `low` in the
+    /// block of cells (`BLOCK`) holding `p` passes over every cell of it:
+    /// `walk_stone` would visit none there. False off the grid and in a
+    /// block with no columns.
+    #[inline]
+    pub fn passes_over(&self, p: Vec2, low: f32) -> bool {
+        self.index(p.x, p.y).is_some_and(|_| {
+            let b = ((p - self.origin) / (FINE * BLOCK as f32)).floor();
+            low > self.block_tops[b.y as usize * self.bx + b.x as usize] + TOP_SLACK
+        })
+    }
+
     /// The stone column at `(x, z)` read as fine as the stone is held: the
     /// sub-sample's where the cell's sub-samples differ, else the cell's.
     pub fn column_at(&self, x: f32, z: f32) -> u64 {
@@ -2385,6 +2401,7 @@ pub fn fine_ground(
         col_base,
         col,
         col_tops: Vec::new(),
+        block_tops: Vec::new(),
         sub_base,
         sub,
         ways: Vec::new(),
@@ -2393,6 +2410,14 @@ pub fn fine_ground(
         goal_fields: GoalFields::default(),
     };
     fine.col_tops = column_tops(&fine, &ground);
+    fine.block_tops = fine
+        .col_base
+        .iter()
+        .map(|&base| match base {
+            u32::MAX => f32::INFINITY,
+            base => fine.col_tops[base as usize..base as usize + BLOCK * BLOCK].iter().copied().fold(f32::NEG_INFINITY, f32::max),
+        })
+        .collect();
     let t1 = std::time::Instant::now();
     fine.ways = drum_ways(&fine, pieces, &ground);
     let entrances = drum_entrances(&fine, pieces, &ground);

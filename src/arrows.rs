@@ -336,9 +336,10 @@ pub struct LoftBlock {
 /// before its growth with the launch's elevation (`missile::scatter`), one
 /// standard deviation of the turn off the solved launch in heading and
 /// elevation (`missile::MISS_SD`): an arc whose typical miss would end in
-/// the stone the shooter stands on is none (`miss_clears`), nor is a lob
-/// whose typical miss would end among friends (`lob_clears`). With the
-/// launch, whether it is the lob.
+/// the stone the shooter stands on, or in a piece that stands in the way
+/// farther out, is none (`miss_clears`), nor is a lob whose typical miss
+/// would end among friends (`lob_clears`). With the launch, whether it is
+/// the lob.
 #[allow(clippy::too_many_arguments)]
 pub fn solve_shot(
     from: Vec3,
@@ -380,8 +381,9 @@ pub fn solve_shot(
         lofted = true;
     }
     // A flat shot whose typical miss would end in the stone he stands on,
-    // his own battlement among it, is no flat shot for him.
-    if !lofted && !miss_clears(&line, tan, vv, spread, terrain) {
+    // his own battlement among it, or in a tower or a wall it passes on
+    // the way, is no flat shot for him.
+    if !lofted && !miss_clears(&line, tan, vv, spread, false, terrain) {
         lofted = true;
     }
     if lofted {
@@ -395,7 +397,7 @@ pub fn solve_shot(
         if !bow.elevation_ok(tan)
             || !lob_clears(from, dir, tan, vv, spread, own, blocks, terrain)
             || !arc_clears(&line, |s| arc_y(s, tan, vv), apex(tan, vv), terrain, false)
-            || !miss_clears(&line, tan, vv, spread, terrain)
+            || !miss_clears(&line, tan, vv, spread, true, terrain)
         {
             return None;
         }
@@ -410,45 +412,131 @@ pub fn solve_shot(
 /// radians (one standard deviation of `missile::AIM_ERR` times `SIGHT_ERR`,
 /// `missile::MISS_SD`) times its growth with the arc's elevation
 /// (`missile::scatter`), to either side in heading and up and down in
-/// elevation (by `missile::ELEVATION_ERR` of it): each of
-/// those four shafts stays clear of the stone the shooter stands on, read
-/// as the arc test reads it (`along_line`), from where the line's reads
-/// start out to where the line first leaves the models' stone (a cell
-/// with no stone in its column), so a shot whose typical miss would end in
-/// his own parapet, merlons, sill or face is not one he takes. Past that it
-/// misses as any shot does. Nothing to read with no spread, or off the
-/// town's pieces, where the first cell read has no stone. Four walks over
-/// the cells of his own stone, each ending at the first cell past it.
-fn miss_clears(line: &Line, tan: f32, vv: f32, spread: f32, terrain: &crate::terrain::Terrain) -> bool {
-    if spread <= 0.0 || terrain.fine().is_none() {
+/// elevation (by `missile::ELEVATION_ERR` of it), and for the lob (`lob`)
+/// slow in speed as well (by `missile::SPEED_ERR` of it): near 45 degrees
+/// the speed moves the fall more than the elevation does, and the slow
+/// shaft is the one that falls short. Each of those shafts stays clear of
+/// stone in the way, in two reads.
+///
+/// The stone the shooter stands on, read as the arc test reads it
+/// (`along_line`), from where the line's reads start out to where the line
+/// first leaves the models' stone (a cell with no stone in its column): a
+/// shot whose typical miss would end in his own parapet, merlons, sill or
+/// face is not one he takes.
+///
+/// From there to the line's end, the stone of the pieces farther out
+/// (`far_stone`): a tower the shot passes beside or over, a wall or a
+/// house. A shaft that comes down on the ground first has missed as any
+/// shot does. So has one that meets stone which runs on unbroken under its
+/// line to the line's end (`stone_to`): that is the stone the man aimed at
+/// stands on or against, his own wall's face or parapet. A shaft that
+/// meets stone with open ground past it stops short of the man in a piece
+/// that only stands in the way, and such a shot is not taken.
+///
+/// Nothing to read with no spread, or off the town's pieces. Per shaft a
+/// walk over the cells of his own stone, a walk over the blocks of the
+/// line to the next piece, and in a piece's blocks the cells whose top
+/// reaches the shaft.
+fn miss_clears(line: &Line, tan: f32, vv: f32, spread: f32, lob: bool, terrain: &crate::terrain::Terrain) -> bool {
+    let Some(fine) = terrain.fine() else { return true };
+    if spread <= 0.0 {
         return true;
     }
     let g = missile::GRAVITY;
     let elevation = tan.atan();
     let spread = spread * missile::scatter(elevation);
-    let rise = spread * missile::ELEVATION_ERR;
-    [(spread, 0.0), (-spread, 0.0), (0.0, rise), (0.0, -rise)].into_iter().all(|(turn, up)| {
+    let (rise, slow) = (spread * missile::ELEVATION_ERR, spread * missile::SPEED_ERR);
+    let shafts = [(spread, 0.0, 0.0), (-spread, 0.0, 0.0), (0.0, rise, 0.0), (0.0, -rise, 0.0), (0.0, 0.0, slow)];
+    shafts[..if lob { 5 } else { 4 }].iter().all(|&(turn, up, slow)| {
         let (s, c) = turn.sin_cos();
         let dir = Vec2::new(line.dir.x * c - line.dir.y * s, line.dir.x * s + line.dir.y * c);
-        let tan = (elevation + up).tan();
+        // A shaft past the vertical falls behind the archer; it is held
+        // just short of it.
+        let tan = (elevation + up).min(std::f32::consts::FRAC_PI_2 - 1e-3).tan();
+        let vv = vv * (1.0 - slow) * (1.0 - slow);
         let arc_y = |s: f32| line.from.y + s * tan - g * s * s * (1.0 + tan * tan) / (2.0 * vv);
         let apex = tan * vv / (g * (1.0 + tan * tan));
+        // The shaft's lowest and highest over a stretch of the line.
+        let span = |s0: f32, s1: f32| {
+            let (ya, yb) = (arc_y(s0), arc_y(s1));
+            (ya.min(yb), if s0 < apex && apex < s1 { arc_y(apex) } else { ya.max(yb) })
+        };
         let mut clear = true;
-        // Every cell: the first with no stone ends the walk.
-        let low = |_: f32, _: f32| f32::NEG_INFINITY;
-        along_line(line.from.xz(), dir, line.d, line.start, terrain, low, |s0, s1, _, ground, col| {
+        // His own stone, every cell: the first with no stone ends it, at
+        // `own` m along the line.
+        let mut own = line.d;
+        let every = |_: f32, _: f32| f32::NEG_INFINITY;
+        along_line(line.from.xz(), dir, line.d, line.start, terrain, every, |s0, s1, _, ground, col| {
             if col == 0 {
+                own = s0;
                 return false;
             }
-            let (ya, yb) = (arc_y(s0), arc_y(s1));
-            let lo = ya.min(yb);
-            let hi = if s0 < apex && apex < s1 { arc_y(apex) } else { ya.max(yb) };
+            let (lo, hi) = span(s0, s1);
             let excused = if s1 >= line.d - NEAR_TARGET { line.to_floor + 0.35 } else { f32::NEG_INFINITY };
             clear = !stone_in(ground, col, lo, hi, excused);
             clear
         });
+        if !clear {
+            return false;
+        }
+        let low = |s0: f32, s1: f32| arc_y(s0).min(arc_y(s1));
+        far_stone(line.from.xz(), dir, own, line.d, terrain, low, |s0, s1, ground, col| {
+            let (lo, hi) = span(s0, s1);
+            // The stone over the ground, then the ground itself.
+            if col != 0 && stone_in(ground, col, lo.max(ground), hi, f32::NEG_INFINITY) {
+                clear = stone_to(fine, line.from.xz(), dir, s1, line.d);
+                return false;
+            }
+            lo >= ground
+        });
         clear
     })
+}
+
+/// Read the stone along the line from `from` along `dir` from `start` to
+/// `d` metres for a shaft that only stone stops: the open ground between
+/// the pieces is passed over block by block (`FineGround::to_piece`) with
+/// no read of its height, and in a block a piece reaches into `visit` gets
+/// every fine cell, or sub-sample's square, whose ground or stone reaches
+/// up to `low` over its stretch of the line (`FineGround::walk_stone`):
+/// the stretch (from, to), the drawn ground there and the stone column
+/// over it. `visit` stops the walk by returning false. The ground is read
+/// only in those blocks, so a shaft that comes down on open ground and
+/// would rise out of a slope farther on is read as still in flight there.
+#[inline]
+fn far_stone(
+    from: Vec2,
+    dir: Vec2,
+    start: f32,
+    d: f32,
+    terrain: &crate::terrain::Terrain,
+    low: impl Fn(f32, f32) -> f32,
+    mut visit: impl FnMut(f32, f32, f32, u64) -> bool,
+) {
+    let Some(fine) = terrain.fine() else { return };
+    let half = 0.5 * crate::town_layout::FINE;
+    // A crater's rim stands over the tops read as the map was built.
+    let low = |a: f32, b: f32| low(a, b) - terrain.ground_risen();
+    let mut s = start;
+    while s < d {
+        let Some(gap) = fine.to_piece(from + dir * s, dir, d - s) else { return };
+        // To the end of this block, the stone cell by cell.
+        let a = s + gap;
+        let inside = from + dir * (a + half);
+        let e = (a + half + fine.block_exit(inside, dir).max(1e-3)).min(d);
+        if !passes_block(fine, from, dir, a + half, e, low(a, e)) && !fine.walk_stone(from, dir, a, e, low, |a, b, c, col| visit(a, b, terrain.ground_at(c.x, c.y), col)) {
+            return;
+        }
+        s = e;
+    }
+}
+
+/// Whether the models' stone runs on unbroken under the line from `from`
+/// along `dir` from `start` to `d` metres: every cell there, and every
+/// sub-sample's square where a face crosses a cell, has stone in its
+/// column. The piece the line ends in, from where a shaft meets it.
+fn stone_to(fine: &crate::town_layout::FineGround, from: Vec2, dir: Vec2, start: f32, d: f32) -> bool {
+    fine.walk_stone(from, dir, start, d, |_, _| f32::NEG_INFINITY, |_, _, _, col| col != 0)
 }
 
 /// How far along a line from a man's bow the stone is first read: past
@@ -735,8 +823,9 @@ const NEAR_TARGET: f32 = 4.0;
 /// a block begins, so no read steps over a piece. `visit` stops the walk by
 /// returning false, which this returns. `low` is the lowest height `visit`
 /// asks about over a stretch (from, to): a fine cell whose ground and stone
-/// all lie under it is passed over without a visit. Minus infinity visits
-/// every cell.
+/// all lie under it is passed over without a visit, and so is a whole
+/// block of cells whose every top lies under it (`passes_block`). Minus
+/// infinity visits every cell.
 #[inline]
 fn along_line(
     from: Vec2,
@@ -757,7 +846,7 @@ fn along_line(
         if let Some(f) = fine.filter(|f| f.by_a_piece(p.x, p.y)) {
             // To the end of this block, the stone cell by cell.
             let e = (s + f.block_exit(p, dir).max(1e-3)).min(d);
-            if !f.walk_stone(from, dir, s, e, low, |a, b, c, col| visit(a, b, c, terrain.ground_at(c.x, c.y), col)) {
+            if !passes_block(f, from, dir, s, e, low(s, e)) && !f.walk_stone(from, dir, s, e, low, |a, b, c, col| visit(a, b, c, terrain.ground_at(c.x, c.y), col)) {
                 return false;
             }
             s = e;
@@ -773,6 +862,19 @@ fn along_line(
         s += coarse.min(to_piece);
     }
     true
+}
+
+/// Whether the line from `from` along `dir` has no cell to visit from `s`
+/// to `e` metres, where `e` is where it leaves the block of cells holding
+/// its point at `s`: every top in that block lies under `low`, the lowest
+/// height its reader asks about there (`FineGround::passes_over`). The
+/// walk over the stretch reads the first cell past the block's edge as
+/// well, in the block the line enters next or, at a corner, one beside
+/// it, so those blocks' tops count too.
+#[inline]
+fn passes_block(fine: &crate::town_layout::FineGround, from: Vec2, dir: Vec2, s: f32, e: f32, low: f32) -> bool {
+    let (next, side) = (from + dir * (e + 1e-3), dir.perp() * 2e-3);
+    fine.passes_over(from + dir * s, low) && [next, next + side, next - side].into_iter().all(|q| fine.passes_over(q, low))
 }
 
 /// The points up a man's body an archer looks for, as shares of the
@@ -1795,8 +1897,8 @@ mod tests {
     /// roof, it is none with no miss at all. Farther out, where the lob
     /// passes them and only its blind miss reaches them, it is a shot with no
     /// miss and none blind. Farther still, where every shaft of the blind
-    /// miss falls past the roof, it is a shot. With nobody on the roof all
-    /// are shots.
+    /// miss falls past the roof, it is a shot. With nobody on the roof and
+    /// no miss all are shots.
     #[test]
     fn a_lob_over_a_towers_roof_stays_clear_of_the_men_on_it() {
         let terrain = build_terrain(MapKind::WallDebug);
@@ -1840,7 +1942,7 @@ mod tests {
         let (_, edge) = disc.line_span(a, dir).expect("the line crosses the drum");
         let (near, far) = (edge + 14.0, edge + 24.0);
         for (d, reaches) in [(near, true), (far, false)] {
-            let v = shot(dir, d, blind, &[]).expect("a blind lob with nobody on the roof");
+            let v = shot(dir, d, 0.0, &[]).expect("a lob with nobody on the roof");
             let miss = blind * missile::scatter(v.y.atan2(v.xz().length()));
             let (up, fast) = (miss * missile::ELEVATION_ERR, miss * missile::SPEED_ERR);
             let top = heads(dir, edge);
@@ -1853,6 +1955,111 @@ mod tests {
             assert!(shot(dir, d, 0.0, &[roof]).is_some(), "{d} m: the lob with no miss");
             assert_eq!(shot(dir, d, blind, &[roof]).is_none(), reaches, "{d} m: the blind lob");
         }
+    }
+
+    /// A flat shot or a lob from `a` at a man on the ground at `m`, with
+    /// the typical miss `spread` and no friends about.
+    fn ground_shot(a: Vec2, m: Vec2, spread: f32, terrain: &crate::terrain::Terrain) -> Option<(Vec3, bool)> {
+        let tallest = crate::unit_types::tallest();
+        let (fa, fm) = (terrain.height_at(a.x, a.y), terrain.height_at(m.x, m.y));
+        let from = Vec3::new(a.x, fa + tallest + LAUNCH_OVER_HEAD, a.y);
+        solve_shot(from, fa, Vec3::new(m.x, fm + AIM_HEIGHT * tallest, m.y), fm, body_start(terrain), spread, archer_bow(), 0, &[], terrain)
+    }
+
+    /// An archer on the ground behind the wall shoots flat along it, past
+    /// the belly of the drum at x = 80, at a man on the ground 80 m off.
+    /// Half a metre clear of the drum the shot itself passes, and it is
+    /// flat with no miss and with the miss at a man seen whole (0.15 m at
+    /// the drum); the blind shot's miss (1 m there) ends in the drum, so
+    /// the blind shot is no flat one. Four metres clear it is flat blind.
+    #[test]
+    fn a_flat_shot_whose_miss_ends_in_a_drum_it_passes_is_not_taken() {
+        let terrain = build_terrain(MapKind::WallDebug);
+        let t = tower_80(&terrain);
+        let flat = |clear: f32, spread: f32| {
+            let z = t.centre.y - t.radius - clear;
+            ground_shot(Vec2::new(t.centre.x + 40.0, z), Vec2::new(t.centre.x - 40.0, z), spread, &terrain).is_some_and(|(_, lob)| !lob)
+        };
+        assert!(flat(0.5, 0.0), "the shot half a metre clear of the drum, with no miss");
+        assert!(flat(0.5, typical_miss(4)), "the same at a man seen whole");
+        assert!(!flat(0.5, typical_miss(0)), "the same blind");
+        assert!(flat(4.0, typical_miss(0)), "the blind shot four metres clear of the drum");
+    }
+
+    /// An archer on the walk 20 m east of the drum at x = 80 lobs blind
+    /// over its roof at men on the ground beyond it, with nobody on the
+    /// roof. Where the lob turned up or loosed slow by its typical miss
+    /// falls through the roof's floor a metre or more inside the drum, it
+    /// is none; where both fall past the drum over a battlement's height
+    /// above the roof, on the lob's line and on the lines of its miss to
+    /// either side, it is a shot.
+    #[test]
+    fn a_lob_whose_miss_falls_on_a_towers_roof_is_none() {
+        let terrain = build_terrain(MapKind::WallDebug);
+        let t = tower_80(&terrain);
+        let tallest = crate::unit_types::tallest();
+        let disc = crate::formation::BlockRect { centre: t.centre, fwd: Vec2::ZERO, half_w: t.radius, half_d: t.radius };
+        let a = Vec2::new(t.centre.x + 20.0, WALL_Z + 2.0);
+        let floor = terrain.height_at(a.x, a.y);
+        let from = Vec3::new(a.x, floor + tallest + LAUNCH_OVER_HEAD, a.y);
+        let dir = Vec2::new(-1.0, 0.3).normalize();
+        let shot = |d: f32, spread: f32| {
+            let m = a + dir * d;
+            let g = terrain.height_at(m.x, m.y);
+            solve_shot(from, floor, Vec3::new(m.x, g + AIM_HEIGHT * tallest, m.y), g, FINE, spread, archer_bow(), 0, &[], &terrain).map(|(v, _)| v)
+        };
+        // How far out the launch `v`, turned up by `up` radians and made
+        // faster by the share `fast`, falls through the height `y`.
+        let falls = |v: Vec3, up: f32, fast: f32, y: f32| {
+            let (e, speed) = (v.y.atan2(v.xz().length()) + up, v.length() * (1.0 + fast));
+            let rise = speed * e.sin();
+            speed * e.cos() * (rise + (rise * rise - 2.0 * missile::GRAVITY * (y - from.y)).sqrt()) / missile::GRAVITY
+        };
+        let blind = typical_miss(0);
+        let (_, edge) = disc.line_span(a, dir).expect("the line crosses the drum");
+        let (mut on_roof, mut past) = (0, 0);
+        let mut d = edge + 2.0;
+        while d < edge + 45.0 {
+            if let Some(v) = shot(d, 0.0) {
+                let miss = blind * missile::scatter(v.y.atan2(v.xz().length()));
+                let (up, slow) = (miss * missile::ELEVATION_ERR, -miss * missile::SPEED_ERR);
+                let short = |y: f32| falls(v, up, 0.0, y).min(falls(v, 0.0, slow, y));
+                // Where the drum ends on the lines of the miss to the sides.
+                let ends = [-miss, 0.0, miss].map(|turn| disc.line_span(a, Vec2::from_angle(turn).rotate(dir)).map_or(0.0, |(_, e)| e));
+                if short(t.roof) < edge - 1.0 {
+                    assert!(shot(d, blind).is_none(), "{d} m: a blind lob whose miss falls on the roof {} m out, the drum ends at {edge} m", short(t.roof));
+                    on_roof += 1;
+                } else if short(t.roof + 2.5) > ends.into_iter().fold(edge, f32::max) + 0.5 {
+                    assert!(shot(d, blind).is_some(), "{d} m: no blind lob, though its miss falls {} m out, past the drum's end at {edge} m", short(t.roof + 2.5));
+                    past += 1;
+                }
+            }
+            d += 1.0;
+        }
+        assert!(on_roof >= 3 && past >= 3, "lobs whose miss falls on the roof {on_roof}, past it {past}");
+    }
+
+    /// An archer on the slope 90 m out shoots blind at a man in a gap of
+    /// the battlement. His shot turned down by its typical miss comes in
+    /// under the walk and meets the wall's face before the man: that is the
+    /// stone the man stands on, and the shot is flat as it is with no miss.
+    #[test]
+    fn a_miss_into_the_wall_the_man_stands_on_is_a_shot() {
+        let terrain = build_terrain(MapKind::WallDebug);
+        let tallest = crate::unit_types::tallest();
+        let (a, m) = (Vec2::new(44.0, WALL_Z + 4.0 + 90.0), Vec2::new(44.0, WALL_Z + 2.4));
+        let (fa, fm) = (terrain.height_at(a.x, a.y), terrain.height_at(m.x, m.y));
+        assert!((fm - terrain.ground_at(m.x, m.y) - WALK).abs() < 1e-3, "the man stands on the walk");
+        let from = Vec3::new(a.x, fa + tallest + LAUNCH_OVER_HEAD, a.y);
+        let shot = |spread: f32| solve_shot(from, fa, Vec3::new(m.x, fm + AIM_HEIGHT * tallest, m.y), fm, body_start(&terrain), spread, archer_bow(), 0, &[], &terrain);
+        let (v, lob) = shot(0.0).expect("a shot with no miss");
+        assert!(!lob, "the shot with no miss is flat");
+        let e = v.y.atan2(v.xz().length());
+        let down = (e - typical_miss(0) * missile::scatter(e) * missile::ELEVATION_ERR).tan();
+        let face = a.distance(m) - 1.6;
+        let y = from.y + face * down - missile::GRAVITY * face * face * (1.0 + down * down) / (2.0 * v.length_squared());
+        assert!(y < fm && y > terrain.ground_at(m.x, m.y), "the shot turned down meets the wall's face at {y}, the walk is at {fm}");
+        assert!(shot(typical_miss(0)).is_some_and(|(_, lob)| !lob), "the blind shot is flat");
     }
 
     /// A straight shot from the slope at a man standing on the walk
