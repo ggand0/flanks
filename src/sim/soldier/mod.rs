@@ -164,7 +164,9 @@ pub(crate) struct Field<'a> {
     /// The battle's set-up turns on "Blind search fire"
     /// (`BattleConfig::blind_search`): in a search, an archer who finds no
     /// man he may shoot at and sees lobs blind at a point of a searched
-    /// block clear of his friends (`blind_quarry`, `blind_point`).
+    /// block clear of his friends (`blind_quarry`, `blind_point`), and one
+    /// whose regiment has left the unseen man's block since he drew looses
+    /// nothing (`loose`).
     pub blind_search: bool,
     pub dt: f32,
     pub tick_seed: u32,
