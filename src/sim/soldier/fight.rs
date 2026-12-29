@@ -647,14 +647,16 @@ fn blind_point(f: &Field, i: usize, p: Vec2, b: u32, drift: Vec2, salt: u32, k: 
 /// The arc of archer `i` at `p`, loosing from `from` with the stone read
 /// from `start` on (`bow_at`), to a man's chest over the floor `to_floor`
 /// at `at`, with the miss of a man who sees `sees` of the four points up
-/// his mark's body, and whether it is the lob (`arrows::solve_shot`).
+/// his mark's body, and whether it is the lob (`arrows::solve_shot`). At a
+/// man or a point he sees nothing of (`sees` 0), the blind shot, it is the
+/// lob or none.
 #[inline]
 fn arc_to(f: &Field, i: usize, p: Vec2, (from, start): (Vec3, f32), at: Vec2, to_floor: f32, sees: u8) -> Option<(Vec3, bool)> {
     use crate::unit_types::missile;
     let bow = crate::unit_types::missile_of(f.kind[i])?;
     let to = Vec3::new(at.x, to_floor + crate::arrows::AIM_HEIGHT * crate::unit_types::tallest(), at.y);
     let sd = bow.aim_err * missile::SIGHT_ERR[sees as usize] * missile::MISS_SD;
-    crate::arrows::solve_shot(from, own_floor(f, i, p), to, to_floor, start, sd, bow, f.group[i], &f.blocks[f.team[i] as usize], f.terrain)
+    crate::arrows::solve_shot(from, own_floor(f, i, p), to, to_floor, start, sd, sees == 0, bow, f.group[i], &f.blocks[f.team[i] as usize], f.terrain)
 }
 
 /// The point of block `rect` at shares `u` and `v` (0 to 1) across its

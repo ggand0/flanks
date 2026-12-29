@@ -323,17 +323,23 @@ pub struct LoftBlock {
 /// Solve a launch velocity from `from` to `to` for the shooter's bow `bow`:
 /// a speed in its band (`MissileSpec::speed_min`, `speed_max`) and an arc
 /// that fits, launched in its elevation band (`MissileSpec::elevation_ok`).
-/// The flat low-root solution at full draw when it lies in that band and
-/// the path clears every friendly block and the ground en route; otherwise the
+/// The flat low-root solution at full draw when the shot is not `blind`, it
+/// lies in that band and the path clears every friendly block and the
+/// ground en route; otherwise the
 /// slowest lofted arc that reaches, a high lob just over the crowd (the
 /// loft over friendlies), when it lies in the band, clears the ground and
 /// neither it nor its typical miss comes down through or into the men of
 /// another friendly regiment (`lob_clears`); otherwise None: no arc in the
 /// band reaches the man without striking the ground, a wall, its parapet,
 /// its merlons or friends first, and the archer does not loose at him.
+/// A `blind` shot, at a man or a point the archer sees nothing of, is the
+/// lob or none: a flat shaft at something behind a wall or a tower passes
+/// just over what hides it, where his friends on the wall stand, and the
+/// blind miss is six times the aimed one (`missile::SIGHT_ERR`).
 /// `blocks` are the shooter's side's
 /// regiments (`LoftBlock`): the flat arc lofts over a block it passes over
-/// low enough to strike a man of it (`flat_clears`), but not over his own
+/// low enough to strike a man of it, the block of another regiment read
+/// with the arc's typical miss (`flat_clears`), but not over his own
 /// regiment's, `own`, where he stands in one of the two ranks nearest the
 /// edge the shot leaves it by (`OWN_FLAT_RANKS`). `from_floor` is the
 /// floor the shooter stands on and `to_floor` the floor under the point
@@ -354,6 +360,7 @@ pub fn solve_shot(
     to_floor: f32,
     start: f32,
     spread: f32,
+    blind: bool,
     bow: &crate::unit_types::MissileSpec,
     own: u32,
     blocks: &[LoftBlock],
@@ -371,11 +378,17 @@ pub fn solve_shot(
 
     let mut vv = bow.speed_max * bow.speed_max;
     let disc = vv * vv - g * (g * d * d + 2.0 * dy * vv);
-    let mut lofted = disc <= 0.0;
+    let mut lofted = blind || disc <= 0.0;
     let mut tan = f32::MAX;
     if !lofted {
         tan = (vv - disc.sqrt()) / (g * d);
-        lofted = !bow.elevation_ok(tan) || !flat_clears(from, dir, d, own, blocks, |s| arc_y(s, tan, vv), terrain);
+        // The flat arc turned down by its typical miss in elevation, and
+        // its miss in heading (radians), grown with its elevation as
+        // `miss_clears` grows them.
+        let elevation = tan.atan();
+        let miss = spread * missile::scatter(elevation);
+        let down = if miss > 0.0 { missile::short_of_vertical(elevation - miss * missile::ELEVATION_ERR).tan() } else { tan };
+        lofted = !bow.elevation_ok(tan) || !flat_clears(from, dir, d, own, blocks, |s| arc_y(s, tan, vv), |s| arc_y(s, down, vv), miss, terrain);
     }
     // Ground RISING above the shooter's feet blocks the flat shot where
     // the arc passes under a head standing on it: firing up a slope, the
@@ -571,18 +584,29 @@ struct Line {
 /// its ends, so over the stretch of the line inside a block it is lowest
 /// at the stretch's ends: there it must be over the heads of the men
 /// standing on the ground below by more than a shaft's hit band
-/// (`HIT_OVER_HEAD`, the test `update_arrows` strikes a man by). In a block
+/// (`HIT_OVER_HEAD`, the test `update_arrows` strikes a man by). A block
+/// of another regiment than the shooter's is read with the arc's typical
+/// miss, as the lob and the stone are: the arc is `low_y`, the arc turned
+/// down by the miss in elevation, and the block is taken wider on every
+/// side by the miss in heading, `miss` radians, times the distance to
+/// where the line leaves it (`wide_span`). The flat root is the lower of
+/// the two arcs to the man aimed at, so the arc turned down is under it
+/// all the way from the bow to him and only it needs reading. In a block
 /// the shooter stands in the stretch begins at the near edge of the body of
 /// the man a rank ahead of him; it ends LOFT_NEAR_TARGET short of the man
 /// aimed at, where the shaft comes down on him. The block of his own
-/// regiment, `own`, is passed at any height when he stands in it and the
-/// line leaves it within `OWN_FLAT_RANKS` rank pitches and `HIT_RADIUS` of
-/// him: the two ranks nearest that edge shoot flat through their comrades,
-/// and the deeper ranks are held to the test above. On a map with
+/// regiment, `own`, is read with `arc_y` and passed at any height when he
+/// stands in it and the line leaves it within `OWN_FLAT_RANKS` rank
+/// pitches and `HIT_RADIUS` of him: the two ranks nearest that edge shoot
+/// flat through their comrades, and the deeper ranks are held to the test
+/// above. On a map with
 /// blocked ground an end over ground on another level than the block's
 /// own (past the wall's face, over its parapet) reads the block's ground,
-/// where its men stand. Per block a slab test, and for a block the line
-/// crosses two heights read.
+/// where its men stand. Per block a slab test; for a block of another
+/// regiment the line meets at the widest it is taken, the distance its
+/// widening is held to and one slab test more (`wide_span`); and for a
+/// block the line crosses two heights read.
+#[allow(clippy::too_many_arguments)]
 fn flat_clears(
     from: Vec3,
     dir: Vec2,
@@ -590,12 +614,24 @@ fn flat_clears(
     own: u32,
     blocks: &[LoftBlock],
     arc_y: impl Fn(f32) -> f32,
+    low_y: impl Fn(f32) -> f32,
+    miss: f32,
     terrain: &crate::terrain::Terrain,
 ) -> bool {
     let end = d - LOFT_NEAR_TARGET;
     blocks.iter().all(|b| {
-        let Some((s0, s1)) = b.rect.line_span(from.xz(), dir) else { return true };
-        if b.group == own && s0 <= 0.0 && s1 <= OWN_FLAT_RANKS * b.rank + HIT_RADIUS {
+        let mine = b.group == own;
+        let span = if mine || miss <= 0.0 {
+            b.rect.line_span(from.xz(), dir)
+        } else {
+            // Most blocks lie off the line even at the widest the block is
+            // taken, `miss * end`: one slab test passes them.
+            let most = miss * end.max(0.0);
+            let widest = crate::formation::BlockRect { half_w: b.rect.half_w + most, half_d: b.rect.half_d + most, ..b.rect };
+            widest.line_span(from.xz(), dir).and_then(|_| wide_span(&b.rect, from.xz(), dir, miss, end))
+        };
+        let Some((s0, s1)) = span else { return true };
+        if mine && s0 <= 0.0 && s1 <= OWN_FLAT_RANKS * b.rank + HIT_RADIUS {
             return true;
         }
         let s0 = if s0 <= 0.0 { b.rank - HIT_RADIUS } else { s0 };
@@ -604,9 +640,44 @@ fn flat_clears(
             return true;
         }
         [s0, s1].into_iter().all(|s| {
-            arc_y(s) > block_floor_at(b, from.xz() + dir * s, terrain) + b.head + HIT_OVER_HEAD
+            let y = if mine { arc_y(s) } else { low_y(s) };
+            y > block_floor_at(b, from.xz() + dir * s, terrain) + b.head + HIT_OVER_HEAD
         })
     })
+}
+
+/// The stretch of the line `from + dir * s` (`dir` a unit vector) inside
+/// `rect` taken wider on every side by `miss` times the distance where the
+/// line leaves the wider block, that distance held to `end`: the reach of a
+/// shaft turned off the line by `miss` radians at the far end of its way
+/// through the block. Where the line leaves a box widened in step with
+/// the distance is where it leaves each pair of faces, the nearest of
+/// those; where it leaves a disc, the far root of a quadratic. Then one
+/// slab test of the block widened by that much (`BlockRect::line_span`).
+fn wide_span(rect: &crate::formation::BlockRect, from: Vec2, dir: Vec2, miss: f32, end: f32) -> Option<(f32, f32)> {
+    let d = from - rect.centre;
+    let out = if rect.fwd == Vec2::ZERO {
+        // |d + dir s| = half_w + miss s, the far root.
+        let b = d.dot(dir) - rect.half_w * miss;
+        let a = 1.0 - miss * miss;
+        let disc = b * b - a * (d.length_squared() - rect.half_w * rect.half_w);
+        if disc < 0.0 {
+            return None;
+        }
+        (disc.sqrt() - b) / a
+    } else {
+        let right = Vec2::new(rect.fwd.y, -rect.fwd.x);
+        [(right, rect.half_w), (rect.fwd, rect.half_d)].into_iter().fold(f32::INFINITY, |out, (axis, half)| {
+            let (at, along) = (d.dot(axis), dir.dot(axis));
+            // A line no steeper to the faces than the widening never
+            // leaves between them.
+            if along.abs() <= miss { out } else { out.min((half - at * along.signum()) / (along.abs() - miss)) }
+        })
+    };
+    // A man aimed at closer than the near-target stretch leaves `end`
+    // under zero.
+    let w = miss * out.min(end).max(0.0);
+    crate::formation::BlockRect { half_w: rect.half_w + w, half_d: rect.half_d + w, ..*rect }.line_span(from, dir)
 }
 
 /// The floor the men of block `b` stand on at `q`: the ground there, or on
@@ -1648,7 +1719,7 @@ mod tests {
     /// (`solve_shot`).
     #[allow(clippy::too_many_arguments)]
     fn solve_launch(from: Vec3, from_floor: f32, to: Vec3, to_floor: f32, start: f32, own: u32, blocks: &[LoftBlock], terrain: &crate::terrain::Terrain) -> Option<Vec3> {
-        solve_shot(from, from_floor, to, to_floor, start, 0.0, archer_bow(), own, blocks, terrain).map(|s| s.0)
+        solve_shot(from, from_floor, to, to_floor, start, 0.0, false, archer_bow(), own, blocks, terrain).map(|s| s.0)
     }
     use crate::terrain::{build_terrain, MapKind};
     use crate::town_layout::{FINE, WALK, WALL_Z};
@@ -1790,7 +1861,7 @@ mod tests {
         let (fa, fb) = (terrain.height_at(a.x, a.y), terrain.height_at(b.x, b.y));
         let from = Vec3::new(a.x, fa + tallest + LAUNCH_OVER_HEAD, a.y);
         let to = Vec3::new(b.x, fb + AIM_HEIGHT * tallest, b.y);
-        solve_shot(from, fa, to, fb, body_start(terrain), 0.0, archer_bow(), own, blocks, terrain).map(|s| s.1)
+        solve_shot(from, fa, to, fb, body_start(terrain), 0.0, false, archer_bow(), own, blocks, terrain).map(|s| s.1)
     }
 
     /// Five ranks on the walk shooting down at a man 30 m off, where a flat
@@ -1868,16 +1939,25 @@ mod tests {
         archer_bow().aim_err * missile::SIGHT_ERR[sees] * missile::MISS_SD
     }
 
+    /// The typical miss of a shot at a man who shows `sees` of his four
+    /// points, and whether it is the blind shot; none and not blind with
+    /// no `sees`.
+    fn sight_miss(sees: Option<usize>) -> (f32, bool) {
+        sees.map_or((0.0, false), |n| (typical_miss(n), n == 0))
+    }
+
     /// Whether the archer of regiment 0 at the origin of open grass has a lob
-    /// at a man 100 m off along +z over `blocks`, with the typical miss
-    /// `spread`. The flat shot would clear most of these blocks, so his bow
-    /// is `lobbing_bow`.
-    fn lobs_100_m(spread: f32, blocks: &[LoftBlock], terrain: &crate::terrain::Terrain) -> bool {
+    /// at a man 100 m off along +z over `blocks`, with the typical miss at a
+    /// man who shows `sees` of his four points (none with no `sees`). The
+    /// flat shot would clear most of these blocks, so his bow is
+    /// `lobbing_bow`.
+    fn lobs_100_m(sees: Option<usize>, blocks: &[LoftBlock], terrain: &crate::terrain::Terrain) -> bool {
+        let (spread, blind) = sight_miss(sees);
         let tallest = crate::unit_types::tallest();
         let (a, b) = (Vec2::ZERO, Vec2::new(0.0, 100.0));
         let (fa, fb) = (terrain.height_at(a.x, a.y), terrain.height_at(b.x, b.y));
         let from = Vec3::new(a.x, fa + tallest + LAUNCH_OVER_HEAD, a.y);
-        let shot = solve_shot(from, fa, Vec3::new(b.x, fb + AIM_HEIGHT * tallest, b.y), fb, body_start(terrain), spread, &lobbing_bow(), 0, blocks, terrain);
+        let shot = solve_shot(from, fa, Vec3::new(b.x, fb + AIM_HEIGHT * tallest, b.y), fb, body_start(terrain), spread, blind, &lobbing_bow(), 0, blocks, terrain);
         assert!(shot.is_none_or(|(_, lob)| lob), "the shot is the lob");
         shot.is_some()
     }
@@ -1889,7 +1969,7 @@ mod tests {
         let terrain = build_terrain(MapKind::Grassland);
         let block = five_ranks(Vec2::new(0.0, 30.0), 1, &terrain);
         for sees in [0, 4] {
-            assert!(lobs_100_m(typical_miss(sees), &[block], &terrain), "{sees} points seen");
+            assert!(lobs_100_m(Some(sees), &[block], &terrain), "{sees} points seen");
         }
     }
 
@@ -1900,8 +1980,8 @@ mod tests {
         let terrain = build_terrain(MapKind::Grassland);
         let half_w = five_ranks(Vec2::ZERO, 1, &terrain).rect.half_w;
         let block = five_ranks(Vec2::new(half_w + 2.0, 100.0), 1, &terrain);
-        assert!(lobs_100_m(typical_miss(4), &[block], &terrain), "at a man seen whole");
-        assert!(!lobs_100_m(typical_miss(0), &[block], &terrain), "blind");
+        assert!(lobs_100_m(Some(4), &[block], &terrain), "at a man seen whole");
+        assert!(!lobs_100_m(Some(0), &[block], &terrain), "blind");
     }
 
     /// A lob at a man who stands inside another friendly block is none, even
@@ -1911,9 +1991,9 @@ mod tests {
     fn a_lob_into_a_friendly_block_is_none_unless_it_is_his_own_regiments() {
         let terrain = build_terrain(MapKind::Grassland);
         let at = |group: u32| five_ranks(Vec2::new(0.0, 100.0), group, &terrain);
-        assert!(!lobs_100_m(0.0, &[at(1)], &terrain), "another regiment");
+        assert!(!lobs_100_m(None, &[at(1)], &terrain), "another regiment");
         for sees in [0, 4] {
-            assert!(lobs_100_m(typical_miss(sees), &[at(0)], &terrain), "his own, {sees} points seen");
+            assert!(lobs_100_m(Some(sees), &[at(0)], &terrain), "his own, {sees} points seen");
         }
     }
 
@@ -1925,8 +2005,8 @@ mod tests {
         let terrain = build_terrain(MapKind::Grassland);
         let half_d = five_ranks(Vec2::ZERO, 1, &terrain).rect.half_d;
         let block = five_ranks(Vec2::new(0.0, 106.0 + half_d), 1, &terrain);
-        assert!(!lobs_100_m(typical_miss(0), &[block], &terrain), "blind");
-        assert!(lobs_100_m(typical_miss(4), &[block], &terrain), "at a man seen whole");
+        assert!(!lobs_100_m(Some(0), &[block], &terrain), "blind");
+        assert!(lobs_100_m(Some(4), &[block], &terrain), "at a man seen whole");
     }
 
     /// An archer on the walk 20 m east of the drum at x = 80 lobs over its
@@ -1947,10 +2027,11 @@ mod tests {
         let a = Vec2::new(t.centre.x + 20.0, WALL_Z + 2.0);
         let floor = terrain.height_at(a.x, a.y);
         let from = Vec3::new(a.x, floor + tallest + LAUNCH_OVER_HEAD, a.y);
+        let blind = typical_miss(0);
         let shot = |dir: Vec2, d: f32, spread: f32, blocks: &[LoftBlock]| {
             let m = a + dir * d;
             let g = terrain.height_at(m.x, m.y);
-            let s = solve_shot(from, floor, Vec3::new(m.x, g + AIM_HEIGHT * tallest, m.y), g, FINE, spread, archer_bow(), 0, blocks, &terrain);
+            let s = solve_shot(from, floor, Vec3::new(m.x, g + AIM_HEIGHT * tallest, m.y), g, FINE, spread, spread == blind, archer_bow(), 0, blocks, &terrain);
             s.map(|(v, lob)| {
                 assert!(lob, "the shot over the drum is the lob");
                 v
@@ -1968,7 +2049,6 @@ mod tests {
             let q = a + dir * s;
             terrain.height_at(q.x, q.y).max(t.roof) + tallest + HIT_OVER_HEAD
         };
-        let blind = typical_miss(0);
 
         let dir = Vec2::new(-1.0, 0.1).normalize();
         let (_, edge) = disc.line_span(a, dir).expect("the line crosses the drum");
@@ -1996,32 +2076,36 @@ mod tests {
     }
 
     /// A flat shot or a lob from `a` at a man on the ground at `m`, with
-    /// the typical miss `spread` and no friends about.
-    fn ground_shot(a: Vec2, m: Vec2, spread: f32, terrain: &crate::terrain::Terrain) -> Option<(Vec3, bool)> {
+    /// the typical miss at a man who shows `sees` of his four points (none
+    /// with no `sees`) and no friends about.
+    fn ground_shot(a: Vec2, m: Vec2, sees: Option<usize>, terrain: &crate::terrain::Terrain) -> Option<(Vec3, bool)> {
         let tallest = crate::unit_types::tallest();
         let (fa, fm) = (terrain.height_at(a.x, a.y), terrain.height_at(m.x, m.y));
         let from = Vec3::new(a.x, fa + tallest + LAUNCH_OVER_HEAD, a.y);
-        solve_shot(from, fa, Vec3::new(m.x, fm + AIM_HEIGHT * tallest, m.y), fm, body_start(terrain), spread, archer_bow(), 0, &[], terrain)
+        let (spread, blind) = sight_miss(sees);
+        solve_shot(from, fa, Vec3::new(m.x, fm + AIM_HEIGHT * tallest, m.y), fm, body_start(terrain), spread, blind, archer_bow(), 0, &[], terrain)
     }
 
     /// An archer on the ground behind the wall shoots flat along it, past
     /// the belly of the drum at x = 80, at a man on the ground 80 m off.
     /// Half a metre clear of the drum the shot itself passes, and it is
     /// flat with no miss and with the miss at a man seen whole (0.15 m at
-    /// the drum); the blind shot's miss (1 m there) ends in the drum, so
-    /// the blind shot is no flat one. Four metres clear it is flat blind.
+    /// the drum); the miss at a man he sees one point of (0.6 m there) ends
+    /// in the drum, so that shot is no flat one. Four metres clear it is
+    /// flat. The blind shot is never the flat one.
     #[test]
     fn a_flat_shot_whose_miss_ends_in_a_drum_it_passes_is_not_taken() {
         let terrain = build_terrain(MapKind::WallDebug);
         let t = tower_80(&terrain);
-        let flat = |clear: f32, spread: f32| {
+        let flat = |clear: f32, sees: Option<usize>| {
             let z = t.centre.y - t.radius - clear;
-            ground_shot(Vec2::new(t.centre.x + 40.0, z), Vec2::new(t.centre.x - 40.0, z), spread, &terrain).is_some_and(|(_, lob)| !lob)
+            ground_shot(Vec2::new(t.centre.x + 40.0, z), Vec2::new(t.centre.x - 40.0, z), sees, &terrain).is_some_and(|(_, lob)| !lob)
         };
-        assert!(flat(0.5, 0.0), "the shot half a metre clear of the drum, with no miss");
-        assert!(flat(0.5, typical_miss(4)), "the same at a man seen whole");
-        assert!(!flat(0.5, typical_miss(0)), "the same blind");
-        assert!(flat(4.0, typical_miss(0)), "the blind shot four metres clear of the drum");
+        assert!(flat(0.5, None), "the shot half a metre clear of the drum, with no miss");
+        assert!(flat(0.5, Some(4)), "the same at a man seen whole");
+        assert!(!flat(0.5, Some(1)), "the same at a man he sees one point of");
+        assert!(flat(4.0, Some(1)), "that shot four metres clear of the drum");
+        assert!(!flat(4.0, Some(0)), "the blind shot four metres clear of the drum");
     }
 
     /// An archer on the walk 20 m east of the drum at x = 80 lobs blind
@@ -2041,10 +2125,11 @@ mod tests {
         let floor = terrain.height_at(a.x, a.y);
         let from = Vec3::new(a.x, floor + tallest + LAUNCH_OVER_HEAD, a.y);
         let dir = Vec2::new(-1.0, 0.3).normalize();
+        let blind = typical_miss(0);
         let shot = |d: f32, spread: f32| {
             let m = a + dir * d;
             let g = terrain.height_at(m.x, m.y);
-            solve_shot(from, floor, Vec3::new(m.x, g + AIM_HEIGHT * tallest, m.y), g, FINE, spread, archer_bow(), 0, &[], &terrain).map(|(v, _)| v)
+            solve_shot(from, floor, Vec3::new(m.x, g + AIM_HEIGHT * tallest, m.y), g, FINE, spread, spread == blind, archer_bow(), 0, &[], &terrain).map(|(v, _)| v)
         };
         // How far out the launch `v`, turned up by `up` radians and made
         // faster by the share `fast`, falls through the height `y`.
@@ -2053,7 +2138,6 @@ mod tests {
             let rise = speed * e.sin();
             speed * e.cos() * (rise + (rise * rise - 2.0 * missile::GRAVITY * (y - from.y)).sqrt()) / missile::GRAVITY
         };
-        let blind = typical_miss(0);
         let (_, edge) = disc.line_span(a, dir).expect("the line crosses the drum");
         let (mut on_roof, mut past) = (0, 0);
         let mut d = edge + 2.0;
@@ -2077,10 +2161,11 @@ mod tests {
         assert!(on_roof >= 3 && past >= 3, "lobs whose miss falls on the roof {on_roof}, past it {past}");
     }
 
-    /// An archer on the slope 90 m out shoots blind at a man in a gap of
-    /// the battlement. His shot turned down by its typical miss comes in
-    /// under the walk and meets the wall's face before the man: that is the
-    /// stone the man stands on, and the shot is flat as it is with no miss.
+    /// An archer on the slope 90 m out shoots at a man in a gap of the
+    /// battlement he sees one point of. His shot turned down by its typical
+    /// miss comes in under the walk and meets the wall's face before the
+    /// man: that is the stone the man stands on, and the shot is flat as it
+    /// is with no miss.
     #[test]
     fn a_miss_into_the_wall_the_man_stands_on_is_a_shot() {
         let terrain = build_terrain(MapKind::WallDebug);
@@ -2089,15 +2174,177 @@ mod tests {
         let (fa, fm) = (terrain.height_at(a.x, a.y), terrain.height_at(m.x, m.y));
         assert!((fm - terrain.ground_at(m.x, m.y) - WALK).abs() < 1e-3, "the man stands on the walk");
         let from = Vec3::new(a.x, fa + tallest + LAUNCH_OVER_HEAD, a.y);
-        let shot = |spread: f32| solve_shot(from, fa, Vec3::new(m.x, fm + AIM_HEIGHT * tallest, m.y), fm, body_start(&terrain), spread, archer_bow(), 0, &[], &terrain);
+        let shot = |spread: f32| solve_shot(from, fa, Vec3::new(m.x, fm + AIM_HEIGHT * tallest, m.y), fm, body_start(&terrain), spread, false, archer_bow(), 0, &[], &terrain);
         let (v, lob) = shot(0.0).expect("a shot with no miss");
         assert!(!lob, "the shot with no miss is flat");
         let e = v.y.atan2(v.xz().length());
-        let down = (e - typical_miss(0) * missile::scatter(e) * missile::ELEVATION_ERR).tan();
+        let down = (e - typical_miss(1) * missile::scatter(e) * missile::ELEVATION_ERR).tan();
         let face = a.distance(m) - 1.6;
         let y = from.y + face * down - missile::GRAVITY * face * face * (1.0 + down * down) / (2.0 * v.length_squared());
         assert!(y < fm && y > terrain.ground_at(m.x, m.y), "the shot turned down meets the wall's face at {y}, the walk is at {fm}");
-        assert!(shot(typical_miss(0)).is_some_and(|(_, lob)| !lob), "the blind shot is flat");
+        assert!(shot(typical_miss(1)).is_some_and(|(_, lob)| !lob), "the shot at one point seen is flat");
+    }
+
+    /// The height at `s` m out of the arc of the launch `v` from `from`.
+    fn arc_at(from: Vec3, v: Vec3, s: f32) -> f32 {
+        let (h, tan) = (v.xz().length(), climb(v));
+        from.y + s * tan - missile::GRAVITY * s * s / (2.0 * h * h)
+    }
+
+    /// An archer on the ground 40 m behind the curtain shoots blind at the
+    /// nearest point out beyond it that the flat root reaches over the
+    /// wall (123 m out), over a regiment of his side on the walk: the launch
+    /// is the lob, about 38 m over the walk men's heads and over the stone
+    /// of the wall on both sides of the walk. The flat root at that point,
+    /// aimed with no miss and nobody on the walk, passes 0.3 m over the
+    /// heads of men standing on the walk and 1.3 m over the battlement.
+    #[test]
+    fn a_blind_shot_over_the_wall_is_the_lob_high_over_the_walk() {
+        let terrain = build_terrain(MapKind::WallDebug);
+        let tallest = crate::unit_types::tallest();
+        let a = Vec2::new(60.0, WALL_Z - 40.0);
+        let fa = terrain.height_at(a.x, a.y);
+        let from = Vec3::new(a.x, fa + tallest + LAUNCH_OVER_HEAD, a.y);
+        let at = |out: f32| {
+            let m = Vec2::new(a.x, WALL_Z + out);
+            let fm = terrain.height_at(m.x, m.y);
+            (Vec3::new(m.x, fm + AIM_HEIGHT * tallest, m.y), fm)
+        };
+        let out = (0..200).map(|k| 10.0 + k as f32).find(|&out| {
+            let (to, fm) = at(out);
+            solve_shot(from, fa, to, fm, body_start(&terrain), 0.0, false, archer_bow(), 0, &[], &terrain).is_some_and(|(_, lob)| !lob)
+        });
+        let (to, fm) = at(out.expect("a point out beyond the wall the flat root reaches"));
+        let centre = Vec2::new(60.0, WALL_Z);
+        let walk = terrain.height_at(centre.x, centre.y);
+        assert!((walk - terrain.ground_at(centre.x, centre.y) - WALK).abs() < 1e-3, "the block stands on the walk");
+        let rect = crate::formation::BlockRect { centre, fwd: Vec2::Y, half_w: 20.0, half_d: 2.0 };
+        let block = LoftBlock { rect, floor: walk, head: tallest, rank: 1.1, group: 1 };
+        // The least height of the arc over the men's heads on the walk, and
+        // over the wall's stone from 10 m inside its axis to 6 m outside.
+        let clear = |v: Vec3| {
+            let (s0, s1) = rect.line_span(a, Vec2::Y).expect("the line crosses the walk");
+            let heads = arc_at(from, v, s0).min(arc_at(from, v, s1)) - walk - tallest;
+            let stone = (0..=160).map(|k| 30.0 + k as f32 * 0.1).map(|s| arc_at(from, v, s) - terrain.height_at(a.x, a.y + s)).fold(f32::MAX, f32::min);
+            (heads, stone)
+        };
+        let (v, lob) = solve_shot(from, fa, to, fm, body_start(&terrain), typical_miss(0), true, archer_bow(), 0, &[block], &terrain).expect("a blind shot");
+        assert!(lob, "the blind shot is the lob");
+        let (heads, stone) = clear(v);
+        assert!(heads > 30.0 && stone > 30.0, "the lob is {heads} m over the heads and {stone} m over the stone");
+        let (v, lob) = solve_shot(from, fa, to, fm, body_start(&terrain), 0.0, false, archer_bow(), 0, &[], &terrain).expect("an aimed shot");
+        assert!(!lob, "the aimed shot with nobody on the walk is flat");
+        let (heads, stone) = clear(v);
+        assert!(heads < 0.5 && stone < 2.0, "the flat root is {heads} m over the heads and {stone} m over the stone");
+    }
+
+    /// A blind shot at a man 100 m off on open grass, with another
+    /// regiment of his side standing where the lob comes down: none, though
+    /// the flat shot would pass over it; with the regiment gone, the lob.
+    #[test]
+    fn a_blind_shot_whose_lob_falls_among_friends_is_none() {
+        let terrain = build_terrain(MapKind::Grassland);
+        let block = five_ranks(Vec2::new(0.0, 100.0), 1, &terrain);
+        let shot = |blind: bool, blocks: &[LoftBlock]| ground_shot_among(Vec2::ZERO, Vec2::new(0.0, 100.0), (typical_miss(if blind { 0 } else { 4 }), blind), blocks, &terrain);
+        assert!(shot(true, &[block]).is_none(), "the blind shot among friends");
+        assert!(shot(true, &[]).is_some_and(|(_, lob)| lob), "the blind shot with nobody there is the lob");
+    }
+
+    /// A shot from `a` at a man on the ground at `m`, with the typical
+    /// miss and whether it is blind (`miss`), among `blocks` of his side.
+    fn ground_shot_among(a: Vec2, m: Vec2, (spread, blind): (f32, bool), blocks: &[LoftBlock], terrain: &crate::terrain::Terrain) -> Option<(Vec3, bool)> {
+        let tallest = crate::unit_types::tallest();
+        let (fa, fm) = (terrain.height_at(a.x, a.y), terrain.height_at(m.x, m.y));
+        let from = Vec3::new(a.x, fa + tallest + LAUNCH_OVER_HEAD, a.y);
+        solve_shot(from, fa, Vec3::new(m.x, fm + AIM_HEIGHT * tallest, m.y), fm, body_start(terrain), spread, blind, archer_bow(), 0, blocks, terrain)
+    }
+
+    /// An archer on open grass aimed at a man he sees whole 100 m off
+    /// shoots flat over clear ground, and flat over a regiment of his side
+    /// 25 m out, whose heads the arc passes metres over.
+    #[test]
+    fn an_aimed_shot_on_open_ground_is_flat_over_friends_far_below() {
+        let terrain = build_terrain(MapKind::Grassland);
+        let (a, m) = (Vec2::ZERO, Vec2::new(0.0, 100.0));
+        let block = five_ranks(Vec2::new(0.0, 25.0), 1, &terrain);
+        let aimed = sight_miss(Some(4));
+        for blocks in [&[][..], &[block][..]] {
+            let (v, lob) = ground_shot_among(a, m, aimed, blocks, &terrain).expect("a shot");
+            assert!(!lob, "{} blocks: the aimed shot is flat", blocks.len());
+            let over = arc_at(Vec3::new(0.0, terrain.height_at(0.0, 0.0) + crate::unit_types::tallest() + LAUNCH_OVER_HEAD, 0.0), v, 25.0 + block.rect.half_d);
+            assert!(over - block.floor - block.head > 3.0, "the arc is {} m over the heads", over - block.floor - block.head);
+        }
+    }
+
+    /// The first distance to a man along +z from the origin of open grass
+    /// whose flat shot with no miss clears the heads of `block` by less
+    /// than the drop there of that arc turned down by the typical miss at
+    /// a man who shows one of his four points, and the shot's launch.
+    fn skimmed(block: &LoftBlock, terrain: &crate::terrain::Terrain) -> (f32, Vec3) {
+        let from = Vec3::new(0.0, terrain.height_at(0.0, 0.0) + crate::unit_types::tallest() + LAUNCH_OVER_HEAD, 0.0);
+        let (_, s1) = block.rect.line_span(Vec2::ZERO, Vec2::Y).expect("the line crosses the block");
+        (0..400)
+            .map(|k| s1 + LOFT_NEAR_TARGET + 1.0 + k as f32 * 0.25)
+            .find_map(|d| {
+                let (v, lob) = ground_shot_among(Vec2::ZERO, Vec2::new(0.0, d), (0.0, false), &[*block], terrain)?;
+                let e = v.y.atan2(v.xz().length());
+                let down = Vec3::new(0.0, (e - typical_miss(1) * missile::scatter(e) * missile::ELEVATION_ERR).tan(), 1.0).normalize() * v.length();
+                let over = arc_at(from, v, s1) - block.floor - block.head - HIT_OVER_HEAD;
+                (!lob && over < 0.8 * (arc_at(from, v, s1) - arc_at(from, down, s1))).then_some((d, v))
+            })
+            .expect("a man whose flat shot skims the block")
+    }
+
+    /// A flat shot whose arc passes over another regiment's heads by less
+    /// than its typical miss turned down drops there is no flat one, and
+    /// its lob comes down on them, so it is none; with no miss it is flat.
+    /// Over the same block of his own regiment, standing apart from him, it
+    /// is flat with the miss, and so is the shot of a man of the front rank
+    /// of his own regiment shooting out of it.
+    #[test]
+    fn a_flat_shot_whose_miss_drops_into_another_regiment_is_not_flat() {
+        let terrain = build_terrain(MapKind::Grassland);
+        let other = five_ranks(Vec2::new(0.0, 30.0), 1, &terrain);
+        let (d, _) = skimmed(&other, &terrain);
+        let m = Vec2::new(0.0, d);
+        let seen_one = sight_miss(Some(1));
+        let shot = |blocks: &[LoftBlock], miss: (f32, bool)| ground_shot_among(Vec2::ZERO, m, miss, blocks, &terrain).map(|(_, lob)| lob);
+        assert_eq!(shot(&[other], seen_one), None, "{d} m: with the miss over another regiment");
+        assert_eq!(shot(&[other], (0.0, false)), Some(false), "{d} m: with no miss");
+        let mine = LoftBlock { group: 0, ..other };
+        assert_eq!(shot(&[mine], seen_one), Some(false), "{d} m: over his own regiment");
+        let own = five_ranks(Vec2::new(0.0, -2.0 * 1.2), 0, &terrain);
+        let front = rank_place(&own, 1);
+        let out = ground_shot_among(front, front + Vec2::Y * 60.0, seen_one, &[own], &terrain).map(|(_, lob)| lob);
+        assert_eq!(out, Some(false), "a front-rank man shooting out of his own block");
+    }
+
+    /// A flat shot at a man 100 m off along +z on open grass, with the
+    /// typical miss at a man who shows one of his four points, past the
+    /// side of another regiment standing from 84 to 96 m out, where the arc
+    /// is low: a metre from the line, inside the miss in heading there
+    /// (about 1.6 m), it is no flat shot; three metres off, it is flat.
+    #[test]
+    fn a_flat_shot_whose_miss_turns_into_a_regiment_beside_it_lofts() {
+        let terrain = build_terrain(MapKind::Grassland);
+        let beside = |gap: f32| {
+            let centre = Vec2::new(gap + 5.0, 90.0);
+            LoftBlock { rect: crate::formation::BlockRect { centre, fwd: Vec2::Y, half_w: 5.0, half_d: 6.0 }, floor: terrain.height_at(centre.x, centre.y), head: crate::unit_types::tallest(), rank: 1.2, group: 1 }
+        };
+        let flat = |gap: f32| ground_shot_among(Vec2::ZERO, Vec2::new(0.0, 100.0), sight_miss(Some(1)), &[beside(gap)], &terrain).is_some_and(|(_, lob)| !lob);
+        assert!(!flat(1.0), "a metre beside the line");
+        assert!(flat(3.0), "three metres beside the line");
+    }
+
+    /// A man aimed at closer than the near-target stretch, inside another
+    /// regiment's block: no stretch of the block is read, and the shot with
+    /// a miss is flat.
+    #[test]
+    fn a_shot_at_a_man_closer_than_the_near_stretch_reads_no_block() {
+        let terrain = build_terrain(MapKind::Grassland);
+        let block = five_ranks(Vec2::new(0.0, 1.0), 1, &terrain);
+        let shot = ground_shot_among(Vec2::ZERO, Vec2::new(0.0, 1.5), sight_miss(Some(1)), &[block], &terrain);
+        assert!(shot.is_some_and(|(_, lob)| !lob), "{shot:?}");
     }
 
     /// A straight shot from the slope at a man standing on the walk

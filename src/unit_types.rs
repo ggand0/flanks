@@ -79,7 +79,7 @@ pub mod missile {
     /// `1 + (e - 45)/9` above, `e` in degrees). A high lob is a shot at a
     /// spot, its fall drifts and the archer cannot follow it down. It
     /// multiplies the miss where the arrow is loosed and in the miss the
-    /// solver reads (arrows.rs `miss_clears`).
+    /// solver reads (arrows.rs `miss_clears`, `flat_clears`, `lob_clears`).
     #[inline]
     pub fn scatter(elevation: f32) -> f32 {
         let e = elevation.to_degrees().max(0.0);
@@ -89,7 +89,8 @@ pub mod missile {
     /// short of the vertical, up and down: a shaft turned past it by the
     /// bow's miss would fly back over the archer. The same bound where the
     /// arrow is loosed (sim/soldier/fight.rs `missed_launch`) and in the
-    /// miss the solver reads (arrows.rs `miss_clears`, `lob_clears`).
+    /// miss the solver reads (arrows.rs `solve_shot`, `miss_clears`,
+    /// `lob_clears`).
     #[inline]
     pub fn short_of_vertical(elevation: f32) -> f32 {
         elevation.clamp(-std::f32::consts::FRAC_PI_2 + 1e-3, std::f32::consts::FRAC_PI_2 - 1e-3)
