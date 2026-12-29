@@ -768,9 +768,10 @@ pub fn step_sim(
     mut units: ResMut<Units>,
     mut grid: ResMut<SpatialGrid>,
     mut damage: ResMut<DamageBuffers>,
-    (mut arrow_spawns, tracks): (
+    (mut arrow_spawns, tracks, runs): (
         ResMut<crate::arrows::ArrowSpawns>,
         Res<crate::arrows::RegTracks>,
+        Res<RegimentRuns>,
     ),
     mut cstats: ResMut<crate::combat::CombatStats>,
     mut groups: ResMut<Groups>,
@@ -829,6 +830,7 @@ pub fn step_sim(
     // buffers: no copy, no allocation.
     let tick_log_install = crate::frame_log::tick::time(crate::frame_log::tick::Part::StepInstall);
     install_job(&mut job, &mut units);
+    job::mark_firing(&mut groups, &job.shoot_at, &job.arrow_spawns, &runs.runs, &units.swing[..], &units.death_t[..]);
     // The sweep's candidates (combat.rs), ascending.
     pipeline.sweep_candidates.clear();
     pipeline.sweep_candidates.extend_from_slice(&job.dead);

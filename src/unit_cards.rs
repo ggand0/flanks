@@ -51,7 +51,7 @@ struct CardFatigue(usize);
 struct CardAmmo(usize);
 
 /// Firing indicator (archer cards only): a tinted mini bow icon in the
-/// card's top-right corner while the regiment has a live fire solution
+/// card's top-right corner while the regiment's archers are shooting
 /// (GroupData::firing) — the M2TW "this unit is shooting" read.
 #[derive(Component)]
 struct CardFiring(usize);

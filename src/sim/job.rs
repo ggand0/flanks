@@ -421,8 +421,8 @@ struct FireSolutions {
 /// Fill `job` from the live world: the shared columns, the per-regiment
 /// command snapshot, the archers' fire solutions and scalars. The
 /// serial prep of a tick, on the main thread, per regiment only: nothing
-/// here loops over the army. It also makes the two regiment writes prep
-/// makes: the stand-off anchor snap and the `firing` flag.
+/// here loops over the army. It also makes the regiment write prep
+/// makes: the stand-off anchor snap.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn prepare_tick(
     job: &mut TickJob,
@@ -476,7 +476,6 @@ pub(crate) fn prepare_tick(
         &job.clear_members,
         &mut job.archer_scans,
         kept_clear_blocks,
-        blind_fire,
         tick,
     );
     let t3 = std::time::Instant::now();
@@ -1631,8 +1630,8 @@ fn skirmish_act(gd: &mut GroupData, g: usize, look: SkirmishLook) {
 /// coming for the regiment, its men shoot the clear men of those blocks
 /// (`ShootAt::search`; the job lists them from `clear_blocks`, sim/mod.rs
 /// `clear_members`). Makes the regiment writes prep
-/// makes: the stand-off state with its anchor and march facing, the
-/// firing place, and the `firing` flag.
+/// makes: the stand-off state with its anchor and march facing, and the
+/// firing place.
 #[allow(clippy::too_many_arguments)]
 fn archer_fire_solutions(
     groups: &mut Groups,
@@ -1644,7 +1643,6 @@ fn archer_fire_solutions(
     clear_members: &[Vec<u32>],
     scans: &mut Vec<ArcherScan>,
     kept_clear_blocks: Vec<Vec<ClearBlock>>,
-    blind_fire: bool,
     tick: u32,
 ) -> FireSolutions {
     let n_groups = groups.list.len();
@@ -1672,19 +1670,6 @@ fn archer_fire_solutions(
         .zip(other_blocks.iter_mut())
         .map(|(g, others)| bows_target(gl, g, tracks, (terrain, nav), on_wall[g], &dry, &mut scans[g], &mut search_blocks[g], others, tick))
         .collect();
-    // The card's firing mark: a fire solution, arrows to spend on it and,
-    // in a search, clear men to shoot (the lists of the last tick run) or,
-    // with blind fire on, a searched block with living men, which his men
-    // lob blind at (soldier/fight.rs `blind_quarry`).
-    for (g, s) in shoot_at.iter().enumerate() {
-        let has_men = s.as_ref().is_some_and(|s| {
-            !s.search
-                || search_blocks[g]
-                    .iter()
-                    .any(|&b| (blind_fire && groups.list[b as usize].count > 0) || clear_members.get(b as usize).is_some_and(|m| !m.is_empty()))
-        });
-        groups.list[g].firing = has_men && groups.list[g].ammo_left > 0;
-    }
     let (targeted, searched) = under_fire(&shoot_at, &search_blocks, &other_blocks, n_groups);
     let clear_blocks = clear_blocks_near(groups, terrain, &searched, kept_clear_blocks, tick);
     let blocks = loft_blocks(groups, terrain);
@@ -1697,6 +1682,55 @@ fn archer_fire_solutions(
         other_blocks,
         clear_blocks,
         blocks,
+    }
+}
+
+/// The ticks `firing` holds after a regiment's last arrow: one cycle of
+/// its bow (the reload and the draw) and a second, so the mark stays up
+/// between the volleys of a few men left.
+fn firing_hold(kind: u8) -> u16 {
+    crate::unit_types::TYPES[kind as usize].missile.map_or(0, |bow| bow.reload_ticks as u16 + bow.draw_ticks as u16 + 30)
+}
+
+/// The unit card's firing mark (`GroupData::firing`) of every regiment,
+/// from what its men did in the tick just installed: up while a living
+/// man of it draws his bow or one loosed an arrow within `firing_hold`
+/// ticks, down at once with no fire solution, no arrows, no men or
+/// broken. A regiment with a fire solution whose men find nobody to
+/// shoot shows no mark. The sim reads neither `firing` nor
+/// `firing_hold`. `runs`, `swing` and `death_t` index the installed
+/// columns.
+pub(crate) fn mark_firing(
+    groups: &mut Groups,
+    shoot_at: &[Option<ShootAt>],
+    spawns: &[Vec<crate::arrows::ArrowSpawn>],
+    runs: &[Vec<(u32, u32)>],
+    swing: &[u8],
+    death_t: &[u8],
+) {
+    use crate::units::{SWING_RANGED, SWING_STATE_MASK, SWING_WINDUP};
+    // Every arrow loosed this tick starts its regiment's hold.
+    for s in spawns.iter().flatten() {
+        if let Some(gd) = groups.list.get_mut(s.group as usize) {
+            gd.firing_hold = firing_hold(gd.kind);
+        }
+    }
+    for (g, gd) in groups.list.iter_mut().enumerate() {
+        let can_fire = shoot_at.get(g).is_some_and(Option::is_some) && gd.ammo_left > 0 && gd.count > 0 && !gd.state.is_broken();
+        if !can_fire {
+            gd.firing_hold = 0;
+            gd.firing = false;
+            continue;
+        }
+        // The men are scanned only with no hold running, up to the first
+        // one drawing. A man who dies mid-draw keeps his swing bits.
+        gd.firing = gd.firing_hold > 0
+            || runs.get(g).is_some_and(|r| {
+                r.iter().any(|&(a, b)| {
+                    (a as usize..b as usize).any(|i| swing[i] & (SWING_STATE_MASK | SWING_RANGED) == SWING_WINDUP | SWING_RANGED && death_t[i] == 0)
+                })
+            });
+        gd.firing_hold = gd.firing_hold.saturating_sub(1);
     }
 }
 
@@ -2512,30 +2546,132 @@ mod tests {
         assert_eq!(shoot(true), (Some(1), vec![]), "ordered: the ordered block only");
     }
 
-    /// Archers whose only enemy in range is in melee and has no clear man
-    /// show as firing only with blind fire on; with a clear man they
-    /// do with it on or off, and with no arrows with neither.
-    #[test]
-    fn a_unit_that_only_lobs_blind_shows_as_firing() {
-        let terrain = build_terrain(MapKind::Grassland);
-        let firing = |blind_fire: bool, clear: &[u32], arrows: u32| {
+    /// One archer regiment of four men (indices 0 to 3) with arrows, its
+    /// fire solution on its enemy (regiment 1, men 4 to 7), and the
+    /// columns `mark_firing` reads, with nobody drawing.
+    struct Bowmen {
+        groups: Groups,
+        shoot_at: Vec<Option<ShootAt>>,
+        runs: Vec<Vec<(u32, u32)>>,
+        swing: Vec<u8>,
+        death_t: Vec<u8>,
+    }
+
+    impl Bowmen {
+        fn new() -> Self {
             let mut archers = holder(Vec2::ZERO, Vec2::ZERO);
-            (archers.floor, archers.ammo_left) = (terrain.height_at(0.0, 0.0), arrows);
-            let at = Vec2::new(0.0, 60.0);
-            let mut enemy = GroupData::new(1, crate::unit_types::KIND_HEAVY, at, 200);
-            (enemy.shape, enemy.files, enemy.facing) = (FormShape::Rect, 50, facing_of(-Vec2::Y));
-            (enemy.centroid, enemy.floor, enemy.engaged) = (at, terrain.height_at(at.x, at.y), true);
-            let mut groups = Groups { list: vec![archers, enemy] };
-            let tracks = crate::arrows::RegTracks::default();
-            let members = [Vec::new(), clear.to_vec()];
-            let fire = archer_fire_solutions(&mut groups, &tracks, &terrain, None, &[false; 2], &[false, true], &members, &mut Vec::new(), Vec::new(), blind_fire, 0);
-            assert_eq!((fire.shoot_at[0].as_ref().map(|s| (s.t, s.search)), &fire.search_blocks[0][..]), (Some((1, true)), &[1][..]), "the archers search the enemy");
-            groups.list[0].firing
-        };
-        assert!(!firing(false, &[], 100), "no clear man, off");
-        assert!(firing(true, &[], 100), "no clear man, on");
-        assert!(firing(false, &[7], 100) && firing(true, &[7], 100), "a clear man");
-        assert!(!firing(true, &[], 0), "no arrows");
+            (archers.count, archers.ammo_left) = (4, 40);
+            let enemy = GroupData::new(1, crate::unit_types::KIND_HEAVY, Vec2::new(0.0, 60.0), 4);
+            let at = ShootAt { c: Vec2::new(0.0, 60.0), vel: Vec2::ZERO, r: 5.0, t: 1, search: false };
+            Self {
+                groups: Groups { list: vec![archers, enemy] },
+                shoot_at: vec![Some(at), None],
+                runs: vec![vec![(0, 4)], vec![(4, 8)]],
+                swing: vec![crate::units::SWING_READY | crate::units::SWING_RANGED; 8],
+                death_t: vec![0; 8],
+            }
+        }
+
+        /// One tick's `mark_firing`, with an arrow loosed by a man of
+        /// regiment 0 when `loose`; the regiment's mark after it.
+        fn mark(&mut self, loose: bool) -> bool {
+            let spawn = crate::arrows::ArrowSpawn { pos: Vec3::ZERO, vel: Vec3::Y, team: 0, group: 0, shooter: 0, lob: false, unseen: false };
+            let spawns = if loose { vec![vec![spawn]] } else { Vec::new() };
+            mark_firing(&mut self.groups, &self.shoot_at, &spawns, &self.runs, &self.swing, &self.death_t);
+            self.groups.list[0].firing
+        }
+    }
+
+    /// A regiment with a fire solution, arrows and men whose men neither
+    /// draw nor loose shows no firing mark.
+    #[test]
+    fn a_unit_with_a_fire_solution_that_shoots_nothing_shows_no_firing_mark() {
+        let mut b = Bowmen::new();
+        b.groups.list[0].firing = true;
+        assert!(!b.mark(false));
+        assert_eq!(b.groups.list[0].firing_hold, 0);
+    }
+
+    /// A living man drawing his bow puts the mark up on that tick; his
+    /// draw ending with no arrow takes it down on the next. A melee
+    /// wind-up, a dead man mid-draw and a man of another regiment do not
+    /// count.
+    #[test]
+    fn a_man_drawing_his_bow_shows_the_firing_mark_while_he_draws() {
+        use crate::units::{SWING_RANGED, SWING_RECOVER, SWING_WINDUP};
+        let mut b = Bowmen::new();
+        b.swing[2] = SWING_WINDUP | SWING_RANGED;
+        assert!(b.mark(false), "drawing");
+        b.swing[2] = SWING_RECOVER | SWING_RANGED;
+        assert!(!b.mark(false), "the draw cancelled with no arrow");
+        b.swing[2] = SWING_WINDUP;
+        assert!(!b.mark(false), "a melee wind-up");
+        (b.swing[2], b.death_t[2]) = (SWING_WINDUP | SWING_RANGED, 40);
+        assert!(!b.mark(false), "a dead man mid-draw");
+        b.swing[5] = SWING_WINDUP | SWING_RANGED;
+        assert!(!b.mark(false), "a man of another regiment drawing");
+    }
+
+    /// An arrow loosed puts the mark up for `firing_hold` calls, the
+    /// loosing tick's included, with nobody drawing after it; a man
+    /// drawing when the hold runs out keeps it up.
+    #[test]
+    fn a_loosed_arrow_holds_the_firing_mark_for_one_bow_cycle() {
+        use crate::units::{SWING_RANGED, SWING_WINDUP};
+        let hold = firing_hold(crate::unit_types::KIND_ARCHER);
+        assert_eq!(hold, crate::unit_types::missile::RELOAD_TICKS as u16 + crate::unit_types::missile::DRAW_TICKS as u16 + 30);
+        for drawing_at_end in [false, true] {
+            let mut b = Bowmen::new();
+            assert!(b.mark(true), "the loosing tick");
+            for call in 1..hold {
+                assert!(b.mark(false), "call {call} of the hold");
+            }
+            if drawing_at_end {
+                b.swing[1] = SWING_WINDUP | SWING_RANGED;
+            }
+            assert_eq!(b.mark(false), drawing_at_end, "the call after the hold, drawing {drawing_at_end}");
+            assert_eq!(b.groups.list[0].firing_hold, 0);
+        }
+    }
+
+    /// During a hold, no fire solution, no arrows, a break or no men
+    /// each take the mark down on that tick and clear the hold: with the
+    /// fire solution back on the next tick and nobody drawing it stays
+    /// down.
+    #[test]
+    fn the_firing_mark_goes_down_at_once_when_the_unit_cannot_shoot() {
+        for case in ["no fire solution", "no arrows", "broken", "no men"] {
+            let mut b = Bowmen::new();
+            b.mark(true);
+            assert!(b.mark(false) && b.groups.list[0].firing_hold > 0, "{case}: in the hold");
+            let gd = &mut b.groups.list[0];
+            let kept = (gd.ammo_left, gd.count, gd.state);
+            match case {
+                "no fire solution" => b.shoot_at[0] = None,
+                "no arrows" => gd.ammo_left = 0,
+                "broken" => gd.state = crate::orders::RegState::Routing { since: 3 },
+                _ => gd.count = 0,
+            }
+            assert!(!b.mark(false) && b.groups.list[0].firing_hold == 0, "{case}: down");
+            let fresh = Bowmen::new();
+            b.shoot_at = fresh.shoot_at;
+            let gd = &mut b.groups.list[0];
+            (gd.ammo_left, gd.count, gd.state) = kept;
+            assert!(!b.mark(false), "{case}: stays down with the fire solution back");
+        }
+    }
+
+    /// A break and a wipe-out take the firing mark and its hold down.
+    #[test]
+    fn a_break_and_a_wipeout_clear_the_firing_mark() {
+        for wipeout in [false, true] {
+            let mut b = Bowmen::new();
+            b.mark(true);
+            let gd = &mut b.groups.list[0];
+            assert!(gd.firing && gd.firing_hold > 0);
+            if wipeout { gd.on_wipeout() } else { gd.on_break(9) }
+            assert!(!gd.firing && gd.firing_hold == 0, "wipe-out {wipeout}");
+        }
     }
 
     /// An enemy block at the foot of the wall below archers on its walk

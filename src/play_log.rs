@@ -9,9 +9,10 @@
 //!   battle clock), one line per regiment: its team, kind, men, state,
 //!   where its men are and where it is sent (its centroid, anchor, order
 //!   and the goal its men's places are laid about), its fight (engaged,
-//!   contact frame, melee clock, charge), archers' stand-off and
-//!   skirmish, its spacing and files, how far its men spread, and how
-//!   many stand off their places and how far.
+//!   contact frame, melee clock, charge), archers' stand-off,
+//!   skirmish, firing mark (`GroupData::firing`) and arrows left, its
+//!   spacing and files, how far its men spread, and how many stand off
+//!   their places and how far.
 //! - `orders.log`: every `[order]` line (orders.rs `log_order`) as it is
 //!   given, every order the wall had too few free spots for with its
 //!   men and free spots (`log_no_room`), and a line `[battle] <n> started t=<game clock>` on each
@@ -260,7 +261,7 @@ fn regiment_line(groups: &Groups, g: usize, t: f32, spread: &Spread) -> String {
     let goal = goal.map_or("none".to_string(), |p| format!("({:.0}, {:.0})", p.x, p.y));
     format!(
         "t {t:.0} g{g} team {} {} men {} broken {} | centroid ({:.0}, {:.0}) anchor ({:.0}, {:.0}) facing {:.2} | order {order} goal {goal} | \
-         engaged {} contact {} melee {} charging {} crashing {} retarget {} | standoff {} skirmish {} skirmish_hold {} hold {} | \
+         engaged {} contact {} melee {} charging {} crashing {} retarget {} | standoff {} skirmish {} skirmish_hold {} hold {} firing {} ammo {} | \
          spacing {:?} shape {:?} files {} lane {} | reach {:.1} lead {:.1} | out of formation {out_form}, off place >1 m {off_1}, >5 m {off_5}, mean {:.1} m, most {max:.1} m",
         gd.team,
         crate::unit_types::kind_name(gd.kind),
@@ -281,6 +282,8 @@ fn regiment_line(groups: &Groups, g: usize, t: f32, spread: &Spread) -> String {
         gd.skirmish.mode,
         gd.skirmish.hold.is_some(),
         gd.hold,
+        gd.firing,
+        gd.ammo_left,
         gd.spacing,
         gd.shape,
         gd.files,

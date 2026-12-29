@@ -384,11 +384,14 @@ pub struct GroupData {
     pub skirmish: SkirmishState,
     /// Arrows left across the regiment (summed per tick, HUD ammo bar).
     pub ammo_left: u32,
-    /// The regiment has a live fire solution this tick (archers:
-    /// target in range, not marching, not in melee, arrows left, and in a
-    /// search a clear man of a searched block, or with blind fire on any
-    /// living man of one). It drives the unit card's firing indicator.
+    /// The regiment's archers are shooting: a living man of it is drawing
+    /// his bow, or one loosed an arrow within the last bow cycle, while it
+    /// has a fire solution, arrows and men and is not broken (sim/job.rs
+    /// `mark_firing`). The unit card's firing indicator reads it.
     pub firing: bool,
+    /// Ticks left of the bow cycle after its last arrow, through which
+    /// `firing` holds (sim/job.rs `mark_firing`).
+    pub(crate) firing_hold: u16,
     /// Its stand-off under an attack order (archers; sim/job.rs).
     pub standoff: StandoffState,
     /// How far the regiment's foremost living man stands ahead of its
@@ -458,6 +461,8 @@ impl GroupData {
         self.charge.spent_on = None;
         self.charge.refused = false;
         self.lane.clear();
+        self.firing = false;
+        self.firing_hold = 0;
     }
 
     /// It rallies where its rout ended: no order, its ranks dressed there
@@ -498,6 +503,7 @@ impl GroupData {
         self.auto_order = false;
         self.retarget = false;
         self.firing = false;
+        self.firing_hold = 0;
         self.contact.clear();
         self.charge = ChargeState::default();
         self.skirmish.clear();
@@ -565,6 +571,7 @@ impl GroupData {
             },
             ammo_left: crate::unit_types::missile_of(kind).map_or(0, |m| count as u32 * m.ammo as u32),
             firing: false,
+            firing_hold: 0,
             standoff: StandoffState::default(),
             lead: 0.0,
             vel: Vec2::ZERO,
