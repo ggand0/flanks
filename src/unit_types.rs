@@ -85,6 +85,15 @@ pub mod missile {
         let e = elevation.to_degrees().max(0.0);
         if e <= 45.0 { 0.5 + e / 90.0 } else { 1.0 + (e - 45.0) / 9.0 }
     }
+    /// `elevation` (radians over the flat) held a thousandth of a radian
+    /// short of the vertical, up and down: a shaft turned past it by the
+    /// bow's miss would fly back over the archer. The same bound where the
+    /// arrow is loosed (sim/soldier/fight.rs `missed_launch`) and in the
+    /// miss the solver reads (arrows.rs `miss_clears`, `lob_clears`).
+    #[inline]
+    pub fn short_of_vertical(elevation: f32) -> f32 {
+        elevation.clamp(-std::f32::consts::FRAC_PI_2 + 1e-3, std::f32::consts::FRAC_PI_2 - 1e-3)
+    }
     /// The bow's typical miss as a share of its widest: the turn is two
     /// draws from 0 to 1 summed less one, which spreads over -1..1 with
     /// one standard deviation of the square root of 1/6. An archer judges
@@ -151,8 +160,8 @@ pub struct MissileSpec {
     pub speed_max: f32,
     /// The launch's elevation band the arc solver may use, in degrees over
     /// the flat. The archer's: no shot is loosed steeper than 45 degrees
-    /// down (a man on a wall cannot bend his draw over its foot) or 80 up (a
-    /// lob near straight up has no aim left in it).
+    /// down (a bow cannot be drawn pointing steeper down over a wall's
+    /// foot) or 80 up (an archer cannot aim a lob that steep).
     pub elevation_min: f32,
     pub elevation_max: f32,
     /// The bow's miss for a man seen whole, radians (`missile::AIM_ERR`).

@@ -1,7 +1,7 @@
 //! The headless sim run as the built binary: a run repeats itself, the
 //! thread count does not change it, and the command line ends it as told.
-//! Each test starts the binary with small armies and at most 600 ticks,
-//! one process at a time.
+//! Each test starts the binary with small armies and 600 ticks (the blind
+//! search test 900), one process at a time.
 
 use std::process::Command;
 use std::sync::Mutex;
@@ -41,9 +41,13 @@ fn flanks(envs: &[(&str, &str)], args: &[&str]) -> Run {
 const TICKS: &str = "600";
 
 fn headless(envs: &[(&str, &str)]) -> Run {
+    headless_for(envs, TICKS)
+}
+
+fn headless_for(envs: &[(&str, &str)], ticks: &str) -> Run {
     let mut all = vec![("FL_HASH", "50")];
     all.extend_from_slice(envs);
-    let run = flanks(&all, &["--headless", "--ticks", TICKS, "--seed", "1"]);
+    let run = flanks(&all, &["--headless", "--ticks", ticks, "--seed", "1"]);
     assert_eq!(run.code, Some(0), "the run fails:\n{}", run.out);
     assert!(!run.hashes().is_empty(), "the run prints no hashes:\n{}", run.out);
     run
@@ -84,6 +88,25 @@ fn the_thread_count_changes_nothing() {
     let default = headless(AI);
     let six = headless(&[AI, &[("FL_THREADS", "6")]].concat());
     assert_eq!(default.hashes(), six.hashes(), "FL_THREADS=6 changes the battle");
+}
+
+/// The tower fight on Wall Debug: the garrison of the drum at x = 80 on
+/// its roof, and the knights who storm the drum from the walk, in melee
+/// with the garrison. The garrison's archers search the knights' block.
+/// 900 ticks: with blind search fire on, the shafts they loose differ from
+/// those with it off from tick 817 on.
+const TOWER: &[(&str, &str)] = &[("FL_TEST_PATH", "tower_fight"), ("FL_MAP", "wall_debug")];
+const BLIND_TICKS: &str = "900";
+
+#[test]
+fn blind_search_fire_repeats_on_any_thread_count() {
+    let on = [TOWER, &[("FL_BLIND_SEARCH", "1")]].concat();
+    let (a, b) = (headless_for(&on, BLIND_TICKS), headless_for(&on, BLIND_TICKS));
+    assert_eq!(a.hashes(), b.hashes(), "two runs with blind search fire on differ");
+    let six = headless_for(&[&on[..], &[("FL_THREADS", "6")]].concat(), BLIND_TICKS);
+    assert_eq!(a.hashes(), six.hashes(), "FL_THREADS=6 changes the battle with blind search fire on");
+    let off = headless_for(&[TOWER, &[("FL_BLIND_SEARCH", "0")]].concat(), BLIND_TICKS);
+    assert_ne!(a.hashes().last(), off.hashes().last(), "blind search fire changes nothing in the tower fight");
 }
 
 #[test]

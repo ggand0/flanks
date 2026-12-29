@@ -1,9 +1,9 @@
 //! Arrow projectiles: a SoA pool + instanced draws, never entities
-//! Arrows are real objects — a solved ballistic launch,
+//! Arrows are real objects: a solved ballistic launch,
 //! 30 Hz flight under gravity, and damage applied to whatever body the
 //! shaft actually crosses. No hit rolls at fire time, no accuracy auras:
 //! friendly fire, the high-ground range bonus, and shield facing all
-//! emerge from the flight itself, as they do in M2TW. The one exception:
+//! emerge from the flight itself. The one exception:
 //! a shaft passes through the men of its own regiment (`update_arrows`).
 //!
 //! Ordering contract: `update_arrows` runs after `step_sim` (fresh grid,
@@ -452,7 +452,7 @@ fn miss_clears(line: &Line, tan: f32, vv: f32, spread: f32, lob: bool, terrain: 
         let dir = Vec2::new(line.dir.x * c - line.dir.y * s, line.dir.x * s + line.dir.y * c);
         // A shaft past the vertical falls behind the archer; it is held
         // just short of it.
-        let tan = (elevation + up).min(std::f32::consts::FRAC_PI_2 - 1e-3).tan();
+        let tan = missile::short_of_vertical(elevation + up).tan();
         let vv = vv * (1.0 - slow) * (1.0 - slow);
         let arc_y = |s: f32| line.from.y + s * tan - g * s * s * (1.0 + tan * tan) / (2.0 * vv);
         let apex = tan * vv / (g * (1.0 + tan * tan));
@@ -669,7 +669,7 @@ fn lob_clears(
     // height at s is from.y + slope * s - pull * s * s. A shaft past the
     // vertical falls behind the archer; it is held just short of it.
     let shaft = |up: f32, fast: f32| {
-        let tan = if up == 0.0 { tan } else { (elevation + up).min(std::f32::consts::FRAC_PI_2 - 1e-3).tan() };
+        let tan = if up == 0.0 { tan } else { missile::short_of_vertical(elevation + up).tan() };
         (tan, g * (1.0 + tan * tan) / (2.0 * vv * (1.0 + fast) * (1.0 + fast)))
     };
     let (up, fast) = (miss * missile::ELEVATION_ERR, miss * missile::SPEED_ERR);
@@ -877,18 +877,17 @@ fn passes_block(fine: &crate::town_layout::FineGround, from: Vec2, dir: Vec2, s:
     fine.passes_over(from + dir * s, low) && [next, next + side, next - side].into_iter().all(|q| fine.passes_over(q, low))
 }
 
-/// The men of a list read together in the look out over the battlement
-/// (sim/soldier/fight.rs `pick_quarry`).
+/// The men of a list read together when an archer on the battlement
+/// picks a man (sim/soldier/fight.rs `pick_quarry`, `men_out`).
 pub const OUT_CHUNK: usize = 8;
 
-/// Whether no man of `chunk` can be kept in the look out over the
-/// battlement of an archer at `p` who faces `out`: each stands out of his
-/// reach (`reach2`, squared, with a thousandth to spare), or, once three
-/// are kept, farther off the way he faces than `last`, the cosine of the
-/// third (behind him, or with a smaller cosine by more than a thousandth
-/// of its square). The tests each man gets there turn every
-/// one of them away. False for a short chunk. The same sums for all eight,
-/// with no branch among them.
+/// Whether no man of `chunk` can be kept by an archer on the battlement
+/// at `p` who faces `out`: each stands out of his reach (`reach2`,
+/// squared, with a thousandth to spare), or, once three are kept, farther
+/// off the way he faces than `last`, the cosine of the third (behind him,
+/// or with a smaller cosine by more than a thousandth of its square):
+/// every one of them fails the per-man test in `men_out`. False for a
+/// short chunk. The same sums for all eight, with no branch among them.
 #[inline(never)]
 pub fn none_to_keep(pos: &[Vec3], p: Vec2, out: Vec2, reach2: f32, last: f32, chunk: &[u32]) -> bool {
     if chunk.len() != OUT_CHUNK {
@@ -1090,10 +1089,8 @@ fn update_arrows(
         let r_query = ab.length() * 0.5 + HIT_RADIUS + 0.4;
         let mut best: Option<(f32, usize)> = None;
         // The men of the shooter's own regiment are not struck: they stand
-        // where their own volley leaves and falls, and a regiment that shot
-        // its own ranks would answer every volley with its own dead. Men of
-        // every other regiment, friend or foe, are struck as the shaft
-        // crosses them.
+        // where their own volley leaves and falls. Men of every other
+        // regiment, friend or foe, are struck as the shaft crosses them.
         let own = arrows.group[i];
         grid.for_each_candidate(mid, r_query, |o| {
             if (o.meta & crate::spatial::META_DYING) != 0 {
@@ -1216,12 +1213,12 @@ fn update_arrows(
     }
 
     // Serial damage apply, mirroring the melee pass (sim/damage.rs): the
-    // M2TW missile resolution is armour everywhere (no AP on plain
-    // arrows), shield front + LEFT only, and NO defence skill — a
-    // falling shaft cannot be parried. Friendly fire is real: no team
-    // check anywhere (M2TW-evidenced; only the shooter's own regiment is
-    // passed over in the sweep above), though a friendly kill is not a
-    // "winning exchange" for the shooter's morale.
+    // missile resolution is armour everywhere (no AP on plain arrows),
+    // shield front and left only, and no defence skill: a falling shaft
+    // cannot be parried. Friendly fire is real: no team check anywhere
+    // (only the shooter's own regiment is passed over in the sweep
+    // above), though a friendly kill is not a "winning exchange" for the
+    // shooter's morale.
     let combat_scale = scale.0;
     for h in hits {
         let v = h.victim;
@@ -2425,7 +2422,7 @@ mod tests {
     /// past it from the sill's top to over his bow. From over the outer edge
     /// he sees the whole of a man on the ground 10 m out from the wall's face
     /// and 10 m along it, past the merlon beside him, and has an arc to him;
-    /// from over the inner edge he saw nothing of him.
+    /// from over the inner edge he sees none of him.
     #[test]
     fn a_man_leaning_out_at_a_gap_sees_along_the_wall_past_the_merlons() {
         use crate::town_fill::SLICE;
@@ -2512,5 +2509,113 @@ mod tests {
             }
         }
         assert!(n >= 100, "{n} cover spots");
+    }
+
+    /// Whenever a chunk of eight is passed over whole (`none_to_keep`), the
+    /// per-man test of sim/soldier/fight.rs `men_out` turns every one of the
+    /// eight away: out of the archer's reach, or no nearer the way he faces
+    /// than the third man kept. Men out to half again his reach on every
+    /// side, a third of them just past the edge of the reach and a third
+    /// just past the third man's bearing.
+    #[test]
+    fn a_chunk_passed_over_has_no_man_to_keep() {
+        let reach = 60.0f32;
+        let chunk: Vec<u32> = (0..OUT_CHUNK as u32).collect();
+        let (mut passed, mut read) = (0, 0);
+        for case in 0..5000u32 {
+            let r = |k: u32| crate::units::hash01(case.wrapping_mul(0x9E37_79B9) ^ k.wrapping_mul(0x85EB_CA6B));
+            let p = Vec2::new(r(0) * 40.0 - 20.0, r(1) * 40.0 - 20.0);
+            let out = Vec2::from_angle(r(2) * std::f32::consts::TAU);
+            let last = if r(3) < 0.2 { f32::NEG_INFINITY } else { r(4) * 2.0 - 1.0 };
+            let pos: Vec<Vec3> = chunk
+                .iter()
+                .map(|&m| {
+                    let (a, d) = (r(10 + 2 * m), r(11 + 2 * m));
+                    let to = match m % 3 {
+                        0 => Vec2::from_angle(a * std::f32::consts::TAU) * reach * (1.0 + 0.005 * d),
+                        1 if last.is_finite() => {
+                            let side = if a < 0.5 { 1.0 } else { -1.0 };
+                            out.rotate(Vec2::from_angle(side * (last.acos() + d * 0.004))) * reach * a
+                        }
+                        _ => Vec2::from_angle(a * std::f32::consts::TAU) * d * 1.5 * reach,
+                    };
+                    Vec3::new(p.x + to.x, 0.0, p.y + to.y)
+                })
+                .collect();
+            let keeps = |m: &u32| {
+                let to = pos[*m as usize].xz() - p;
+                to.normalize_or_zero().dot(out) > last && to.length_squared() <= reach * reach
+            };
+            if none_to_keep(&pos, p, out, reach * reach, last, &chunk) {
+                assert!(!chunk.iter().any(keeps), "case {case}: a man of the chunk passed over is kept");
+                passed += 1;
+            } else {
+                read += 1;
+            }
+        }
+        assert!(passed > 200 && read > 200, "{passed} chunks passed over, {read} read");
+    }
+
+    /// What one level shaft strikes, by the struck man's team and kind: the
+    /// shaft of regiment `by` flies at the height of the men's middles
+    /// along a line through an archer of regiment 0 (team 0) 2 m ahead of
+    /// it and a man of regiment 1 (team `team`) 2 m behind him.
+    fn strikes(team: u8, by: u32) -> [[u32; crate::unit_types::NUM_KINDS]; 2] {
+        use crate::unit_types::{KIND_ARCHER, KIND_LIGHT};
+        use bevy::ecs::system::RunSystemOnce;
+        bevy::tasks::ComputeTaskPool::get_or_init(bevy::tasks::TaskPool::default);
+        bevy::tasks::AsyncComputeTaskPool::get_or_init(bevy::tasks::TaskPool::default);
+        let terrain = build_terrain(MapKind::Grassland);
+        let mut units = crate::units::Units::default();
+        crate::units::push_unit(&mut units, &terrain, 0, 0, KIND_ARCHER, 0, 0.0, 10.0, Vec2::ZERO);
+        crate::units::push_unit(&mut units, &terrain, 1, team, KIND_LIGHT, 1, 0.0, 12.0, Vec2::ZERO);
+        assert_eq!((units.pos[0].xz(), units.pos[1].xz()), (Vec2::new(0.0, 10.0), Vec2::new(0.0, 12.0)), "both men on the shaft's line");
+        let list = vec![
+            crate::orders::GroupData::new(0, KIND_ARCHER, Vec2::new(0.0, 10.0), 1),
+            crate::orders::GroupData::new(team, KIND_LIGHT, Vec2::new(0.0, 12.0), 1),
+        ];
+        let mut grid = crate::spatial::SpatialGrid::default();
+        grid.rebuild(&units.pos_prev, &units.vel, &units.team, &units.kind, &units.group, &units.death_t, &units.pose, &units.stood, &[false; 2]);
+        let y = 0.5 * (units.pos[0].y + units.pos[1].y);
+        let spawn = ArrowSpawn { pos: Vec3::new(0.0, y, 8.0), vel: Vec3::Z * 30.0, team: list[by as usize].team, group: by, shooter: 0, lob: false };
+        let mut time = Time::<()>::default();
+        time.advance_by(std::time::Duration::from_secs_f64(1.0 / 30.0));
+        let mut world = World::new();
+        world.insert_resource(Arrows::default());
+        world.insert_resource(ArrowSpawns(vec![vec![spawn]]));
+        world.insert_resource(units);
+        world.insert_resource(crate::orders::Groups { list });
+        world.insert_resource(grid);
+        world.insert_resource(terrain);
+        world.insert_resource(crate::sim::CombatScale::default());
+        world.insert_resource(crate::combat::CombatStats::default());
+        world.insert_resource(ArrowStats::default());
+        world.insert_resource(StuckArrows::default());
+        world.insert_resource(RegTracks::default());
+        world.insert_resource(ArrowMarks::default());
+        world.insert_resource(time);
+        for _ in 0..10 {
+            world.run_system_once(update_arrows).expect("the arrows' step runs");
+            if world.resource::<Arrows>().len() == 0 {
+                break;
+            }
+        }
+        assert_eq!(world.resource::<Arrows>().len(), 0, "the shaft ended within 10 m");
+        world.resource::<ArrowStats>().struck
+    }
+
+    /// A shaft flies through a man of its own regiment standing in its path
+    /// and strikes the man behind him, of a friendly regiment or the
+    /// enemy's. A shaft of the man's regiment behind strikes the man ahead.
+    #[test]
+    fn a_shaft_passes_through_its_own_regiment_and_strikes_the_next_man() {
+        use crate::unit_types::{KIND_ARCHER, KIND_LIGHT};
+        let (archer, behind) = (KIND_ARCHER as usize, KIND_LIGHT as usize);
+        for team in [0u8, 1] {
+            let s = strikes(team, 0);
+            assert_eq!((s[0][archer], s[team as usize][behind]), (0, 1), "the man behind of team {team}");
+            let s = strikes(team, 1);
+            assert_eq!((s[0][archer], s[team as usize][behind]), (1, 0), "the shaft of the man behind, team {team}");
+        }
     }
 }

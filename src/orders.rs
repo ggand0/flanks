@@ -387,8 +387,7 @@ pub struct GroupData {
     /// The regiment has a live fire solution this tick (archers:
     /// target in range, not marching, not in melee, arrows left, and in a
     /// search a clear man of a searched block, or with blind search fire on
-    /// any living man of one) —
-    /// drives the unit card's firing indicator, M2TW-style.
+    /// any living man of one). It drives the unit card's firing indicator.
     pub firing: bool,
     /// Its stand-off under an attack order (archers; sim/job.rs).
     pub standoff: StandoffState,

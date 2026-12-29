@@ -565,10 +565,7 @@ fn loose(f: &Field, s: &mut Soldier, st: &Step, out: &mut ChunkOut, shot: &crate
     // the launch's elevation (`missile::scatter`).
     let err = err * missile::scatter(vel.y.atan2(vel.xz().length()));
     let draw = |a: u32, b: u32| h(a) + h(b) - 1.0;
-    let heading = vel.x.atan2(vel.z) + draw(0x3B7F, 0x45A3) * err;
-    let elevation = vel.y.atan2(vel.xz().length()) + draw(0x5DC1, 0x6B8D) * err * missile::ELEVATION_ERR;
-    let speed = vel.length() * (1.0 + draw(0x7A31, 0x8C4F) * err * missile::SPEED_ERR);
-    let vel = Vec3::new(heading.sin() * elevation.cos(), elevation.sin(), heading.cos() * elevation.cos()) * speed;
+    let vel = missed_launch(vel, err, [draw(0x3B7F, 0x45A3), draw(0x5DC1, 0x6B8D), draw(0x7A31, 0x8C4F)]);
     out.arrows.push(crate::arrows::ArrowSpawn { pos: from, vel, team: team[i], group: group[i], shooter: i as u32, lob });
     *s.ammo = s.ammo.saturating_sub(1);
     *s.swing = crate::units::SWING_RECOVER;
@@ -579,6 +576,22 @@ fn loose(f: &Field, s: &mut Soldier, st: &Step, out: &mut ChunkOut, shot: &crate
             * (0.8 + 0.25 * h(0x77F1)))
             .min(255.0)
             as u8;
+}
+
+/// The launch `vel` turned by the bow's miss `err` (radians, the elevation's
+/// scatter in it, `missile::scatter`): `draws`, each in -1..1, turn its
+/// heading by `err` times the first and its elevation by `err` times the
+/// second (`missile::ELEVATION_ERR`), held short of the vertical as the
+/// solver reads it (`missile::short_of_vertical`), and make it faster or
+/// slower by `err` times the third as a share (`missile::SPEED_ERR`).
+#[inline]
+fn missed_launch(vel: Vec3, err: f32, draws: [f32; 3]) -> Vec3 {
+    use crate::unit_types::missile;
+    let [turn, rise, fast] = draws;
+    let heading = vel.x.atan2(vel.z) + turn * err;
+    let elevation = missile::short_of_vertical(vel.y.atan2(vel.xz().length()) + rise * err * missile::ELEVATION_ERR);
+    let speed = vel.length() * (1.0 + fast * err * missile::SPEED_ERR);
+    Vec3::new(heading.sin() * elevation.cos(), elevation.sin(), heading.cos() * elevation.cos()) * speed
 }
 
 /// The drift an archer of regiment `gi` leads a shot at regiment `b` for:
@@ -1390,7 +1403,7 @@ fn men_out(f: &Field, p: Vec2, out: Vec2, my_team: u8, reach2: f32, shot: &crate
 /// In a search with blind search fire on (`Field::blind_search`), with no
 /// man he may shoot and sees: a random living man of a searched block with
 /// a point clear of friends he has an arc to (`blind_point`), QUARRY_TRIES
-/// points in all, round the blocks with living men, the nearest first. He
+/// points in all, around the blocks with living men, the nearest first. He
 /// draws facing that man; the loose is at a point of the block, not at him
 /// (`loose`). None otherwise, and at once with the fire off.
 #[inline]
@@ -1976,7 +1989,7 @@ mod tests {
     }
 
     /// With a friend's block over all of the enemy's and a shaft's reach
-    /// round it, he picks nobody, and a loose at the hidden man lets the
+    /// around it, he picks nobody, and a loose at the hidden man lets the
     /// draw go with no arrow.
     #[test]
     fn a_searching_archer_never_lobs_blind_among_friends() {
@@ -2081,5 +2094,97 @@ mod tests {
             bed.other_blocks[0] = vec![(1, Vec2::ZERO)];
             assert_eq!(looses(&mut bed, &shot, tick, 1).0.len(), 1, "tick {tick}: one of the other blocks");
         }
+    }
+
+    /// The steepest lob the solver gives, turned up by the widest miss a
+    /// blind shot has there, leaves short of the vertical and the way the
+    /// lob was aimed, turned either way in heading or not, and fast, slow or
+    /// neither.
+    #[test]
+    fn a_lob_turned_up_by_the_widest_miss_leaves_short_of_the_vertical() {
+        use crate::unit_types::missile;
+        let (up, flat) = (missile::ELEVATION_MAX.to_radians(), Vec2::new(0.6, -0.8));
+        let solved = Vec3::new(flat.x * up.cos(), up.sin(), flat.y * up.cos()) * 30.0;
+        let bow = crate::unit_types::missile_of(KIND_ARCHER).expect("a bow");
+        let err = bow.aim_err * missile::SIGHT_ERR[0] * missile::scatter(solved.y.atan2(solved.xz().length()));
+        assert!(up + err * missile::ELEVATION_ERR > std::f32::consts::FRAC_PI_2, "the widest miss turns the lob past the vertical");
+        for turn in [-1.0, 0.0, 1.0] {
+            for fast in [-1.0, 0.0, 1.0] {
+                let vel = missed_launch(solved, err, [turn, 1.0, fast]);
+                let elevation = vel.y.atan2(vel.xz().length());
+                assert!(elevation < std::f32::consts::FRAC_PI_2, "turn {turn}, fast {fast}: {} degrees", elevation.to_degrees());
+                assert!(vel.xz().dot(flat) > 0.0, "turn {turn}, fast {fast}: the shaft leaves back over the archer");
+            }
+        }
+    }
+
+    /// A shot well inside the band leaves as the miss's three turns give it,
+    /// bit for bit: the bound short of the vertical leaves it alone.
+    #[test]
+    fn a_mid_range_miss_is_the_unbounded_turn() {
+        use crate::unit_types::missile;
+        let up = 30f32.to_radians();
+        let solved = Vec3::new(0.8 * up.cos(), up.sin(), 0.6 * up.cos()) * 35.0;
+        let bow = crate::unit_types::missile_of(KIND_ARCHER).expect("a bow");
+        let err = bow.aim_err * missile::SIGHT_ERR[2] * missile::scatter(up);
+        let (turn, rise, fast) = (0.3, -0.2, 0.1);
+        let heading = solved.x.atan2(solved.z) + turn * err;
+        let elevation = solved.y.atan2(solved.xz().length()) + rise * err * missile::ELEVATION_ERR;
+        let speed = solved.length() * (1.0 + fast * err * missile::SPEED_ERR);
+        let free = Vec3::new(heading.sin() * elevation.cos(), elevation.sin(), heading.cos() * elevation.cos()) * speed;
+        assert_eq!(missed_launch(solved, err, [turn, rise, fast]).to_array().map(f32::to_bits), free.to_array().map(f32::to_bits));
+    }
+
+    /// The three men an archer keeps in the look out over the battlement
+    /// (`men_out`) are the three a plain scan keeps, which puts every man of
+    /// the lists through the same test with no chunk passed over: men out to
+    /// half again his reach on every side of him, a tenth of them dead,
+    /// lists of no man, under a chunk, of one, two or three chunks and
+    /// between, one to three blocks in three orders, in a search and out of
+    /// one.
+    #[test]
+    fn men_out_keeps_the_men_a_plain_scan_keeps() {
+        const PER: usize = 24;
+        let mut men = vec![Man { team: 0, kind: KIND_ARCHER, group: 0, feet: Vec3::ZERO }];
+        men.extend((0..3 * PER).map(|k| Man { team: 1, kind: KIND_LIGHT, group: 1 + (k / PER) as u32, feet: Vec3::ZERO }));
+        let mut bed = Bed::new(MapKind::Grassland, 4, &men);
+        let (reach, lens) = (60.0f32, [0, 3, 7, 8, 9, 15, 16, 17, 24]);
+        let last = QUARRY_TRIES as usize - 1;
+        let mut passed = 0;
+        for case in 0..400u32 {
+            let r = |k: u32| crate::units::hash01(case.wrapping_mul(0x9E37_79B9) ^ k.wrapping_mul(0x85EB_CA6B));
+            let p = Vec2::new(r(0) * 40.0 - 20.0, r(1) * 40.0 - 20.0);
+            let out = Vec2::from_angle(r(2) * std::f32::consts::TAU);
+            for m in 1..men.len() {
+                let k = 10 + 3 * m as u32;
+                let to = Vec2::from_angle(r(k) * std::f32::consts::TAU) * r(k + 1) * 1.5 * reach;
+                bed.units.pos_prev[m] = Vec3::new(p.x + to.x, 0.0, p.y + to.y);
+                bed.units.death_t[m] = u8::from(r(k + 2) < 0.1);
+            }
+            for b in 1..4 {
+                let len = lens[(r(4 + b as u32) * lens.len() as f32) as usize];
+                let list: Vec<u32> = (0..len).map(|k| (1 + (b - 1) * PER + k) as u32).collect();
+                (bed.target_members[b], bed.clear_members[b]) = (list.clone(), list);
+            }
+            let order = [[1u32, 2, 3], [3, 1, 2], [2, 3, 1]][(r(8) * 3.0) as usize];
+            let blocks = &order[..1 + (r(9) * 3.0) as usize];
+            let shot = ShootAt { c: Vec2::ZERO, vel: Vec2::ZERO, r: 0.0, t: blocks[0] as usize, search: r(3) < 0.5 };
+            let f = bed.field();
+            let mut plain = [(f32::NEG_INFINITY, u32::MAX); QUARRY_TRIES as usize];
+            for &b in blocks {
+                for chunk in f.target_members[b as usize].chunks(crate::arrows::OUT_CHUNK) {
+                    passed += usize::from(crate::arrows::none_to_keep(f.pos_prev, p, out, reach * reach, plain[last].0, chunk));
+                    for &m in chunk {
+                        let c = (f.pos_prev[m as usize].xz() - p).normalize_or_zero().dot(out);
+                        if c > plain[last].0 && quarry_ok(&f, p, 0, reach * reach, &shot, blocks, m) {
+                            plain[last] = (c, m);
+                            plain.sort_by(|x, y| y.0.total_cmp(&x.0));
+                        }
+                    }
+                }
+            }
+            assert_eq!(men_out(&f, p, out, 0, reach * reach, &shot, blocks), plain, "case {case}");
+        }
+        assert!(passed > 100, "{passed} chunks passed over in all");
     }
 }
