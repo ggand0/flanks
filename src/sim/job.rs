@@ -31,8 +31,9 @@ pub(crate) struct ShootAt {
     /// The men shoot the clear men of the regiment's `search_blocks`
     /// (sim/mod.rs `clear_members`, sim/soldier/fight.rs `pick_quarry`): the
     /// target is in melee, or coming for the regiment. A man who looks for
-    /// a new one picks none he does not see, unless the battle's set-up
-    /// turns blind search fire on (sim/soldier/mod.rs `Field::blind_search`).
+    /// one picks none he does not see; with blind fire on
+    /// (sim/soldier/mod.rs `Field::blind_fire`) and none he sees, he lobs
+    /// blind at a point of a searched block clear of his friends.
     pub(crate) search: bool,
 }
 
@@ -293,11 +294,11 @@ pub struct TickJob {
     /// (`BattleConfig::engage_near`): a soldier standing at his place goes
     /// for an enemy he sees, and his comrades follow him.
     pub(crate) engage_near: bool,
-    /// The battle's set-up turns on "Blind search fire"
-    /// (`BattleConfig::blind_search`): in a search, an archer who finds no
-    /// man he may shoot at and sees lobs blind at a point clear of the
-    /// searched block's `clear_blocks`.
-    pub(crate) blind_search: bool,
+    /// The battle's set-up option "Blind fire" (`BattleConfig::blind_fire`):
+    /// on, archers shoot at enemies they do not see, in a search at a point
+    /// clear of the searched block's `clear_blocks`; off, at none
+    /// (sim/soldier/mod.rs `Field::blind_fire`).
+    pub(crate) blind_fire: bool,
     pub(crate) tick_seed: u32,
     pub(crate) tick: u32,
     pub(crate) bounds_min: Vec2,
@@ -433,7 +434,7 @@ pub(crate) fn prepare_tick(
     dt: f32,
     combat_scale: f32,
     engage_near: bool,
-    blind_search: bool,
+    blind_fire: bool,
     tick: u32,
 ) {
     // A job kept from another battle remembers that battle's regiments:
@@ -451,7 +452,7 @@ pub(crate) fn prepare_tick(
     job.dt = dt;
     job.combat_scale = combat_scale;
     job.engage_near = engage_near;
-    job.blind_search = blind_search;
+    job.blind_fire = blind_fire;
     job.terrain = Some(terrain_arc.clone());
     let terrain: &Terrain = terrain_arc;
 
@@ -475,7 +476,7 @@ pub(crate) fn prepare_tick(
         &job.clear_members,
         &mut job.archer_scans,
         kept_clear_blocks,
-        blind_search,
+        blind_fire,
         tick,
     );
     let t3 = std::time::Instant::now();
@@ -1643,7 +1644,7 @@ fn archer_fire_solutions(
     clear_members: &[Vec<u32>],
     scans: &mut Vec<ArcherScan>,
     kept_clear_blocks: Vec<Vec<ClearBlock>>,
-    blind_search: bool,
+    blind_fire: bool,
     tick: u32,
 ) -> FireSolutions {
     let n_groups = groups.list.len();
@@ -1673,14 +1674,14 @@ fn archer_fire_solutions(
         .collect();
     // The card's firing mark: a fire solution, arrows to spend on it and,
     // in a search, clear men to shoot (the lists of the last tick run) or,
-    // with blind search fire on, a searched block with living men, which
-    // his men lob blind at (soldier/fight.rs `blind_quarry`).
+    // with blind fire on, a searched block with living men, which his men
+    // lob blind at (soldier/fight.rs `blind_quarry`).
     for (g, s) in shoot_at.iter().enumerate() {
         let has_men = s.as_ref().is_some_and(|s| {
             !s.search
                 || search_blocks[g]
                     .iter()
-                    .any(|&b| (blind_search && groups.list[b as usize].count > 0) || clear_members.get(b as usize).is_some_and(|m| !m.is_empty()))
+                    .any(|&b| (blind_fire && groups.list[b as usize].count > 0) || clear_members.get(b as usize).is_some_and(|m| !m.is_empty()))
         });
         groups.list[g].firing = has_men && groups.list[g].ammo_left > 0;
     }
@@ -2512,12 +2513,12 @@ mod tests {
     }
 
     /// Archers whose only enemy in range is in melee and has no clear man
-    /// show as firing only with blind search fire on; with a clear man they
+    /// show as firing only with blind fire on; with a clear man they
     /// do with it on or off, and with no arrows with neither.
     #[test]
     fn a_unit_that_only_lobs_blind_shows_as_firing() {
         let terrain = build_terrain(MapKind::Grassland);
-        let firing = |blind_search: bool, clear: &[u32], arrows: u32| {
+        let firing = |blind_fire: bool, clear: &[u32], arrows: u32| {
             let mut archers = holder(Vec2::ZERO, Vec2::ZERO);
             (archers.floor, archers.ammo_left) = (terrain.height_at(0.0, 0.0), arrows);
             let at = Vec2::new(0.0, 60.0);
@@ -2527,7 +2528,7 @@ mod tests {
             let mut groups = Groups { list: vec![archers, enemy] };
             let tracks = crate::arrows::RegTracks::default();
             let members = [Vec::new(), clear.to_vec()];
-            let fire = archer_fire_solutions(&mut groups, &tracks, &terrain, None, &[false; 2], &[false, true], &members, &mut Vec::new(), Vec::new(), blind_search, 0);
+            let fire = archer_fire_solutions(&mut groups, &tracks, &terrain, None, &[false; 2], &[false, true], &members, &mut Vec::new(), Vec::new(), blind_fire, 0);
             assert_eq!((fire.shoot_at[0].as_ref().map(|s| (s.t, s.search)), &fire.search_blocks[0][..]), (Some((1, true)), &[1][..]), "the archers search the enemy");
             groups.list[0].firing
         };

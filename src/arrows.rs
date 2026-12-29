@@ -94,6 +94,9 @@ pub struct ArrowSpawn {
     /// arrow log (`arrow_log`).
     pub shooter: u32,
     pub lob: bool,
+    /// Loosed at a man or a point the shooter does not see (sim/soldier
+    /// fight.rs `loose`), for the tally (`ArrowStats::unseen_total`).
+    pub unseen: bool,
 }
 
 #[derive(Resource, Default)]
@@ -186,6 +189,9 @@ pub struct ArrowStats {
     pub loosed_total: u64,
     /// Arrows loosed since the battle's start, by the shooters' team.
     pub loosed_team: [u64; 2],
+    /// Of `loosed_total`, those loosed at a man or a point the shooter does
+    /// not see (`ArrowSpawn::unseen`).
+    pub unseen_total: u64,
     pub struck: [[u32; crate::unit_types::NUM_KINDS]; 2],
     pub wounded: [[u32; crate::unit_types::NUM_KINDS]; 2],
     pub killed: [[u32; crate::unit_types::NUM_KINDS]; 2],
@@ -1000,6 +1006,7 @@ fn update_arrows(
             stats.loosed += 1;
             stats.loosed_total += 1;
             stats.loosed_team[(s.team as usize).min(1)] += 1;
+            stats.unseen_total += u64::from(s.unseen);
             if let Some(se) = sounds.as_deref_mut() {
                 se.push_loose(s.group, s.pos);
             }
@@ -1651,13 +1658,13 @@ mod tests {
     #[test]
     fn a_reset_leaves_no_arrow_and_an_empty_tally() {
         let (mut arrows, mut stuck) = (Arrows::default(), StuckArrows::default());
-        let spawn = ArrowSpawn { pos: Vec3::ZERO, vel: Vec3::Y, team: 0, group: 0, shooter: 0, lob: false };
+        let spawn = ArrowSpawn { pos: Vec3::ZERO, vel: Vec3::Y, team: 0, group: 0, shooter: 0, lob: false, unseen: true };
         let mut spawns = ArrowSpawns(vec![vec![spawn]]);
-        let mut stats = ArrowStats { loosed: 1, landed: 2, hits: 3, dropped: 4, loosed_total: 5, loosed_team: [6, 7], ..default() };
+        let mut stats = ArrowStats { loosed: 1, landed: 2, hits: 3, dropped: 4, loosed_total: 5, loosed_team: [6, 7], unseen_total: 8, ..default() };
         (stats.struck[1][0], stats.wounded[1][0], stats.killed[1][0]) = (3, 2, 1);
         reset(&mut arrows, &mut spawns, &mut stuck, &mut stats);
         assert!(arrows.len() == 0 && spawns.0.iter().all(|b| b.is_empty()) && stuck.data.is_empty());
-        assert_eq!((stats.loosed, stats.landed, stats.hits, stats.dropped, stats.loosed_total, stats.loosed_team), (0, 0, 0, 0, 0, [0, 0]));
+        assert_eq!((stats.loosed, stats.landed, stats.hits, stats.dropped, stats.loosed_total, stats.loosed_team, stats.unseen_total), (0, 0, 0, 0, 0, [0, 0], 0));
         assert!([stats.struck, stats.wounded, stats.killed].iter().flatten().flatten().all(|&n| n == 0));
     }
 
@@ -2561,6 +2568,15 @@ mod tests {
     /// along a line through an archer of regiment 0 (team 0) 2 m ahead of
     /// it and a man of regiment 1 (team `team`) 2 m behind him.
     fn strikes(team: u8, by: u32) -> [[u32; crate::unit_types::NUM_KINDS]; 2] {
+        let world = fly(team, &[(by, false)]);
+        assert_eq!(world.resource::<Arrows>().len(), 0, "the shaft ended within 10 m");
+        world.resource::<ArrowStats>().struck
+    }
+
+    /// Ten ticks of the arrows' step, or until no shaft flies, over the
+    /// scene of `strikes`: one level shaft for each of `shafts`, of
+    /// regiment `by` and loosed unseen or not.
+    fn fly(team: u8, shafts: &[(u32, bool)]) -> World {
         use crate::unit_types::{KIND_ARCHER, KIND_LIGHT};
         use bevy::ecs::system::RunSystemOnce;
         bevy::tasks::ComputeTaskPool::get_or_init(bevy::tasks::TaskPool::default);
@@ -2577,12 +2593,15 @@ mod tests {
         let mut grid = crate::spatial::SpatialGrid::default();
         grid.rebuild(&units.pos_prev, &units.vel, &units.team, &units.kind, &units.group, &units.death_t, &units.pose, &units.stood, &[false; 2]);
         let y = 0.5 * (units.pos[0].y + units.pos[1].y);
-        let spawn = ArrowSpawn { pos: Vec3::new(0.0, y, 8.0), vel: Vec3::Z * 30.0, team: list[by as usize].team, group: by, shooter: 0, lob: false };
+        let spawns = shafts
+            .iter()
+            .map(|&(by, unseen)| ArrowSpawn { pos: Vec3::new(0.0, y, 8.0), vel: Vec3::Z * 30.0, team: list[by as usize].team, group: by, shooter: 0, lob: false, unseen })
+            .collect();
         let mut time = Time::<()>::default();
         time.advance_by(std::time::Duration::from_secs_f64(1.0 / 30.0));
         let mut world = World::new();
         world.insert_resource(Arrows::default());
-        world.insert_resource(ArrowSpawns(vec![vec![spawn]]));
+        world.insert_resource(ArrowSpawns(vec![spawns]));
         world.insert_resource(units);
         world.insert_resource(crate::orders::Groups { list });
         world.insert_resource(grid);
@@ -2600,8 +2619,17 @@ mod tests {
                 break;
             }
         }
-        assert_eq!(world.resource::<Arrows>().len(), 0, "the shaft ended within 10 m");
-        world.resource::<ArrowStats>().struck
+        world
+    }
+
+    /// The tally counts a shaft loosed at a man the shooter does not see
+    /// among the unseen ones, and one at a man he sees only among those
+    /// loosed.
+    #[test]
+    fn the_tally_counts_a_shaft_loosed_unseen() {
+        let world = fly(1, &[(0, true), (0, false)]);
+        let stats = world.resource::<ArrowStats>();
+        assert_eq!((stats.loosed_total, stats.unseen_total), (2, 1));
     }
 
     /// A shaft flies through a man of its own regiment standing in its path

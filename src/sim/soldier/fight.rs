@@ -436,11 +436,12 @@ fn draw(f: &Field, s: &mut Soldier, st: &Step, out: &mut ChunkOut, desired: &mut
 
 /// The loose: an arrow at the man he drew at, led for his block's drift,
 /// leaving the bow off the solved launch by the bow's miss for how much of
-/// the man he sees, and the reload. In a search with blind search fire on
-/// (`Field::blind_search`), an arrow at a clear man he sees, else at a
-/// point of the man's block clear of friends (`blind_point`), else none;
-/// and with his regiment not searching, none at a man he does not see of a
-/// block it does not shoot at.
+/// the man he sees, and the reload. With blind fire off
+/// (`Field::blind_fire`), none at a man he does not see. With it on, in a
+/// search an arrow at a clear man he sees, else at a point of the man's
+/// block clear of friends (`blind_point`), else none; and with his
+/// regiment not searching, none at a man he does not see of a block it
+/// does not shoot at.
 /// Out of line: it runs once an arrow, and `draw` runs every tick of every
 /// drawing man.
 #[inline(never)]
@@ -463,18 +464,19 @@ fn loose(f: &Field, s: &mut Soldier, st: &Step, out: &mut ChunkOut, shot: &crate
     // Aim: the man he drew at (every man has his own aim target) while he
     // lives, else another man of the block; the footprint-disc spot stands
     // in only if every member died this tick. A man he does not see at all
-    // he cannot aim at: he knows where the man's unit stands, not where its
-    // men are, and shoots at a random point of the unit's block at its
-    // floor; where no arc reaches that point (it lies in the stone the
-    // block stands against, or under the battlement below him), at the man
-    // he drew at, as his pick found an arc to him (`can_hit`). Then a lead
-    // for the block's drift over the flight. Whether he may shoot that man
-    // was settled when he picked him (`pick_quarry`: in a search, a new
-    // pick is a man he sees, unless the battle's set-up turns blind search
-    // fire on, `Field::blind_search`): the loose does not ask it again of
-    // what his regiment shoots at now, which can change in the draw's second
-    // and a half (sim/job.rs `bows_target`). With blind search fire on it
-    // does, his regiment searching (`blind` below) or not (`left`).
+    // he cannot aim at: with blind fire off he looses no arrow at him,
+    // whether the man went behind a wall in the draw or stands in for one
+    // who died in it. With it on he knows where the man's unit stands, not
+    // where its men are, and shoots at a random point of the unit's block
+    // at its floor; where no arc reaches that point (it lies in the stone
+    // the block stands against, or under the battlement below him), at the
+    // man he drew at, as his pick found an arc to him (`can_hit`). Then a
+    // lead for the block's drift over the flight. Whether he may shoot that
+    // man was settled when he picked him (`pick_quarry`): the loose does not
+    // ask it again of what his regiment shoots at now, which can change in
+    // the draw's second and a half (sim/job.rs `bows_target`), except for a
+    // man he does not see with blind fire on, his regiment searching
+    // (`blind` below) or not (`left`).
     let q = *s.quarry as usize;
     let man = if q < pos_prev.len() && team[q] != team[i] && f.death_snap[q] == 0 {
         Some(q)
@@ -500,7 +502,8 @@ fn loose(f: &Field, s: &mut Soldier, st: &Step, out: &mut ChunkOut, shot: &crate
         }
     };
     let drift = man.map_or(shot.vel, |m| drift_of(f, group[i] as usize, shot, group[m]));
-    // In a search with blind search fire on, he shoots straight at a man
+    let hidden = sees == 0;
+    // In a search with blind fire on, he shoots straight at a man
     // only while he sees him and the man is clear of friends, or is a man
     // of the other blocks his regiment may shoot, which are in no melee
     // (`other_quarry`). Any other shot is a blind one at a point of the
@@ -512,15 +515,15 @@ fn loose(f: &Field, s: &mut Soldier, st: &Step, out: &mut ChunkOut, shot: &crate
             && (f.clear_members[group[m] as usize].binary_search(&(m as u32)).is_ok()
                 || f.other_blocks[group[i] as usize].iter().any(|o| o.0 == group[m]))
     };
-    let blind = shot.search && f.blind_search && !man.is_some_and(aimed);
-    // With blind search fire on he may have drawn at a man he does not see
+    let blind = shot.search && f.blind_fire && !man.is_some_and(aimed);
+    // With blind fire on he may have drawn at a man he does not see
     // of a searched block, and his regiment stopped searching in the draw. A
     // blind shot is aimed at a block, not at a man, and whether a block is
     // shot at is his regiment's choice at the loose: he looses none at a
     // block it shoots at no more.
-    let left = f.blind_search
+    let left = f.blind_fire
         && !shot.search
-        && sees == 0
+        && hidden
         && man.is_some_and(|m| group[m] as usize != shot.t && f.other_blocks[group[i] as usize].iter().all(|o| o.0 != group[m]));
     let sees = if blind { 0 } else { sees };
     // The bow's miss for how much of the man he sees: no shot whose
@@ -540,7 +543,7 @@ fn loose(f: &Field, s: &mut Soldier, st: &Step, out: &mut ChunkOut, shot: &crate
         };
         arc_to(f, i, p, (from, start), aim, to_floor, sees).map(|(vel, lob)| (from, vel, lob))
     };
-    let solved = if left {
+    let solved = if left || (hidden && !f.blind_fire) {
         None
     } else if blind {
         man.map(|m| group[m])
@@ -550,9 +553,10 @@ fn loose(f: &Field, s: &mut Soldier, st: &Step, out: &mut ChunkOut, shot: &crate
         launch(base, floor).or_else(|| man.filter(|_| unit_block.is_some()).and_then(|m| launch(pos_prev[m].xz(), None)))
     };
     // No arc reaches the man without striking the ground, the wall or its
-    // battlements first (he or his man moved in the draw), a blind shot
-    // finds no point, or his regiment has left the block: he lowers the bow
-    // and draws at another man.
+    // battlements first (he or his man moved in the draw), he does not see
+    // the man with blind fire off, a blind shot finds no point, or his
+    // regiment has left the block: he lowers the bow and draws at another
+    // man.
     let Some((from, vel, lob)) = solved else {
         *s.quarry = u32::MAX;
         *s.swing = crate::units::SWING_RECOVER;
@@ -566,7 +570,7 @@ fn loose(f: &Field, s: &mut Soldier, st: &Step, out: &mut ChunkOut, shot: &crate
     let err = err * missile::scatter(vel.y.atan2(vel.xz().length()));
     let draw = |a: u32, b: u32| h(a) + h(b) - 1.0;
     let vel = missed_launch(vel, err, [draw(0x3B7F, 0x45A3), draw(0x5DC1, 0x6B8D), draw(0x7A31, 0x8C4F)]);
-    out.arrows.push(crate::arrows::ArrowSpawn { pos: from, vel, team: team[i], group: group[i], shooter: i as u32, lob });
+    out.arrows.push(crate::arrows::ArrowSpawn { pos: from, vel, team: team[i], group: group[i], shooter: i as u32, lob, unseen: hidden || blind });
     *s.ammo = s.ammo.saturating_sub(1);
     *s.swing = crate::units::SWING_RECOVER;
     // Reload: the M2TW volley cycle is animation-bound at
@@ -612,7 +616,7 @@ fn led(base: Vec2, drift: Vec2, p: Vec2) -> Vec2 {
     base + drift * (base.distance(p) / 30.0)
 }
 
-/// Try `k` of a blind shot in a search (`Field::blind_search`): where
+/// Try `k` of a blind shot in a search (`Field::blind_fire`): where
 /// archer `i` at `p` looses from, his launch and whether it is the lob, at
 /// a random point of enemy regiment `b`'s block, led for `drift` as `loose`
 /// leads. None when the block is broken, when the point lies out of his
@@ -1238,9 +1242,11 @@ fn looks(tick: u32, i: usize) -> bool {
 /// one loose of a blind shot in a search (`blind_quarry`, `loose`).
 const QUARRY_TRIES: u32 = 3;
 
-/// Whether `m` is a man this archer may shoot: an enemy of a block his
-/// regiment shoots at, alive, within his reach and, in a search, among
-/// his block's clear men (sim/mod.rs `clear_members`).
+/// Whether `m` is a man this archer may shoot as far as his regiment's
+/// fire goes: an enemy of a block his regiment shoots at, alive, within
+/// his reach and, in a search, among his block's clear men (sim/mod.rs
+/// `clear_members`). Whether he sees him is asked apart (`sight`,
+/// `unseen_ok`).
 #[inline]
 fn quarry_ok(
     f: &Field,
@@ -1268,10 +1274,11 @@ fn quarry_ok(
 /// nearest block with such men first, a few tries a look and a look every
 /// few ticks; with no arc among those, as many of its men nearest the way
 /// he looks out over his battlement, and only then another regiment's;
-/// and with none of those, in a search with blind search fire on, a man of
-/// a searched block he lobs blind at (`blind_quarry`). None: he waits with
-/// the bow down. With the man, whether his shot at him is the lob
-/// (`arrows::solve_shot`).
+/// and with none of those, in a search with blind fire on, a man of a
+/// searched block he lobs blind at (`blind_quarry`). A man he does not see
+/// serves only with blind fire on (`Field::blind_fire`) and out of a
+/// search. None: he waits with the bow down. With the man, whether his
+/// shot at him is the lob (`arrows::solve_shot`).
 #[inline]
 fn pick_quarry(
     f: &Field,
@@ -1294,11 +1301,16 @@ fn pick_quarry(
     };
     let keeps =
         crate::units::hash01((i as u32).wrapping_mul(0x9E37) ^ 0x1B3D) < KEEP_QUARRY_SHARE;
-    if keeps
-        && quarry_ok(f, p, my_team, reach2, shot, blocks, *s.quarry)
-        && let Some(lob) = tried(f, i, *s.quarry, can_hit(f, i, p, *s.quarry, sight(f, i, p, *s.quarry as usize)))
-    {
-        return Some((*s.quarry, lob));
+    // A kept man he does not see he keeps only where he may shoot him
+    // unseen (`unseen_ok`); in a search with blind fire on, the pick goes
+    // on to a point clear of friends (`blind_quarry`).
+    if keeps && quarry_ok(f, p, my_team, reach2, shot, blocks, *s.quarry) {
+        let sees = sight(f, i, p, *s.quarry as usize);
+        if (sees > 0 || unseen_ok(f, shot.search))
+            && let Some(lob) = tried(f, i, *s.quarry, can_hit(f, i, p, *s.quarry, sees))
+        {
+            return Some((*s.quarry, lob));
+        }
     }
     if !looks(tick, i) {
         return None;
@@ -1315,7 +1327,8 @@ fn pick_quarry(
     }
     // Of the men he may shoot and has an arc to, the one he sees most
     // (arrows.rs `seen`); the first he sees whole ends the look. A man he
-    // cannot see is shot at a point of his unit's block (`loose`).
+    // cannot see is shot at a point of his unit's block (`loose`), where he
+    // may shoot him unseen (`unseen_ok`).
     let mut best: Option<(u8, u32, bool)> = None;
     for k in 0..QUARRY_TRIES {
         let Some(list) = blocks.iter().map(|&b| list_of(b)).filter(|l| !l.is_empty()).nth(k as usize % n_open) else {
@@ -1328,9 +1341,7 @@ fn pick_quarry(
         let m = list[((h * list.len() as f32) as usize).min(list.len() - 1)];
         if quarry_ok(f, p, my_team, reach2, shot, blocks, m) {
             let sees = sight(f, i, p, m as usize);
-            // In a search he picks no man he cannot see, unless blind search
-            // fire is on and he finds nobody else (`blind_quarry`).
-            if sees == 0 && shot.search {
+            if sees == 0 && !unseen_ok(f, shot.search) {
                 continue;
             }
             let Some(lob) = tried(f, i, m, can_hit(f, i, p, m, sees)) else { continue };
@@ -1353,7 +1364,7 @@ fn pick_quarry(
         let near = men_out(f, p, out, my_team, reach2, shot, blocks);
         for &(_, m) in near.iter().filter(|e| e.1 != u32::MAX) {
             let sees = sight(f, i, p, m as usize);
-            if sees == 0 && shot.search {
+            if sees == 0 && !unseen_ok(f, shot.search) {
                 continue;
             }
             let Some(lob) = tried(f, i, m, can_hit(f, i, p, m, sees)) else { continue };
@@ -1400,15 +1411,16 @@ fn men_out(f: &Field, p: Vec2, out: Vec2, my_team: u8, reach2: f32, shot: &crate
     near
 }
 
-/// In a search with blind search fire on (`Field::blind_search`), with no
-/// man he may shoot and sees: a random living man of a searched block with
-/// a point clear of friends he has an arc to (`blind_point`), QUARRY_TRIES
+/// In a search with blind fire on (`Field::blind_fire`), with no man he
+/// may shoot and sees: a random living man of a searched block with a
+/// point clear of friends he has an arc to (`blind_point`), QUARRY_TRIES
 /// points in all, around the blocks with living men, the nearest first. He
 /// draws facing that man; the loose is at a point of the block, not at him
-/// (`loose`). None otherwise, and at once with the fire off.
+/// (`loose`). None otherwise, and at once out of a search or with blind
+/// fire off.
 #[inline]
 fn blind_quarry(f: &Field, i: usize, p: Vec2, gi: usize, shot: &crate::sim::job::ShootAt) -> Option<(u32, bool)> {
-    if !shot.search || !f.blind_search {
+    if !shot.search || !f.blind_fire {
         return None;
     }
     let open = || f.search_blocks[gi].iter().map(|&b| (b, &f.target_members[b as usize][..])).filter(|(_, l)| !l.is_empty());
@@ -1446,11 +1458,12 @@ fn out_bearing(f: &Field, i: usize, p: Vec2) -> Option<Vec2> {
 /// arc to, each look on the next blocks round the list, the nearest first,
 /// so his looks go round them all; the one he sees most, and only with
 /// none seen a man he does not see, shot blind at a point of his unit's
-/// block (`loose`), never in a search (`ShootAt::search`; with blind search
-/// fire on he lobs at a searched block instead, `blind_quarry`). A man in a tower
-/// whose loop or roof does not look on the block his regiment shoots at
-/// shoots at a block it does; a man behind the gaps' rank who sees nothing
-/// beyond the battlement lobs blind over it.
+/// block (`loose`), only with blind fire on and never in a search
+/// (`unseen_ok`; in a search he lobs at a searched block instead,
+/// `blind_quarry`). A man in a tower whose loop or roof does not look on
+/// the block his regiment shoots at shoots at a block it does; with blind
+/// fire on, a man behind the gaps' rank who sees nothing beyond the
+/// battlement lobs blind over it.
 #[inline]
 fn other_quarry(f: &Field, i: usize, p: Vec2, gi: usize, reach2: f32, search: bool) -> Option<(u32, bool)> {
     let Field { team, pos_prev, death_snap, target_members, other_blocks, tick, tick_seed, .. } = *f;
@@ -1473,7 +1486,7 @@ fn other_quarry(f: &Field, i: usize, p: Vec2, gi: usize, reach2: f32, search: bo
         let sees = sight(f, i, p, mi);
         // One blind man is enough: a man he does not see is tried only
         // while he has none.
-        if sees == 0 && (search || blind.is_some()) {
+        if sees == 0 && (!unseen_ok(f, search) || blind.is_some()) {
             continue;
         }
         let Some(lob) = tried(f, i, m, can_hit(f, i, p, m, sees)) else { continue };
@@ -1546,6 +1559,16 @@ fn can_hit(f: &Field, i: usize, p: Vec2, m: u32, sees: u8) -> Option<bool> {
 fn sight(f: &Field, i: usize, p: Vec2, m: usize) -> u8 {
     let (_, eye, start) = bow_at(f, i, p, f.pos_prev[m].xz());
     crate::arrows::seen(eye, feet_of(f, m), 2.0 * crate::unit_types::half_height(f.kind[m] as usize), start, f.terrain)
+}
+
+/// Whether an archer may pick a man he does not see (`sight` 0), to shoot
+/// at a point of the man's block (`loose`): only with blind fire on
+/// (`Field::blind_fire`) and with his regiment not searching (`search`),
+/// for in a search his blind shot is at a point clear of friends
+/// (`blind_quarry`).
+#[inline]
+fn unseen_ok(f: &Field, search: bool) -> bool {
+    f.blind_fire && !search
 }
 
 /// A waiting man's sidestep: in some one-second windows he steps toward
@@ -1897,18 +1920,25 @@ mod tests {
 
     /// `hidden_below` with `groups` regiments, those past the second empty.
     fn hidden_below_of(groups: usize) -> (Bed, ShootAt) {
-        let at = Vec2::new(-44.0, WALL_Z - 2.5);
-        let foe = Vec2::new(-44.0, WALL_Z + WALL_HALF + 24.0);
+        hidden_below_with(groups, &[])
+    }
+
+    /// Where `hidden_below`'s archer stands, and its enemy.
+    fn hidden_spots() -> (Vec2, Vec2) {
+        (Vec2::new(-44.0, WALL_Z - 2.5), Vec2::new(-44.0, WALL_Z + WALL_HALF + 24.0))
+    }
+
+    /// `hidden_below_of` with the men `more` after its two.
+    fn hidden_below_with(groups: usize, more: &[Man]) -> (Bed, ShootAt) {
+        let (at, foe) = hidden_spots();
         let terrain = crate::terrain::build_terrain(MapKind::WallDebug);
         let ground = |p: Vec2| terrain.ground_at(p.x, p.y);
-        let mut bed = Bed::new(
-            MapKind::WallDebug,
-            groups,
-            &[
-                Man { team: 0, kind: KIND_ARCHER, group: 0, feet: Vec3::new(at.x, ground(at) + WALK, at.y) },
-                man(1, Vec3::new(foe.x, ground(foe), foe.y)),
-            ],
-        );
+        let mut men = vec![
+            Man { team: 0, kind: KIND_ARCHER, group: 0, feet: Vec3::new(at.x, ground(at) + WALK, at.y) },
+            man(1, Vec3::new(foe.x, ground(foe), foe.y)),
+        ];
+        men.extend(more.iter().map(|m| Man { team: m.team, kind: m.kind, group: m.group, feet: m.feet }));
+        let mut bed = Bed::new(MapKind::WallDebug, groups, &men);
         bed.blocks[1].push(crate::arrows::LoftBlock {
             rect: BlockRect { centre: foe, fwd: Vec2::Y, half_w: 15.0, half_d: 4.0 },
             floor: ground(foe),
@@ -1922,6 +1952,16 @@ mod tests {
         (bed, ShootAt { c: foe, vel: Vec2::ZERO, r: 15.0, t: 1, search: true })
     }
 
+    /// `hidden_below` with its regiment shooting at the block in no search:
+    /// the block is in no melee.
+    fn hidden_below_unsearched() -> (Bed, ShootAt) {
+        let (mut bed, mut shot) = hidden_below();
+        bed.search_blocks[0].clear();
+        bed.clear_members[1].clear();
+        shot.search = false;
+        (bed, shot)
+    }
+
     /// A friend's block on the level of `hidden_below`'s enemy, over its
     /// block grown by `grow` m each way and moved by `off`.
     fn friend_over(bed: &Bed, grow: f32, off: Vec2) -> ClearBlock {
@@ -1932,16 +1972,28 @@ mod tests {
 
     /// What archer 0 picks on tick `tick`, with nobody kept.
     fn picks(bed: &mut Bed, shot: &ShootAt, tick: u32) -> Option<(u32, bool)> {
+        picks_of(bed, shot, tick, 0, u32::MAX)
+    }
+
+    /// What archer `a` picks on tick `tick` with man `kept` as the man he
+    /// drew at last.
+    fn picks_of(bed: &mut Bed, shot: &ShootAt, tick: u32, a: usize, kept: u32) -> Option<(u32, bool)> {
         (bed.tick, bed.tick_seed) = (tick, tick.wrapping_mul(0x9E37_79B9));
-        let mut row = Row::of(bed, 0);
-        row.quarry = u32::MAX;
+        let mut row = Row::of(bed, a);
+        row.quarry = kept;
         let f = bed.field();
-        pick_quarry(&f, &row.soldier(), bed.units.pos_prev[0].xz(), 0, shot)
+        pick_quarry(&f, &row.soldier(), bed.units.pos_prev[a].xz(), 0, shot)
     }
 
     /// Archer 0's loose on tick `tick` at man `quarry`: the arrows, his
     /// swing and its clock after.
     fn looses(bed: &mut Bed, shot: &ShootAt, tick: u32, quarry: u32) -> (Vec<crate::arrows::ArrowSpawn>, u8, u8) {
+        let (arrows, swing, swing_t, _) = looses_keeping(bed, shot, tick, quarry);
+        (arrows, swing, swing_t)
+    }
+
+    /// `looses`, and the man he holds as drawn at after.
+    fn looses_keeping(bed: &mut Bed, shot: &ShootAt, tick: u32, quarry: u32) -> (Vec<crate::arrows::ArrowSpawn>, u8, u8, u32) {
         (bed.tick, bed.tick_seed) = (tick, tick.wrapping_mul(0x9E37_79B9));
         let mut row = Row::of(bed, 0);
         (row.quarry, row.swing) = (quarry, crate::units::SWING_WINDUP | crate::units::SWING_RANGED);
@@ -1950,14 +2002,20 @@ mod tests {
         let mut s = row.soldier();
         let st = super::super::begin(&f, &mut s);
         loose(&f, &mut s, &st, &mut ChunkOut { events: &mut events, arrows: &mut arrows, asks: &mut asks }, shot);
-        (arrows, row.swing, row.swing_t)
+        (arrows, row.swing, row.swing_t, row.quarry)
     }
 
-    /// With blind search fire off, an archer in a search whose only enemy
-    /// he does not see picks nobody.
+    /// The ticks of the bow's draw let go: the swing and its clock.
+    fn let_go() -> (u8, u8) {
+        (crate::units::SWING_RECOVER, crate::unit_types::missile_of(KIND_ARCHER).expect("a bow").cancel_ticks)
+    }
+
+    /// With blind fire off, an archer in a search whose only enemy he does
+    /// not see picks nobody.
     #[test]
     fn a_searching_archer_waits_when_he_sees_nobody() {
         let (mut bed, shot) = hidden_below();
+        bed.blind_fire = false;
         assert_eq!(sight(&bed.field(), 0, bed.units.pos_prev[0].xz(), 1), 0, "the battlement hides the man");
         for tick in 0..TICKS {
             assert_eq!(picks(&mut bed, &shot, tick), None, "tick {tick}");
@@ -1966,11 +2024,11 @@ mod tests {
 
     /// With it on and no friend near the enemy's block, he picks a man of
     /// that block for the lob on the ticks he looks and on no other, and
-    /// the loose at him is one arrow, lobbed.
+    /// the loose at him is one arrow, lobbed and unseen.
     #[test]
     fn a_searching_archer_lobs_blind_at_a_block_clear_of_friends() {
         let (mut bed, shot) = hidden_below();
-        bed.blind_search = true;
+        bed.blind_fire = true;
         assert_eq!(sight(&bed.field(), 0, bed.units.pos_prev[0].xz(), 1), 0, "the battlement hides the man");
         let mut n = 0;
         for tick in 0..TICKS {
@@ -1983,6 +2041,7 @@ mod tests {
             let (arrows, swing, _) = looses(&mut bed, &shot, tick, 1);
             assert_eq!(arrows.len(), 1, "tick {tick}");
             assert!(arrows[0].lob && arrows[0].vel.y > 0.0, "tick {tick}: {:?}", arrows[0].vel);
+            assert!(arrows[0].unseen, "tick {tick}");
             assert_eq!(swing, crate::units::SWING_RECOVER);
         }
         assert!(n > 190, "{n} picks in 200 looks");
@@ -1994,67 +2053,214 @@ mod tests {
     #[test]
     fn a_searching_archer_never_lobs_blind_among_friends() {
         let (mut bed, shot) = hidden_below();
-        bed.blind_search = true;
+        bed.blind_fire = true;
         bed.clear_blocks[1] = vec![friend_over(&bed, clear_reach(), Vec2::ZERO)];
-        let cancel = crate::unit_types::missile_of(KIND_ARCHER).expect("a bow").cancel_ticks;
         for tick in 0..TICKS {
             assert_eq!(picks(&mut bed, &shot, tick), None, "tick {tick}");
             let (arrows, swing, swing_t) = looses(&mut bed, &shot, tick, 1);
             assert!(arrows.is_empty(), "tick {tick}: an arrow among friends");
-            assert_eq!((swing, swing_t), (crate::units::SWING_RECOVER, cancel), "tick {tick}");
+            assert_eq!((swing, swing_t), let_go(), "tick {tick}");
         }
     }
 
-    /// With a friend's block over one half of the enemy's, every point a
-    /// blind shot is solved to, led for a drift along the block toward the
-    /// friends, lies farther than a shaft's reach from the friends. The
-    /// point is read back from the launch, where the shaft comes down to
-    /// the height aimed at.
+    /// With blind fire off, in a search he finds no point to lob blind at
+    /// (`blind_quarry`) where with it on he finds one.
     #[test]
-    fn a_blind_point_lies_a_shafts_reach_from_friends() {
-        let (mut bed, _) = hidden_below();
-        let half = bed.blocks[1][0].rect.half_w;
-        let friend = friend_over(&bed, 0.0, Vec2::X * half);
-        bed.clear_blocks[1] = vec![friend];
-        let (b, p) = (bed.blocks[1][0], bed.units.pos_prev[0].xz());
-        let to_y = b.floor + crate::arrows::AIM_HEIGHT * crate::unit_types::tallest();
+    fn no_blind_lob_in_a_search_with_blind_fire_off() {
+        let (mut bed, shot) = hidden_below();
+        let (mut on, mut off) = (0, 0);
+        for tick in 0..TICKS {
+            (bed.tick, bed.tick_seed) = (tick, tick.wrapping_mul(0x9E37_79B9));
+            bed.blind_fire = false;
+            off += usize::from(blind_quarry(&bed.field(), 0, bed.units.pos_prev[0].xz(), 0, &shot).is_some());
+            bed.blind_fire = true;
+            on += usize::from(blind_quarry(&bed.field(), 0, bed.units.pos_prev[0].xz(), 0, &shot).is_some());
+        }
+        assert_eq!(off, 0, "a blind point with blind fire off");
+        assert!(on > 1400, "{on} blind points in {TICKS} ticks with it on");
+    }
+
+    /// An enemy in no melee behind the battlement, whom the archer does not
+    /// see: with blind fire off he picks nobody and a loose at the man lets
+    /// the draw go with no arrow; with it on he picks the man on the ticks
+    /// he looks and looses one arrow over the battlement, unseen.
+    #[test]
+    fn an_unseen_man_in_no_melee_is_shot_only_with_blind_fire_on() {
+        let (mut bed, shot) = hidden_below_unsearched();
+        assert_eq!(sight(&bed.field(), 0, bed.units.pos_prev[0].xz(), 1), 0, "the battlement hides the man");
+        bed.blind_fire = false;
+        for tick in 0..TICKS {
+            assert_eq!(picks(&mut bed, &shot, tick), None, "tick {tick}: off");
+            let (arrows, swing, swing_t) = looses(&mut bed, &shot, tick, 1);
+            assert!(arrows.is_empty(), "tick {tick}: an arrow with blind fire off");
+            assert_eq!((swing, swing_t), let_go(), "tick {tick}");
+        }
+        bed.blind_fire = true;
         let mut n = 0;
-        for seed in 0..2000u32 {
-            bed.tick_seed = seed.wrapping_mul(0x9E37_79B9);
-            let Some((from, vel, _)) = blind_point(&bed.field(), 0, p, 1, Vec2::X, 0x1B87_3593, seed % QUARRY_TRIES) else { continue };
-            let g = crate::unit_types::missile::GRAVITY;
-            let t = (vel.y + (vel.y * vel.y + 2.0 * g * (from.y - to_y)).sqrt()) / g;
-            let at = from.xz() + vel.xz() * t;
-            assert!(friend.rect.distance(at) > clear_reach() - 0.01, "seed {seed}: {at} is {} m from friends", friend.rect.distance(at));
-            assert!(b.rect.distance(at) < 1.5, "seed {seed}: {at} is off the enemy's block");
+        for tick in 0..TICKS {
+            let pick = picks(&mut bed, &shot, tick);
+            assert!(pick.is_none() || (looks(tick, 0) && pick.is_some_and(|(m, _)| m == 1)), "tick {tick}: {pick:?}");
+            if pick.is_none() {
+                continue;
+            }
             n += 1;
+            let (arrows, swing, _) = looses(&mut bed, &shot, tick, 1);
+            assert_eq!(arrows.len(), 1, "tick {tick}");
+            assert!(arrows[0].unseen && arrows[0].vel.y > 0.0, "tick {tick}: {:?}", arrows[0].vel);
+            assert_eq!(swing, crate::units::SWING_RECOVER);
         }
-        assert!(n > 200, "{n} points in 2000 tries");
+        assert!(n > 190, "{n} picks in 200 looks");
     }
 
-    /// A clear man he sees he shoots at as with blind search fire off: the
-    /// same arrow.
+    /// The man he drew at went behind the battlement in the draw, his
+    /// regiment not searching: with blind fire off he lets the draw go, no
+    /// arrow and no man held; with it on he looses one arrow, unseen.
     #[test]
-    fn a_clear_man_in_sight_is_shot_the_same_with_blind_search_fire_on() {
+    fn a_man_lost_from_sight_in_the_draw_is_shot_only_with_blind_fire_on() {
+        let (mut bed, shot) = hidden_below_unsearched();
+        for tick in 0..20 {
+            bed.blind_fire = false;
+            let (arrows, swing, swing_t, quarry) = looses_keeping(&mut bed, &shot, tick, 1);
+            assert!(arrows.is_empty(), "tick {tick}: an arrow with blind fire off");
+            assert_eq!((swing, swing_t, quarry), (let_go().0, let_go().1, u32::MAX), "tick {tick}");
+            bed.blind_fire = true;
+            let (arrows, _, _, quarry) = looses_keeping(&mut bed, &shot, tick, 1);
+            assert_eq!(arrows.len(), 1, "tick {tick}: on");
+            assert!(arrows[0].unseen, "tick {tick}");
+            assert_eq!(quarry, 1, "tick {tick}");
+        }
+    }
+
+    /// The man he drew at, in sight on the walk, died in the draw, and the
+    /// man of the block who stands in for him is behind the battlement:
+    /// with blind fire off he lets the draw go with no arrow.
+    #[test]
+    fn a_stand_in_he_does_not_see_is_not_shot_with_blind_fire_off() {
+        let (at, _) = hidden_spots();
+        let terrain = crate::terrain::build_terrain(MapKind::WallDebug);
+        let on_walk = Vec2::new(at.x + 15.0, at.y);
+        let dead = man(1, Vec3::new(on_walk.x, terrain.ground_at(on_walk.x, on_walk.y) + WALK, on_walk.y));
+        let (mut bed, mut shot) = hidden_below_with(2, &[dead]);
+        bed.search_blocks[0].clear();
+        bed.clear_members[1].clear();
+        shot.search = false;
+        assert!(sight(&bed.field(), 0, bed.units.pos_prev[0].xz(), 2) > 0, "the man on the walk in sight");
+        bed.units.death_t[2] = 1;
+        bed.blind_fire = false;
+        for tick in 0..20 {
+            let (arrows, swing, swing_t) = looses(&mut bed, &shot, tick, 2);
+            assert!(arrows.is_empty(), "tick {tick}: an arrow at the stand-in");
+            assert_eq!((swing, swing_t), let_go(), "tick {tick}");
+        }
+        bed.blind_fire = true;
+        assert_eq!(looses(&mut bed, &shot, 0, 2).0.len(), 1, "with it on");
+    }
+
+    /// An archer who keeps his man (`KEEP_QUARRY_SHARE`), the man gone
+    /// behind the battlement: with blind fire off he lets him go, and in a
+    /// search with it on as well, so that on a tick he does not look he
+    /// picks nobody; out of a search with it on he keeps him on every tick.
+    #[test]
+    fn a_kept_man_behind_the_battlement_is_let_go_unless_blind_fire_allows_him() {
+        // Archer 5 keeps his man; 2 to 4 stand far off along the walk.
+        let (at, _) = hidden_spots();
+        let terrain = crate::terrain::build_terrain(MapKind::WallDebug);
+        let walk = |dx: f32| {
+            let p = Vec2::new(at.x + dx, at.y);
+            Man { team: 0, kind: KIND_ARCHER, group: 0, feet: Vec3::new(p.x, terrain.ground_at(p.x, p.y) + WALK, p.y) }
+        };
+        let more = [walk(-90.0), walk(-95.0), walk(-100.0), walk(1.0)];
+        let keeper = 5;
+        assert!(crate::units::hash01((keeper as u32).wrapping_mul(0x9E37) ^ 0x1B3D) < KEEP_QUARRY_SHARE, "archer 5 keeps his man");
+        let (mut bed, search) = hidden_below_with(2, &more);
+        assert_eq!(sight(&bed.field(), keeper, bed.units.pos_prev[keeper].xz(), 1), 0, "the battlement hides the man");
+        let (mut quiet, mut unsearched) = hidden_below_with(2, &more);
+        quiet.search_blocks[0].clear();
+        quiet.clear_members[1].clear();
+        unsearched.search = false;
+        for tick in (0..TICKS).filter(|&t| !looks(t, keeper)).take(100) {
+            bed.blind_fire = false;
+            assert_eq!(picks_of(&mut bed, &search, tick, keeper, 1), None, "tick {tick}: off, in a search");
+            bed.blind_fire = true;
+            assert_eq!(picks_of(&mut bed, &search, tick, keeper, 1), None, "tick {tick}: on, in a search");
+            quiet.blind_fire = false;
+            assert_eq!(picks_of(&mut quiet, &unsearched, tick, keeper, 1), None, "tick {tick}: off, no search");
+            quiet.blind_fire = true;
+            assert!(picks_of(&mut quiet, &unsearched, tick, keeper, 1).is_some_and(|(m, _)| m == 1), "tick {tick}: on, no search");
+        }
+    }
+
+    /// A man of another block his regiment may shoot, in no melee, whom the
+    /// archer does not see (`other_quarry`): with blind fire off he passes
+    /// him over, with it on he takes him out of a search.
+    #[test]
+    fn an_unseen_man_of_another_block_is_taken_only_with_blind_fire_on() {
+        let (mut bed, mut shot) = hidden_below_of(3);
+        // The regiment shoots at a third block, with no man left.
+        (shot.search, shot.t) = (false, 2);
+        bed.search_blocks[0].clear();
+        bed.clear_members[1].clear();
+        bed.other_blocks[0] = vec![(1, Vec2::ZERO)];
+        let (p, reach2) = (bed.units.pos_prev[0].xz(), crate::unit_types::bow_reach(KIND_ARCHER).powi(2));
+        let mut n = 0;
+        for tick in 0..TICKS {
+            (bed.tick, bed.tick_seed) = (tick, tick.wrapping_mul(0x9E37_79B9));
+            bed.blind_fire = false;
+            assert_eq!(other_quarry(&bed.field(), 0, p, 0, reach2, false), None, "tick {tick}: off");
+            assert_eq!(picks(&mut bed, &shot, tick), None, "tick {tick}: off");
+            bed.blind_fire = true;
+            assert_eq!(other_quarry(&bed.field(), 0, p, 0, reach2, true), None, "tick {tick}: on, in a search");
+            let taken = other_quarry(&bed.field(), 0, p, 0, reach2, false);
+            assert!(taken.is_none_or(|(m, _)| m == 1), "tick {tick}: {taken:?}");
+            n += usize::from(taken.is_some());
+        }
+        assert!(n > 1500, "{n} of {TICKS} ticks take him with it on");
+    }
+
+    /// A clear man he sees he shoots at as with blind fire off: the same
+    /// pick and the same arrow, not unseen.
+    #[test]
+    fn a_clear_man_in_sight_is_shot_the_same_with_blind_fire_on_and_off() {
         let (mut bed, shot) = hidden_below();
         // On the walk, 15 m along it from the archer.
         bed.units.pos_prev[1] = bed.units.pos_prev[0] + Vec3::X * 15.0;
+        same_with_blind_fire_on_and_off(&mut bed, &shot);
+    }
+
+    /// A man he sees of the block his regiment shoots at in no search is
+    /// shot the same with blind fire on and off.
+    #[test]
+    fn a_man_in_sight_in_no_melee_is_shot_the_same_with_blind_fire_on_and_off() {
+        let (mut bed, shot) = hidden_below_unsearched();
+        bed.units.pos_prev[1] = bed.units.pos_prev[0] + Vec3::X * 15.0;
+        same_with_blind_fire_on_and_off(&mut bed, &shot);
+    }
+
+    /// The picks and the loose of archer 0 at man 1, whom he sees, over
+    /// `TICKS` ticks, equal with blind fire on and off, and the arrows not
+    /// unseen.
+    fn same_with_blind_fire_on_and_off(bed: &mut Bed, shot: &ShootAt) {
         assert!(sight(&bed.field(), 0, bed.units.pos_prev[0].xz(), 1) > 0, "the man in sight");
-        for tick in 0..20 {
-            bed.blind_search = false;
-            let off = looses(&mut bed, &shot, tick, 1);
-            bed.blind_search = true;
-            let on = looses(&mut bed, &shot, tick, 1);
+        let mut n = 0;
+        for tick in 0..TICKS {
+            bed.blind_fire = false;
+            let (pick_off, off) = (picks(bed, shot, tick), looses(bed, shot, tick, 1));
+            bed.blind_fire = true;
+            let (pick_on, on) = (picks(bed, shot, tick), looses(bed, shot, tick, 1));
+            assert_eq!(pick_off, pick_on, "tick {tick}");
+            n += usize::from(pick_on.is_some());
             assert_eq!((off.0.len(), on.0.len()), (1, 1), "tick {tick}");
             assert_eq!((off.0[0].pos, off.0[0].vel, off.0[0].lob), (on.0[0].pos, on.0[0].vel, on.0[0].lob), "tick {tick}");
+            assert!(!off.0[0].unseen && !on.0[0].unseen, "tick {tick}");
         }
+        assert!(n > 190, "{n} picks in 200 looks");
     }
 
     /// A man he sees of another block his regiment may shoot, one in no
     /// melee and so with no clear men listed, he shoots at as with blind
-    /// search fire off: the same arrow.
+    /// fire off: the same arrow.
     #[test]
-    fn a_man_in_sight_of_another_block_is_shot_the_same_with_blind_search_fire_on() {
+    fn a_man_in_sight_of_another_block_is_shot_the_same_with_blind_fire_on() {
         let (mut bed, shot) = hidden_below();
         bed.units.pos_prev[1] = bed.units.pos_prev[0] + Vec3::X * 15.0;
         assert!(sight(&bed.field(), 0, bed.units.pos_prev[0].xz(), 1) > 0, "the man in sight");
@@ -2062,9 +2268,9 @@ mod tests {
         bed.search_blocks[0].clear();
         bed.other_blocks[0] = vec![(1, Vec2::ZERO)];
         for tick in 0..20 {
-            bed.blind_search = false;
+            bed.blind_fire = false;
             let off = looses(&mut bed, &shot, tick, 1);
-            bed.blind_search = true;
+            bed.blind_fire = true;
             let on = looses(&mut bed, &shot, tick, 1);
             assert_eq!((off.0.len(), on.0.len()), (1, 1), "tick {tick}");
             assert_eq!((off.0[0].pos, off.0[0].vel, off.0[0].lob), (on.0[0].pos, on.0[0].vel, on.0[0].lob), "tick {tick}");
@@ -2072,9 +2278,9 @@ mod tests {
     }
 
     /// A draw at a man he does not see, of a block his regiment shoots at no
-    /// more, with the search over at the loose: with blind search fire on he
-    /// lets the draw go with no arrow, with it off he looses. Where the block
-    /// is one of the others his regiment may shoot, he looses with it on too.
+    /// more, with the search over at the loose: he lets the draw go with no
+    /// arrow, with blind fire on as with it off. Where the block is one of
+    /// the others his regiment may shoot, he looses with it on.
     #[test]
     fn a_blind_shot_at_a_block_the_regiment_has_left_is_not_loosed() {
         let (mut bed, mut shot) = hidden_below_of(3);
@@ -2082,17 +2288,18 @@ mod tests {
         (shot.search, shot.t) = (false, 2);
         bed.search_blocks[0].clear();
         assert_eq!(sight(&bed.field(), 0, bed.units.pos_prev[0].xz(), 1), 0, "the battlement hides the man");
-        let cancel = crate::unit_types::missile_of(KIND_ARCHER).expect("a bow").cancel_ticks;
         for tick in 0..20 {
             bed.other_blocks[0].clear();
-            bed.blind_search = false;
-            assert_eq!(looses(&mut bed, &shot, tick, 1).0.len(), 1, "tick {tick}: off");
-            bed.blind_search = true;
-            let (arrows, swing, swing_t) = looses(&mut bed, &shot, tick, 1);
-            assert!(arrows.is_empty(), "tick {tick}: an arrow at the block left");
-            assert_eq!((swing, swing_t), (crate::units::SWING_RECOVER, cancel), "tick {tick}");
+            for blind_fire in [false, true] {
+                bed.blind_fire = blind_fire;
+                let (arrows, swing, swing_t) = looses(&mut bed, &shot, tick, 1);
+                assert!(arrows.is_empty(), "tick {tick}, blind fire {blind_fire}: an arrow at the block left");
+                assert_eq!((swing, swing_t), let_go(), "tick {tick}");
+            }
             bed.other_blocks[0] = vec![(1, Vec2::ZERO)];
             assert_eq!(looses(&mut bed, &shot, tick, 1).0.len(), 1, "tick {tick}: one of the other blocks");
+            bed.blind_fire = false;
+            assert!(looses(&mut bed, &shot, tick, 1).0.is_empty(), "tick {tick}: one of the other blocks, off");
         }
     }
 

@@ -509,7 +509,7 @@ fn integrate_chunks(job: &mut TickJob, terrain: &Terrain) {
     let bounds_max = job.bounds_max;
     let faces_spearwall = job.faces_spearwall;
     let engage_near = job.engage_near;
-    let blind_search = job.blind_search;
+    let blind_fire = job.blind_fire;
     let TickJob {
         pos_in, speed, team, kind, group, home, vel_in, yaw_in, yaw_prev_in, target_in, swing_in, swing_t_in,
         flash_in, death_t_in, ammo_in, out_form_in, sight_in, chain_in, way_in, pose_in, stuck_in, aim_in, place,
@@ -570,7 +570,7 @@ fn integrate_chunks(job: &mut TickJob, terrain: &Terrain) {
         death_snap: death_t_in,
         out_form: &out_form_in[..],
         blocks: &*blocks,
-        faces_spearwall, engage_near, blind_search, dt, tick_seed, tick, bounds_min, bounds_max,
+        faces_spearwall, engage_near, blind_fire, dt, tick_seed, tick, bounds_min, bounds_max,
         paths: route::KernelRoutes { routes: &routes[..], nav: nav.as_deref() },
     };
     let f = &field;
@@ -810,7 +810,7 @@ pub fn step_sim(
                 time.delta_secs(),
                 scale.0,
                 config.as_ref().is_some_and(|c| c.engage_near),
-                config.is_some_and(|c| c.blind_search),
+                config.is_none_or(|c| c.blind_fire),
                 pipeline.tick,
             );
             // update_field rebuilt the resource inline this tick.
@@ -967,7 +967,7 @@ pub fn kick_tick(
         time.delta_secs(),
         scale.0,
         config.as_ref().is_some_and(|c| c.engage_near),
-        config.is_some_and(|c| c.blind_search),
+        config.is_none_or(|c| c.blind_fire),
         pipeline.tick,
     );
     job.field_wanted = true;

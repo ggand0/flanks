@@ -1,7 +1,8 @@
 //! The headless sim run as the built binary: a run repeats itself, the
 //! thread count does not change it, and the command line ends it as told.
 //! Each test starts the binary with small armies and 600 ticks (the blind
-//! search test 900), one process at a time.
+//! fire test 900), one process at a time, with `FL_BLIND_FIRE` unset unless
+//! the test sets it.
 
 use std::process::Command;
 use std::sync::Mutex;
@@ -19,12 +20,24 @@ impl Run {
     fn hashes(&self) -> Vec<&str> {
         self.out.lines().filter_map(|l| l.find("[hash] tick").map(|i| &l[i..])).collect()
     }
+
+    /// The arrows loosed and of them those loosed unseen, from the `[run]`
+    /// line's `arrows A unseen U`.
+    fn arrows(&self) -> (u64, u64) {
+        let line = self.out.lines().find(|l| l.contains("[run] ticks")).expect("a [run] line");
+        let after = |key: &str| -> u64 {
+            let at = line.find(key).unwrap_or_else(|| panic!("no {key:?} in {line}")) + key.len();
+            line[at..].split_whitespace().next().and_then(|n| n.parse().ok()).unwrap_or_else(|| panic!("no number after {key:?} in {line}"))
+        };
+        (after(" arrows "), after(" unseen "))
+    }
 }
 
 fn flanks(envs: &[(&str, &str)], args: &[&str]) -> Run {
     let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let out = Command::new(env!("CARGO_BIN_EXE_flanks"))
         .args(args)
+        .env_remove("FL_BLIND_FIRE")
         .envs(envs.iter().copied())
         .env("NO_COLOR", "1")
         .output()
@@ -90,23 +103,32 @@ fn the_thread_count_changes_nothing() {
     assert_eq!(default.hashes(), six.hashes(), "FL_THREADS=6 changes the battle");
 }
 
-/// The tower fight on Wall Debug: the garrison of the drum at x = 80 on
-/// its roof, and the knights who storm the drum from the walk, in melee
-/// with the garrison. The garrison's archers search the knights' block.
-/// 900 ticks: with blind search fire on, the shafts they loose differ from
-/// those with it off from tick 817 on.
-const TOWER: &[(&str, &str)] = &[("FL_TEST_PATH", "tower_fight"), ("FL_MAP", "wall_debug")];
+/// Archers ordered from the Walled Town's plaza onto the wall's walk, and
+/// 300 enemy men ordered up to the wall's foot, where they stand in no
+/// melee, below the battlement. In 900 ticks the archers loose 114 arrows
+/// with blind fire on, 104 of them unseen, and 58 with it off.
+const WALLED: &[(&str, &str)] = &[("FL_TEST_PATH", "walls_archers"), ("FL_MAP", "walled_town")];
 const BLIND_TICKS: &str = "900";
 
+/// Blind fire on and off each repeats, on any thread count, and the two
+/// differ; unset it is on. Off, no arrow leaves at a man or a point its
+/// archer does not see; on, some do.
 #[test]
-fn blind_search_fire_repeats_on_any_thread_count() {
-    let on = [TOWER, &[("FL_BLIND_SEARCH", "1")]].concat();
-    let (a, b) = (headless_for(&on, BLIND_TICKS), headless_for(&on, BLIND_TICKS));
-    assert_eq!(a.hashes(), b.hashes(), "two runs with blind search fire on differ");
-    let six = headless_for(&[&on[..], &[("FL_THREADS", "6")]].concat(), BLIND_TICKS);
-    assert_eq!(a.hashes(), six.hashes(), "FL_THREADS=6 changes the battle with blind search fire on");
-    let off = headless_for(&[TOWER, &[("FL_BLIND_SEARCH", "0")]].concat(), BLIND_TICKS);
-    assert_ne!(a.hashes().last(), off.hashes().last(), "blind search fire changes nothing in the tower fight");
+fn blind_fire_repeats_on_any_thread_count_and_off_looses_nothing_unseen() {
+    let mut runs = Vec::new();
+    for value in ["1", "0"] {
+        let env = [WALLED, &[("FL_BLIND_FIRE", value)]].concat();
+        let (a, b) = (headless_for(&env, BLIND_TICKS), headless_for(&env, BLIND_TICKS));
+        assert_eq!(a.hashes(), b.hashes(), "two runs with FL_BLIND_FIRE={value} differ");
+        let six = headless_for(&[&env[..], &[("FL_THREADS", "6")]].concat(), BLIND_TICKS);
+        assert_eq!(a.hashes(), six.hashes(), "FL_THREADS=6 changes the battle with FL_BLIND_FIRE={value}");
+        runs.push(a);
+    }
+    let (on, off) = (&runs[0], &runs[1]);
+    assert_ne!(on.hashes().last(), off.hashes().last(), "blind fire changes nothing in the scene");
+    assert_eq!(headless_for(WALLED, BLIND_TICKS).hashes(), on.hashes(), "unset, blind fire is not on");
+    assert_eq!(off.arrows().1, 0, "arrows loosed unseen with blind fire off: {:?}", off.arrows());
+    assert!(on.arrows().1 > 0, "no arrow loosed unseen with blind fire on: {:?}", on.arrows());
 }
 
 #[test]

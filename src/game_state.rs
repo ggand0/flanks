@@ -138,11 +138,13 @@ pub struct BattleConfig {
     /// `Field::engage_near`). Off unless the menu or `FL_ENGAGE_NEAR=1`
     /// turns it on.
     pub engage_near: bool,
-    /// In a search, an archer who finds no man he may shoot at and sees
-    /// lobs blind at a point of a searched block clear of his friends
-    /// (sim/soldier `Field::blind_search`). Off unless the menu or
-    /// `FL_BLIND_SEARCH=1` turns it on.
-    pub blind_search: bool,
+    /// Archers shoot at enemies they do not see: over a wall or a tower
+    /// at a point of the enemy's block, and in a search at a point of a
+    /// searched block clear of their friends (sim/soldier
+    /// `Field::blind_fire`). Off, an archer shoots only at a man he sees.
+    /// On unless the menu, a saved set-up or `FL_BLIND_FIRE=0` turns it
+    /// off.
+    pub blind_fire: bool,
     pub map: MapKind,
     pub scenario: Scenario,
     /// Player composition from the Select Units screen: regiments per
@@ -182,7 +184,7 @@ impl Default for BattleConfig {
             ai_enabled: !std::env::var("FL_AI").is_ok_and(|v| v == "0"),
             at_ease_attack: at_ease_env(),
             engage_near: engage_near_env(),
-            blind_search: blind_search_env(),
+            blind_fire: blind_fire_env().unwrap_or(true),
             map: MapKind::from_env(),
             scenario: Scenario::from_env(),
             battery_scripts: ["FL_TEST_FRONT", "FL_TEST_ORDERS", "FL_TEST_FORM", "FL_TEST_PATH"]
@@ -208,10 +210,20 @@ pub fn engage_near_env() -> bool {
     std::env::var("FL_ENGAGE_NEAR").is_ok_and(|v| v == "1")
 }
 
-/// `FL_BLIND_SEARCH=1`: the searching archers' blind lob is on for this
-/// launch, whatever a saved set-up says.
-pub fn blind_search_env() -> bool {
-    std::env::var("FL_BLIND_SEARCH").is_ok_and(|v| v == "1")
+/// `FL_BLIND_FIRE=1` turns the archers' shots at enemies they do not see
+/// on for this launch and `FL_BLIND_FIRE=0` off, over a saved set-up's
+/// value; None with the variable unset or any other value.
+pub fn blind_fire_env() -> Option<bool> {
+    blind_fire_of(std::env::var("FL_BLIND_FIRE").ok().as_deref())
+}
+
+/// The blind fire a value of `FL_BLIND_FIRE` asks for (`blind_fire_env`).
+pub fn blind_fire_of(value: Option<&str>) -> Option<bool> {
+    match value {
+        Some("0") => Some(false),
+        Some("1") => Some(true),
+        _ => None,
+    }
 }
 
 #[derive(States, Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
@@ -354,7 +366,7 @@ fn test_battles_closed(open: Query<(), With<TestBattlesRoot>>) -> bool {
 
 /// One button of a segmented menu row, with its index into that row's
 /// values (`ARMY_SIZES`, `MapKind::ALL`, `AI_VALUES`, `AT_EASE_VALUES`,
-/// `ENGAGE_NEAR_VALUES`, `BLIND_SEARCH_VALUES`).
+/// `ENGAGE_NEAR_VALUES`, `BLIND_FIRE_VALUES`).
 #[derive(Component, Clone, Copy)]
 enum Segment {
     Army(usize),
@@ -362,7 +374,7 @@ enum Segment {
     Ai(usize),
     AtEase(usize),
     EngageNear(usize),
-    BlindSearch(usize),
+    BlindFire(usize),
 }
 
 /// The AI row: index 0 turns the enemy AI on.
@@ -371,8 +383,9 @@ const AI_VALUES: [&str; 2] = ["On", "Off"];
 const AT_EASE_VALUES: [&str; 2] = ["Off", "On"];
 /// The row of the soldiers' going for a nearby enemy: index 1 turns it on.
 const ENGAGE_NEAR_VALUES: [&str; 2] = ["Off", "On"];
-/// The row of the searching archers' blind lob: index 1 turns it on.
-const BLIND_SEARCH_VALUES: [&str; 2] = ["Off", "On"];
+/// The row of the archers' shots at enemies they do not see: index 0
+/// turns it on.
+const BLIND_FIRE_VALUES: [&str; 2] = ["On", "Off"];
 
 #[derive(Component)]
 struct DebugButton(Scenario);
@@ -657,7 +670,7 @@ fn spawn_menu(mut commands: Commands) {
                     ENGAGE_NEAR_VALUES.into_iter(),
                     Segment::EngageNear,
                 );
-                spawn_segment_row(opts, "Blind search fire", BLIND_SEARCH_VALUES.into_iter(), Segment::BlindSearch);
+                spawn_segment_row(opts, "Blind fire", BLIND_FIRE_VALUES.into_iter(), Segment::BlindFire);
             });
 
             spawn_text_button(p, "Start Battle", MenuButton::StartBattle);
@@ -883,7 +896,7 @@ fn menu_segments(
             Segment::Ai(i) => config.ai_enabled = i == 0,
             Segment::AtEase(i) => config.at_ease_attack = i == 1,
             Segment::EngageNear(i) => config.engage_near = i == 1,
-            Segment::BlindSearch(i) => config.blind_search = i == 1,
+            Segment::BlindFire(i) => config.blind_fire = i == 0,
         }
     }
 }
@@ -901,7 +914,7 @@ fn segment_style(
             Segment::Ai(i) => (i == 0) == config.ai_enabled,
             Segment::AtEase(i) => (i == 1) == config.at_ease_attack,
             Segment::EngageNear(i) => (i == 1) == config.engage_near,
-            Segment::BlindSearch(i) => (i == 1) == config.blind_search,
+            Segment::BlindFire(i) => (i == 0) == config.blind_fire,
         };
         bg.0 = match interaction {
             _ if current => BTN_ACTIVE,
@@ -1125,14 +1138,14 @@ pub fn setup_battle(
         info!("deployment phase: place your regiments, then begin the battle");
     }
     info!(
-        "battle started: {} per team, map {}, scenario {}, AI {}, auto attack {}, auto-engage nearby units {}, blind search fire {}",
+        "battle started: {} per team, map {}, scenario {}, AI {}, auto attack {}, auto-engage nearby units {}, blind fire {}",
         config.units_per_team,
         config.map.label(),
         config.scenario.label(),
         if config.ai_enabled { "on" } else { "off" },
         if config.at_ease_attack { "on" } else { "off" },
         if config.engage_near { "on" } else { "off" },
-        if config.blind_search { "on" } else { "off" },
+        if config.blind_fire { "on" } else { "off" },
     );
 }
 
