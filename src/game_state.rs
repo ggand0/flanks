@@ -379,10 +379,10 @@ enum Segment {
 
 /// The AI row: index 0 turns the enemy AI on.
 const AI_VALUES: [&str; 2] = ["On", "Off"];
-/// The row of the units' own attack: index 1 turns it on.
-const AT_EASE_VALUES: [&str; 2] = ["Off", "On"];
-/// The row of the soldiers' going for a nearby enemy: index 1 turns it on.
-const ENGAGE_NEAR_VALUES: [&str; 2] = ["Off", "On"];
+/// The row of the units' own attack: index 0 turns it on.
+const AT_EASE_VALUES: [&str; 2] = ["On", "Off"];
+/// The row of the soldiers' going for a nearby enemy: index 0 turns it on.
+const ENGAGE_NEAR_VALUES: [&str; 2] = ["On", "Off"];
 /// The row of the archers' shots at enemies they do not see: index 0
 /// turns it on.
 const BLIND_FIRE_VALUES: [&str; 2] = ["On", "Off"];
@@ -894,8 +894,8 @@ fn menu_segments(
                 }
             }
             Segment::Ai(i) => config.ai_enabled = i == 0,
-            Segment::AtEase(i) => config.at_ease_attack = i == 1,
-            Segment::EngageNear(i) => config.engage_near = i == 1,
+            Segment::AtEase(i) => config.at_ease_attack = i == 0,
+            Segment::EngageNear(i) => config.engage_near = i == 0,
             Segment::BlindFire(i) => config.blind_fire = i == 0,
         }
     }
@@ -912,8 +912,8 @@ fn segment_style(
             Segment::Army(i) => ARMY_SIZES[i].0 == config.units_per_team,
             Segment::Map(i) => MapKind::ALL[i] == config.map,
             Segment::Ai(i) => (i == 0) == config.ai_enabled,
-            Segment::AtEase(i) => (i == 1) == config.at_ease_attack,
-            Segment::EngageNear(i) => (i == 1) == config.engage_near,
+            Segment::AtEase(i) => (i == 0) == config.at_ease_attack,
+            Segment::EngageNear(i) => (i == 0) == config.engage_near,
             Segment::BlindFire(i) => (i == 0) == config.blind_fire,
         };
         bg.0 = match interaction {
