@@ -290,18 +290,20 @@ pub fn apply_camera_transform(
     terrain: Res<crate::terrain::Terrain>,
     time: Res<Time>,
     state: Res<State<crate::game_state::GameState>>,
+    clock: Option<Res<crate::game_state::BattleClock>>,
     mut path: Local<Option<CamPath>>,
 ) {
     let Ok((mut cam, mut transform, mut projection)) = query.single_mut() else {
         return;
     };
     let limit = max_distance(terrain.kind);
-    // FL_CAM_REC=<file> writes the camera's path while the battle runs;
+    // FL_CAM_REC=<file> writes the camera's path while the battle runs,
+    // and the play log writes each battle's to its `cam-<n>.log`;
     // FL_CAM_PLAY=<file> drives the camera along a recorded path, so a
     // measured run repeats the player's own spots and moves.
     if *state.get() == crate::game_state::GameState::Battle {
         let path = path.get_or_insert_with(CamPath::from_env);
-        path.tick(&mut cam, time.elapsed_secs());
+        path.tick(&mut cam, time.elapsed_secs(), clock.map_or(0, |c| c.battle));
     }
     if terrain.is_changed() {
         cam.distance = cam.distance.min(limit);
@@ -389,19 +391,53 @@ fn free_pose() -> Option<(Vec3, Vec3)> {
 /// A camera path on disk: one line per sample, `t x z yaw pitch dist`,
 /// `t` in seconds from the first frame of the run's first battle, its
 /// deployment included. FL_CAM_REC=<file> records one every
-/// CAM_REC_STEP seconds; FL_CAM_PLAY=<file> plays one back, the camera
+/// CAM_REC_STEP seconds. The play log (play_log.rs) records each battle's
+/// path the same way to its `cam-<n>.log`, with `t` from the battle's
+/// first tick instead, which is the first frame of a battle started from
+/// its `setup-<n>.yaml` with no deployment; it writes nothing before that
+/// tick. FL_CAM_PLAY=<file> plays one back, the camera
 /// set to the sample for that time (the last one held once the path
 /// ends), over any input. With both set, the recording shows what the
 /// playback did, which checks the player.
 /// FL_CAM_LOCK is applied after and overrides the playback, so do not
 /// set it with FL_CAM_PLAY.
 pub struct CamPath {
-    rec: Option<(std::fs::File, f32)>,
+    rec: Option<CamRec>,
+    /// Play-log camera recorder, its BattleClock battle id, and start time.
+    log: Option<(CamRec, u32, f32)>,
+    /// Last play-log battle number opened or attempted.
+    log_battle: u32,
     play: Option<Vec<[f32; 6]>>,
     start: Option<f32>,
 }
 
 const CAM_REC_STEP: f32 = 0.25;
+
+/// One file a camera path is recorded to, and the time of its next sample.
+struct CamRec {
+    file: std::fs::File,
+    next: f32,
+}
+
+impl CamRec {
+    fn new(file: std::fs::File) -> Self {
+        Self { file, next: 0.0 }
+    }
+
+    /// The camera's line at `t`, once every CAM_REC_STEP seconds.
+    fn sample(&mut self, cam: &RtsCamera, t: f32) {
+        if t >= self.next {
+            use std::io::Write;
+            self.next = t + CAM_REC_STEP;
+            let _ = writeln!(self.file, "{}", cam_line(cam, t));
+        }
+    }
+}
+
+/// A camera path's line: `t x z yaw pitch dist`.
+fn cam_line(cam: &RtsCamera, t: f32) -> String {
+    format!("{t:.2} {:.2} {:.2} {:.4} {:.4} {:.2}", cam.focus.x, cam.focus.z, cam.yaw, cam.pitch, cam.distance)
+}
 
 impl CamPath {
     fn from_env() -> Self {
@@ -425,18 +461,27 @@ impl CamPath {
         let rec = std::env::var("FL_CAM_REC").ok().and_then(|p| match std::fs::File::create(&p) {
             Ok(file) => {
                 info!("camera path: recording to {p} every {CAM_REC_STEP} s");
-                Some((file, 0.0))
+                Some(CamRec::new(file))
             }
             Err(e) => {
                 warn!("camera path: cannot write {p}: {e}");
                 None
             }
         });
-        Self { rec, play, start: None }
+        Self { rec, log: None, log_battle: 0, play, start: None }
     }
 
-    fn tick(&mut self, cam: &mut RtsCamera, now: f32) {
-        if self.rec.is_none() && self.play.is_none() {
+    /// One frame in battle at `now` (the game's seconds), in the battle
+    /// clock's battle `battle`.
+    fn tick(&mut self, cam: &mut RtsCamera, now: f32, battle: u32) {
+        // The play log's battle n began its first tick: its file opens,
+        // its clock starts.
+        let n = crate::play_log::battle();
+        if n != self.log_battle {
+            self.log_battle = n;
+            self.log = crate::play_log::create(&format!("cam-{n}.log")).map(|f| (CamRec::new(f), battle, now));
+        }
+        if self.rec.is_none() && self.play.is_none() && self.log.is_none() {
             return;
         }
         let t = now - *self.start.get_or_insert(now);
@@ -460,16 +505,15 @@ impl CamPath {
             cam.distance = s[5];
             cam.target_distance = s[5];
         }
-        if let Some((file, next)) = &mut self.rec
-            && t >= *next
+        if let Some(rec) = &mut self.rec {
+            rec.sample(cam, t);
+        }
+        // Only record samples belonging to the active battle; the next battle's
+        // deployment is skipped until its first tick opens the next cam-<n>.log.
+        if let Some((rec, of, first)) = &mut self.log
+            && *of == battle
         {
-            use std::io::Write;
-            *next = t + CAM_REC_STEP;
-            let _ = writeln!(
-                file,
-                "{t:.2} {:.2} {:.2} {:.4} {:.4} {:.2}",
-                cam.focus.x, cam.focus.z, cam.yaw, cam.pitch, cam.distance
-            );
+            rec.sample(cam, now - *first);
         }
     }
 }
@@ -487,6 +531,28 @@ fn camera_eye(cam: &RtsCamera, terrain: &crate::terrain::Terrain) -> Vec3 {
 mod tests {
     use super::*;
     use crate::terrain::{MapKind, build_terrain};
+
+    /// A recorded path has one `t x z yaw pitch dist` line per
+    /// CAM_REC_STEP seconds of frames, which the player reads back.
+    #[test]
+    fn a_recorded_path_has_a_line_per_step_in_the_players_format() {
+        let path = std::env::temp_dir().join(format!("flanks-cam-test-{}.log", std::process::id()));
+        let cam = RtsCamera { focus: Vec3::new(1.5, 0.0, -2.25), yaw: 0.5, pitch: 0.9, distance: 80.0, target_distance: 80.0, lift: 0.0 };
+        {
+            let mut rec = CamRec::new(std::fs::File::create(&path).unwrap());
+            for frame in 0..60 {
+                rec.sample(&cam, frame as f32 / 60.0);
+            }
+        }
+        let text = std::fs::read_to_string(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 4, "{text}");
+        assert_eq!(lines[0], "0.00 1.50 -2.25 0.5000 0.9000 80.00");
+        for line in lines {
+            assert_eq!(line.split_whitespace().filter_map(|v| v.parse::<f32>().ok()).count(), 6);
+        }
+    }
 
     #[test]
     fn camera_clears_the_ground_at_minimum_zoom_and_pitch() {

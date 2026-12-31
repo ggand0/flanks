@@ -27,13 +27,19 @@
 //!   his velocity, his target, out of formation or not), every regiment's
 //!   line as in `regs.log`, and where the camera looks, so the regiment
 //!   on screen can be found in it.
+//! - `cam-<n>.log`, in a launch with a camera (the window, or the
+//!   headless renderer of `--shots` and `--video`): the camera's path in
+//!   battle number n, in `FL_CAM_REC`'s lines (camera.rs `CamPath`), one
+//!   every quarter second, `t` counted from that battle's first tick, so
+//!   `FL_SETUP=setup-<n>.yaml FL_DEPLOY=0 FL_CAM_PLAY=cam-<n>.log` with
+//!   its seed shows the battle as the player saw it.
 //!
 //! A file that cannot be written costs a warning and the game goes on.
 
 use bevy::prelude::*;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use crate::game_state::{BattleClock, BattleConfig, ScriptSet};
@@ -124,6 +130,26 @@ fn dir() -> Option<&'static Path> {
     .as_deref()
 }
 
+/// The number of this launch's battle whose first tick has run (the n
+/// of `setup-<n>.yaml`), 0 before the first.
+static BATTLE: AtomicU32 = AtomicU32::new(0);
+
+/// The battle number of the files the play log writes now, 0 before the
+/// first battle's first tick (`BATTLE`).
+pub fn battle() -> u32 {
+    BATTLE.load(Ordering::Relaxed)
+}
+
+/// A new file `name` in the play's folder, with the log on; `None` after
+/// a warning when it cannot be made.
+pub fn create(name: &str) -> Option<std::fs::File> {
+    if !on() {
+        return None;
+    }
+    let path = dir()?.join(name);
+    std::fs::File::create(&path).map_err(|e| warn!("[play-log] {}: {e}", path.display())).ok()
+}
+
 /// Append one line to `orders.log`, with the log on. The file is opened
 /// on the first line; when it cannot be, the lines are dropped after one
 /// warning.
@@ -177,6 +203,7 @@ fn log_battle_start(
     log.started = Some(clock.battle);
     log.battles += 1;
     let n = log.battles;
+    BATTLE.store(n, Ordering::Relaxed);
     // The orders' clock (orders.rs, the player's orders), so their times
     // read against this line.
     order_line(&format!("[battle] {n} started t={:.1}s", time.elapsed_secs()));
