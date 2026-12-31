@@ -76,9 +76,11 @@ impl RegState {
 /// A regiment's contact frame (frontline.rs).
 #[derive(Clone, Default)]
 pub struct ContactState {
-    /// Holding a contact frame (frontline.rs): an attacking regiment in
-    /// melee stops chasing its target's center and holds its slots with
-    /// the front rank on the fight line.
+    /// Holding a contact frame (`frontline.rs`): an attacking regiment in
+    /// melee stops chasing its target's center and holds its slots with the
+    /// front rank on the fight line. A charging regiment locks once its
+    /// crash ends; a walking regiment attacking over open ground waits until
+    /// its forward advance stops.
     pub active: bool,
     /// The contact frame's lateral position along the regiment's right
     /// vector, fixed when contact begins so the block cannot slide
@@ -583,8 +585,8 @@ impl GroupData {
 }
 
 /// The attack front: an attacker with a living friend between it and its
-/// target lays its front rank on the enemy's outline where the line to the
-/// target crosses it (`Groups::front_on_outline`), so it stands behind the
+/// target lays its front rank on the nearest enemy outline its front meets
+/// on the line to the target (`Groups::front_on_outline`), so it stands behind the
 /// friend instead of walking into the friend's ranks toward the target's
 /// centre. On by default; FL_ATTACK_FRONT set to anything but 3 turns it
 /// off, and every attacker then goes for the target's centre.
@@ -676,25 +678,29 @@ impl Groups {
     /// them), whatever the friend test finds; None only when the two
     /// centroids coincide. Only `front_on_outline` sends a regiment to this
     /// goal, and only with a friend between; the F3 view draws it either
-    /// way. "Between": the friend's centroid lies in the corridor from
-    /// `g`'s centroid to `t`'s, ahead of `g`'s centroid and short of `t`'s,
+    /// way. The corridor runs from `g`'s centroid along the line to `t`'s,
     /// no further to the side of the line than half `g`'s block width
-    /// across it (`sim::route::half_width`), and the friend stands on
-    /// `g`'s level (`GroupData::over`): a regiment on the wall's walk is
-    /// not between two on the ground below it, nor an enemy up there in
-    /// the corridor of an attack on the ground. The contact point is where the
-    /// line from `g`'s centroid to `t`'s centroid first crosses the outline
-    /// of the nearest enemy regiment on the way (`t`, or a living enemy
-    /// whose centroid lies in the same corridor; nearest = the smallest
-    /// distance along the line to its outline, `outline_entry`). The goal
-    /// is on the line, `g`'s own half depth (`formation::front_offset`)
-    /// short of the contact point, so `g`'s front rank stands on it. An
-    /// outline that lies at `g`'s front rank or behind it along the line
-    /// (an enemy beside a wide block, whose nearest corner stands level
-    /// with the block or behind it, or a target the block stands in) is
-    /// one the front rank has reached: the contact point is the middle of
-    /// the front rank and the goal `g`'s centroid, so an attack never sends
-    /// its regiment back from its target.
+    /// across it (`sim::route::half_width`), on `g`'s level
+    /// (`GroupData::over`): a regiment on the wall's walk is not between
+    /// two on the ground below it, nor an enemy up there in the corridor of
+    /// an attack on the ground. "Between": the friend's centroid lies in
+    /// the corridor ahead of `g`'s centroid and short of where `g`'s front
+    /// rank first meets `t`'s outline (`frontage_entry`), so a friend
+    /// fighting `t` on its far side or its flank, or standing in it, is
+    /// not in the way. The contact point
+    /// is on the line, where `g`'s front rank first meets the nearest enemy
+    /// on the way: `t`'s outline where the line crosses it, or a living
+    /// enemy whose centroid lies in the corridor short of `t`'s, where the
+    /// part of its outline within `g`'s frontage comes nearest along the
+    /// line (`frontage_entry`); an enemy whose outline stays outside the
+    /// frontage is passed by. The goal is on the line, `g`'s own half
+    /// depth (`formation::front_offset`) short of the contact point, so
+    /// `g`'s front rank stands on it. An outline that lies at `g`'s front
+    /// rank or behind it along the line (an enemy beside a wide block whose
+    /// near end reaches level with the block or behind it, or a target the
+    /// block stands in) is one the front rank has reached: the contact
+    /// point is the middle of the front rank and the goal `g`'s centroid,
+    /// so an attack never sends its regiment back from its target.
     pub(crate) fn outline_contact(&self, g: usize, t: usize) -> Option<(Vec2, Vec2, bool)> {
         let gd = &self.list[g];
         let td = &self.list[t];
@@ -707,23 +713,24 @@ impl Groups {
         let across = Vec2::new(-d.y, d.x);
         let half = crate::sim::route::half_width(gd, d);
         let half_g = crate::unit_types::half_height(gd.kind as usize);
-        let in_corridor = |hd: &GroupData| {
+        let in_corridor = |hd: &GroupData, end: f32| {
             let c = hd.centroid;
             let s = (c - a).dot(d);
             s > 0.0
-                && s < len
+                && s < end
                 && (c - a).dot(across).abs() < half
                 && !crate::sim::soldier::levels_apart(hd.over - gd.over, half_g, crate::unit_types::half_height(hd.kind as usize))
         };
+        let near = frontage_entry(td, a, d, half);
         let friend = self
             .list
             .iter()
             .enumerate()
-            .any(|(f, fd)| f != g && fd.team == gd.team && fd.count > 0 && in_corridor(fd));
+            .any(|(f, fd)| f != g && fd.team == gd.team && fd.count > 0 && in_corridor(fd, near));
         let mut edge = outline_entry(td, a, d);
         for (h, hd) in self.list.iter().enumerate() {
-            if h != t && hd.team != gd.team && hd.count > 0 && in_corridor(hd) {
-                edge = edge.min(outline_entry(hd, a, d));
+            if h != t && hd.team != gd.team && hd.count > 0 && in_corridor(hd, len) {
+                edge = edge.min(frontage_entry(hd, a, d, half));
             }
         }
         let front = crate::formation::front_offset(gd);
@@ -733,15 +740,61 @@ impl Groups {
 }
 
 /// The attack front: how far along the line from `a` in the unit
+/// direction `d` the front rank of a regiment walking down it, `half`
+/// metres to each side of the line, first meets regiment `hd`'s outline
+/// (the same outline as `outline_entry`). It is the nearest point along
+/// the line of the part of the outline that lies within `half` of the
+/// line; infinite when no part of it does, so a regiment that stands off
+/// to the side is passed by. Negative when that part reaches behind `a`.
+pub(crate) fn frontage_entry(hd: &GroupData, a: Vec2, d: Vec2, half: f32) -> f32 {
+    let r = crate::formation::block_rect(hd);
+    let across = Vec2::new(-d.y, d.x);
+    let c = r.centre - a;
+    let (c_along, c_across) = (c.dot(d), c.dot(across));
+    if r.fwd == Vec2::ZERO {
+        let rad = r.half_w;
+        if c_across.abs() - rad >= half {
+            return f32::INFINITY;
+        }
+        let gap = (c_across.abs() - half).max(0.0);
+        return c_along - (rad * rad - gap * gap).max(0.0).sqrt();
+    }
+    let half_w = (r.half_w - 1.0).max(0.0);
+    let half_d = (r.half_d - 1.0).max(0.0);
+    let right = Vec2::new(r.fwd.y, -r.fwd.x);
+    // Corners in (along, across) coordinates around the rectangle.
+    let corner = |sw: f32, sd: f32| {
+        let p = c + right * (sw * half_w) + r.fwd * (sd * half_d);
+        (p.dot(d), p.dot(across))
+    };
+    let corners = [corner(-1.0, 1.0), corner(1.0, 1.0), corner(1.0, -1.0), corner(-1.0, -1.0)];
+    // The nearest point of the outline cut to the strip is one of its
+    // corners inside the strip or where an edge crosses a side of it.
+    let mut near = f32::INFINITY;
+    for (i, &(s, w)) in corners.iter().enumerate() {
+        if w.abs() <= half {
+            near = near.min(s);
+        }
+        let (s2, w2) = corners[(i + 1) % 4];
+        for side in [-half, half] {
+            if (w - side) * (w2 - side) < 0.0 {
+                near = near.min(s + (s2 - s) * (side - w) / (w2 - w));
+            }
+        }
+    }
+    near
+}
+
+/// The attack front: how far along the line from `a` in the unit
 /// direction `d` it first meets regiment `hd`'s outline. The outline is
 /// the formation code's own block (`formation::block_rect`: about the
 /// centroid, turned to the facing, files and ranks at the spacing as the
 /// block stands, open order included; a blob or a block with no files a
 /// disc of its footprint radius) without its metre of margin, so its
 /// front edge is the front rank (`formation::front_offset`), its sides
-/// the flank files and its back the rear rank. A line that misses the
-/// outline (only for an enemy beside the line, never the target, which
-/// the line runs to) meets it where the outline's nearest corner stands
+/// the flank files and its back the rear rank. The attack front cuts only
+/// its target's outline with it, which the line runs to; a line that
+/// misses an outline meets it where the outline's nearest corner stands
 /// along the line. Negative when `a` stands inside the outline.
 pub(crate) fn outline_entry(hd: &GroupData, a: Vec2, d: Vec2) -> f32 {
     let r = crate::formation::block_rect(hd);
@@ -2767,6 +2820,7 @@ mod tests {
         let friend = regiment(crate::unit_types::KIND_SPEAR, 500, Vec2::new(15.0, -5.0), normal);
         let mut target = regiment(crate::unit_types::KIND_SPEAR, 500, Vec2::new(30.0, 0.0), normal);
         target.team = 1;
+        target.facing = crate::formation::facing_of(-Vec2::X);
         // Its files run along the line to the target, its nearest corner
         // about 14 m behind the line's centroid.
         let mut beside = regiment(crate::unit_types::KIND_SPEAR, 500, Vec2::new(3.0, 30.0), normal);
@@ -2776,7 +2830,8 @@ mod tests {
         let mut groups = Groups { list: vec![line, friend, target, beside] };
         let (goal, point, between) = groups.outline_contact(0, 2).expect("the centroids differ");
         assert!(between, "the friend stands between");
-        assert!(crate::orders::outline_entry(&groups.list[3], Vec2::ZERO, Vec2::X) < 0.0, "the enemy beside reaches back past the line");
+        let half = crate::sim::route::half_width(&groups.list[0], Vec2::X);
+        assert!(crate::orders::frontage_entry(&groups.list[3], Vec2::ZERO, Vec2::X, half) < 0.0, "the enemy beside reaches back past the line");
         assert!(goal.distance(Vec2::ZERO) < 1e-4, "the goal {goal} is the line's own centroid");
         let front = crate::formation::front_offset(&groups.list[0]);
         assert!((point.x - front).abs() < 1e-4, "the contact point {point} is the middle of the front rank");
@@ -2800,6 +2855,139 @@ mod tests {
         assert!(groups.front_on_outline(0, 2).is_some(), "the friend on the ground stands between");
         groups.list[1].over = crate::town_layout::WALK;
         assert!(groups.front_on_outline(0, 2).is_none(), "the friend on the walk stands between");
+    }
+
+    /// A friend stands between a regiment and its target only short of
+    /// where the regiment's front rank first meets the target: one in the
+    /// target's ranks, past them or beside its flank, fighting it, is not
+    /// in the way.
+    #[test]
+    fn a_friend_past_the_targets_near_edge_is_not_between() {
+        let normal = crate::formation::FormSpacing::Normal;
+        let mut line = regiment(crate::unit_types::KIND_HEAVY, 200, Vec2::ZERO, normal);
+        line.facing = crate::formation::facing_of(Vec2::X);
+        let mut target = regiment(crate::unit_types::KIND_SPEAR, 200, Vec2::new(60.0, 0.0), normal);
+        target.team = 1;
+        target.facing = crate::formation::facing_of(-Vec2::X);
+        let friend = regiment(crate::unit_types::KIND_ARCHER, 100, Vec2::ZERO, normal);
+        let mut groups = Groups { list: vec![line, target, friend] };
+        let entry = crate::orders::outline_entry(&groups.list[1], Vec2::ZERO, Vec2::X);
+        assert!(entry > 50.0 && entry < 59.0, "the target's near edge {entry}");
+        for (x, between) in [(30.0, true), (entry - 0.5, true), (entry + 0.5, false), ((entry + 60.0) * 0.5, false), (59.0, false)] {
+            groups.list[2].centroid = Vec2::new(x, 3.0);
+            let (_, _, friend) = groups.outline_contact(0, 1).expect("the centroids differ");
+            assert_eq!(friend, between, "a friend at {x}, the near edge at {entry}");
+            assert_eq!(groups.front_on_outline(0, 1).is_some(), between);
+        }
+        // The target turned aslant: the front rank meets its near corner
+        // well short of where the centre line enters it. A friend fighting
+        // its flank past that corner is not between.
+        groups.list[1].facing = crate::formation::facing_of(Vec2::new(-1.0, -1.0));
+        let half = crate::sim::route::half_width(&groups.list[0], Vec2::X);
+        let near = crate::orders::frontage_entry(&groups.list[1], Vec2::ZERO, Vec2::X, half);
+        let entry = crate::orders::outline_entry(&groups.list[1], Vec2::ZERO, Vec2::X);
+        assert!(near + 5.0 < entry, "the corner at {near}, the line's entry at {entry}");
+        for (x, between) in [(near - 0.5, true), (near + 0.5, false), ((near + entry) * 0.5, false)] {
+            groups.list[2].centroid = Vec2::new(x, 3.0);
+            assert_eq!(groups.front_on_outline(0, 1).is_some(), between, "a friend at {x}, the corner at {near}");
+        }
+    }
+
+    /// The nearest point along the line from `a` in the direction `d` of
+    /// `hd`'s outline within `half` of the line, found by laying a fine
+    /// grid over the outline: the answer `frontage_entry` must give.
+    fn frontage_by_grid(hd: &GroupData, a: Vec2, d: Vec2, half: f32) -> f32 {
+        let r = crate::formation::block_rect(hd);
+        let across = Vec2::new(-d.y, d.x);
+        let (fwd, hw, hd_) = if r.fwd == Vec2::ZERO {
+            (Vec2::X, r.half_w, r.half_w)
+        } else {
+            (r.fwd, (r.half_w - 1.0).max(0.0), (r.half_d - 1.0).max(0.0))
+        };
+        let right = Vec2::new(fwd.y, -fwd.x);
+        let n = 400;
+        let mut near = f32::INFINITY;
+        for i in 0..=n {
+            for j in 0..=n {
+                let (u, v) = (i as f32 / n as f32 * 2.0 - 1.0, j as f32 / n as f32 * 2.0 - 1.0);
+                if r.fwd == Vec2::ZERO && u * u + v * v > 1.0 {
+                    continue;
+                }
+                let p = r.centre + right * (u * hw) + fwd * (v * hd_) - a;
+                if p.dot(across).abs() <= half {
+                    near = near.min(p.dot(d));
+                }
+            }
+        }
+        near
+    }
+
+    /// An enemy other than the target stops a regiment where its front
+    /// rank first meets that enemy's outline: the nearest point of the
+    /// part of the outline within the frontage, never a corner off to the
+    /// side of it. An enemy whose outline stays outside the frontage is no
+    /// stop at all, and one the centre line runs square into stops it
+    /// where the line meets it, as the target's outline does.
+    #[test]
+    fn an_enemy_in_the_way_stops_the_front_where_its_front_rank_meets_it() {
+        let normal = crate::formation::FormSpacing::Normal;
+        let mut line = regiment(crate::unit_types::KIND_HEAVY, 200, Vec2::ZERO, normal);
+        line.facing = crate::formation::facing_of(Vec2::X);
+        let half = crate::sim::route::half_width(&line, Vec2::X);
+        let friend = regiment(crate::unit_types::KIND_SPEAR, 100, Vec2::new(10.0, 0.0), normal);
+        let mut target = regiment(crate::unit_types::KIND_SPEAR, 200, Vec2::new(80.0, 0.0), normal);
+        target.team = 1;
+        target.facing = crate::formation::facing_of(-Vec2::X);
+        // Turned aslant, its centre inside the corridor near its side, so
+        // the corner nearest along the line lies outside the frontage.
+        let mut aslant = regiment(crate::unit_types::KIND_SPEAR, 200, Vec2::new(40.0, half - 2.0), normal);
+        aslant.team = 1;
+        aslant.facing = crate::formation::facing_of(Vec2::new(-1.7, -1.0));
+        let mut groups = Groups { list: vec![line, friend, target, aslant] };
+        let (a, d) = (Vec2::ZERO, Vec2::X);
+        let across = Vec2::new(-d.y, d.x);
+        let enemy = &groups.list[3];
+        let at = crate::orders::frontage_entry(enemy, a, d, half);
+        assert!((at - frontage_by_grid(enemy, a, d, half)).abs() < 0.2, "{at} against the grid");
+        let r = crate::formation::block_rect(enemy);
+        let right = Vec2::new(r.fwd.y, -r.fwd.x);
+        let nearest = [(-1.0, 1.0), (1.0, 1.0), (1.0, -1.0), (-1.0, -1.0)]
+            .map(|(sw, sd)| r.centre + right * (sw * (r.half_w - 1.0)) + r.fwd * (sd * (r.half_d - 1.0)))
+            .into_iter()
+            .min_by(|p, q| p.dot(d).total_cmp(&q.dot(d)))
+            .unwrap();
+        assert!(nearest.dot(across).abs() > half, "the nearest corner {nearest} stands outside the frontage {half}");
+        assert!(at > nearest.dot(d) + 1.0, "the front meets the outline {at} past its nearest corner {}", nearest.dot(d));
+        let (goal, point, between) = groups.outline_contact(0, 2).expect("the centroids differ");
+        let front = crate::formation::front_offset(&groups.list[0]);
+        assert!(between, "the friend stands between");
+        assert!((point.x - at).abs() < 1e-4 && (goal.x - (at - front)).abs() < 1e-4, "the goal {goal} puts the front rank on the enemy in the way at {at}");
+        // Off to the side, clear of the frontage: no stop.
+        let mut clear = regiment(crate::unit_types::KIND_SPEAR, 200, Vec2::new(40.0, half + 60.0), normal);
+        clear.team = 1;
+        clear.facing = groups.list[3].facing;
+        assert_eq!(crate::orders::frontage_entry(&clear, a, d, half), f32::INFINITY);
+        let mut disc = regiment(crate::unit_types::KIND_SPEAR, 200, clear.centroid, normal);
+        disc.team = 1;
+        disc.shape = FormShape::Blob;
+        assert_eq!(crate::orders::frontage_entry(&disc, a, d, half), f32::INFINITY);
+        disc.centroid = Vec2::new(40.0, half + 2.0);
+        let at = crate::orders::frontage_entry(&disc, a, d, half);
+        assert!((at - frontage_by_grid(&disc, a, d, half)).abs() < 0.2, "the disc's {at} against the grid");
+        // Square ahead on the centre line: where the line meets it.
+        let mut ahead = regiment(crate::unit_types::KIND_SPEAR, 200, Vec2::new(40.0, 0.0), normal);
+        ahead.team = 1;
+        ahead.facing = crate::formation::facing_of(-Vec2::X);
+        let at = crate::orders::frontage_entry(&ahead, a, d, half);
+        assert!((at - crate::orders::outline_entry(&ahead, a, d)).abs() < 1e-4, "{at} where the line meets it");
+        groups.list[3] = ahead;
+        let (_, point, _) = groups.outline_contact(0, 2).expect("the centroids differ");
+        assert!((point.x - at).abs() < 1e-4, "the contact point {point} on the enemy ahead");
+        // That enemy gone, the target's outline where the line crosses it.
+        groups.list[3].count = 0;
+        let (_, point, _) = groups.outline_contact(0, 2).expect("the centroids differ");
+        let entry = crate::orders::outline_entry(&groups.list[2], a, d);
+        assert!((point.x - entry).abs() < 1e-4, "the contact point {point} on the target's outline {entry}");
     }
 
     /// A regiment that breaks on the walk gives up its spots: a steady

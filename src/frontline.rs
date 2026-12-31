@@ -971,15 +971,15 @@ fn melee_clock(g: usize, group: &mut crate::orders::GroupData, tk: &GroupsTick, 
     // target's live center, which is right for the approach but
     // wrong in melee: every slot sits inside the enemy and moves
     // with it, so rear men lean on the backs ahead and whole blocks
-    // slide after a moving center. M2TW stops
-    // updating a formation near the end of its path
-    // (formation_hold_distance). So once a real share of the
-    // regiment is fighting, whoever the enemy is, the frame holds:
-    // laterally where the block stood at contact, and in depth with
-    // its front slot on the fight line, the mean position of the
-    // men striking at an enemy ahead, as it stands at contact. Then
-    // the frame stays put for the whole fight, as an M2TW formation
-    // does: a file with no enemy in front of it holds its slots, and
+    // slide after a moving center. So once a real share of the
+    // regiment is fighting, whoever the enemy is, and its block has
+    // stopped coming on (a charge's crash has ended, a walk at its
+    // target across open ground has stopped), the frame holds
+    // (`contact_frame`): sideways on its target's centre or where the
+    // block stands, and in depth with its front slot on the fight
+    // line, the mean position of the men striking at an enemy ahead,
+    // as it stands at contact. Then the frame stays put for the whole
+    // fight: a file with no enemy in front of it holds its slots, and
     // men who see an enemy go to him themselves (sim/soldier/).
     // Built from the regiment's own slot geometry, so any width,
     // depth and spacing works.
@@ -1055,8 +1055,12 @@ fn contact_frame(g: usize, group: &mut crate::orders::GroupData, tk: &GroupsTick
         if counts[t as usize] > 0 && !broken[t as usize]);
     let formed = group.shape == crate::formation::FormShape::Rect
         && !group.state.is_broken();
-    let starts = fight_n >= lock_threshold;
-    if formed && attacking && engaged && !group.charge.crashing && (group.contact.active || starts) {
+    if formed
+        && attacking
+        && engaged
+        && !group.charge.crashing
+        && (group.contact.active || (fight_n >= lock_threshold && !advancing(group, tk)))
+    {
         let f = fwd[g];
         let r = Vec2::new(f.y, -f.x);
         if !group.contact.active {
@@ -1123,6 +1127,28 @@ fn contact_frame(g: usize, group: &mut crate::orders::GroupData, tk: &GroupsTick
         group.fight_line = f32::NAN;
     }
     group.engaged = engaged;
+}
+
+/// Returns true while a walking attacking regiment is still advancing
+/// across open ground toward a target it has not charged. Delaying the
+/// contact frame until `approach_speed` falls below `CRASH_STALL` keeps
+/// early corner contact from freezing the rest of the formation short of
+/// the fight. Targets unreachable by a straight walk (walls, drums) lock
+/// immediately.
+#[inline(never)]
+fn advancing(group: &crate::orders::GroupData, tk: &GroupsTick) -> bool {
+    let GroupsTick { cents, floors, nav, .. } = *tk;
+    match group.order {
+        Some(crate::orders::Order::Attack(t)) => {
+            !group.charge.active
+                && group.charge.spent_on != Some(t)
+                && group.charge.approach_speed >= CRASH_STALL
+                && nav.is_none_or(|nav| {
+                    nav.walk_line_whole_floors(group.centroid, group.floor, cents[t as usize], Some(floors[t as usize]))
+                })
+        }
+        _ => false,
+    }
 }
 
 /// A regiment whose charge at its attack target has ended starts no new
@@ -1310,9 +1336,9 @@ fn draw_fight_points(
 
 /// With the attack front on (orders.rs `attack_front`) and the debug
 /// overlay on (F3), for each selected regiment under an attack order with
-/// a living target. The contact point is where the line from the
-/// regiment's centre to its target's centre first crosses an enemy outline
-/// (orders.rs `outline_contact`), drawn as a ring with a post joined to
+/// a living target. The contact point is where the regiment's front, on
+/// the line from its centre to its target's centre, first meets an enemy
+/// outline (orders.rs `outline_contact`), drawn as a ring with a post joined to
 /// the regiment's centre, with the enemy outline it was cut against in
 /// orange. With a friend between, the regiment is sent there: the ring
 /// is bright yellow and the regiment's own outline where it will stand
@@ -1408,17 +1434,22 @@ fn draw_attack_front(
             marker(&mut gizmos, from, real, 2.5, GOAL);
         }
         // The enemy outline the point was cut against: the living enemy
-        // whose outline the line meets at the contact point's distance.
+        // the regiment's front meets at the contact point's distance, the
+        // target where the line crosses it and any other where its outline
+        // comes within the frontage.
         let edge = (point - a).dot(d);
+        let half = crate::sim::route::half_width(gd, d);
+        let meets = |h: usize, hd: &crate::orders::GroupData| {
+            let at = if h == t { crate::orders::outline_entry(hd, a, d) } else { crate::orders::frontage_entry(hd, a, d, half) };
+            (at - edge).abs()
+        };
         let cut = groups
             .list
             .iter()
-            .filter(|hd| hd.team != gd.team && hd.count > 0)
-            .min_by(|x, y| {
-                let ex = (crate::orders::outline_entry(x, a, d) - edge).abs();
-                let ey = (crate::orders::outline_entry(y, a, d) - edge).abs();
-                ex.total_cmp(&ey)
-            });
+            .enumerate()
+            .filter(|(_, hd)| hd.team != gd.team && hd.count > 0)
+            .min_by(|(x, xd), (y, yd)| meets(*x, xd).total_cmp(&meets(*y, yd)))
+            .map(|(_, hd)| hd);
         if let Some(hd) = cut {
             block(&mut gizmos, hd, hd.centroid, Vec2::ZERO, ENEMY, false);
         }
@@ -1554,6 +1585,22 @@ mod tests {
         at_target: u32,
         nav: Option<&crate::nav::NavGrid>,
     ) -> crate::orders::GroupData {
+        let group = contact_tick(at, floor, facing, target, at_target, nav, |_| {});
+        assert!(group.contact.active, "the frame is laid");
+        group
+    }
+
+    /// Regiment 0 as in `frame_at_contact`, set up further by `prep`,
+    /// after the tick enough of its men strike, frame laid or not.
+    fn contact_tick(
+        at: Vec2,
+        floor: f32,
+        facing: f32,
+        target: Vec2,
+        at_target: u32,
+        nav: Option<&crate::nav::NavGrid>,
+        prep: impl FnOnce(&mut crate::orders::GroupData),
+    ) -> crate::orders::GroupData {
         let mut group = crate::orders::GroupData::new(0, crate::unit_types::KIND_HEAVY, Vec2::new(500.0, 500.0), 200);
         group.shape = crate::formation::FormShape::Rect;
         group.files = 20;
@@ -1561,6 +1608,7 @@ mod tests {
         group.centroid = at;
         group.floor = floor;
         group.order = Some(crate::orders::Order::Attack(1));
+        prep(&mut group);
         let f = crate::formation::facing_dir(facing);
         let units = Units::default();
         let cols = SumColumns::of(&units);
@@ -1586,7 +1634,6 @@ mod tests {
         };
         let e = Engagement { engaged: true, lock_threshold: 1, fight_n: 3, line_sum: 0.0, line_n: 0, moving: false };
         contact_frame(0, &mut group, &tk, &e);
-        assert!(group.contact.active, "the frame is laid");
         group
     }
 
@@ -1613,6 +1660,38 @@ mod tests {
         assert_eq!((beside.contact.lateral, beside.anchor), (10.0, at));
         // With no grid every target is a straight walk.
         assert!(direct.contact.reach && met.contact.reach && beside.contact.reach);
+    }
+
+    /// A regiment walking at its target with enough of its men striking
+    /// lays no frame while its block still comes on, and marches on to
+    /// its target; it lays one once its advance has stopped. One that
+    /// charged into this target lays it at once, as does one whose
+    /// target is no straight walk on its floor.
+    #[test]
+    fn a_walking_regiment_lays_its_frame_once_its_advance_has_stopped() {
+        let (at, ahead) = (Vec2::new(10.0, 0.0), Vec2::new(15.0, 40.0));
+        let walking = contact_tick(at, 0.0, 0.0, ahead, 3, None, |g| g.charge.approach_speed = 1.0);
+        assert!(!walking.contact.active, "still coming on: no frame");
+        assert!(!walking.stands_with_order(), "it marches on to its target");
+        assert!(matches!(walking.march_order(), Some(crate::orders::Order::Attack(1))));
+        let stopped = contact_tick(at, 0.0, 0.0, ahead, 3, None, |g| g.charge.approach_speed = CRASH_STALL * 0.5);
+        assert!(stopped.contact.active && stopped.stands_with_order(), "stopped: the frame is laid");
+        let charged = contact_tick(at, 0.0, 0.0, ahead, 3, None, |g| {
+            g.charge.approach_speed = 1.0;
+            g.charge.spent_on = Some(1);
+        });
+        assert!(charged.contact.active, "its charge ended on this target: the frame is laid");
+        // On the wall's walk above a block at the wall's foot.
+        use crate::town_layout::{WALL_HALF, WALL_Z};
+        let terrain = crate::terrain::build_terrain(crate::terrain::MapKind::WallDebug);
+        let nav = crate::nav::NavGrid::build(&terrain).expect("a wall map has a grid");
+        let foot = Vec2::new(-110.0, WALL_Z + WALL_HALF + 15.0);
+        let floor = terrain.height_at(foot.x, foot.y);
+        let on_walk = Vec2::new(-105.0, WALL_Z);
+        let above = contact_tick(foot, floor, std::f32::consts::PI, on_walk, 3, Some(&nav), |g| {
+            g.charge.approach_speed = 1.0;
+        });
+        assert!(above.contact.active, "no straight walk to the target: the frame is laid");
     }
 
     /// A regiment at the outer foot of the curtain wall whose target stands

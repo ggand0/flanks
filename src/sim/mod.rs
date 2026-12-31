@@ -123,7 +123,7 @@ pub struct SimViewPlugin;
 
 impl Plugin for SimViewPlugin {
     fn build(&self, app: &mut App) {
-        app.insert_resource(DebugViz(true))
+        app.insert_resource(DebugViz(crate::settings::env_switch("FL_DEBUG_VIZ", true)))
             .init_resource::<contact_viz::ContactViz>()
             .add_systems(
                 Update,
