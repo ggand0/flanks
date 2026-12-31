@@ -76,9 +76,11 @@ impl RegState {
 /// A regiment's contact frame (frontline.rs).
 #[derive(Clone, Default)]
 pub struct ContactState {
-    /// Holding a contact frame (frontline.rs): an attacking regiment in
-    /// melee stops chasing its target's center and holds its slots with
-    /// the front rank on the fight line.
+    /// Holding a contact frame (`frontline.rs`): an attacking regiment in
+    /// melee stops chasing its target's center and holds its slots with the
+    /// front rank on the fight line. A charging regiment locks once its
+    /// crash ends; a walking regiment attacking over open ground waits until
+    /// its forward advance stops.
     pub active: bool,
     /// The contact frame's lateral position along the regiment's right
     /// vector, fixed when contact begins so the block cannot slide
