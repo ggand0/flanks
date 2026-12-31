@@ -27,10 +27,13 @@ pub enum Weapon {
 /// so a man-at-arms still falls to five sword blows and a knight to nine.
 pub const BASE_DMG: [f32; 2] = [18.0, 20.0];
 
-/// Ranged stats shared by every kind that shoots. A kind's own numbers are
-/// its `MissileSpec` row in `TYPES`, filled from the values here that an
-/// arrow in flight (arrows.rs) and the unit shaders' draw also read:
-/// `ATTACK`, the speed band, `DRAW_TICKS` and `CANCEL_TICKS`.
+/// Ranged stats. A kind's own numbers are its `MissileSpec` row in `TYPES`,
+/// filled from the foot archer's values here: `ATTACK`, `AMMO`, the ticks of
+/// the draw, the reload and the pause, the launch's speed and elevation
+/// bands and `AIM_ERR`. An arrow in flight (arrows.rs) and the unit shaders'
+/// draw read `ATTACK`, `DRAW_TICKS` and `CANCEL_TICKS` from here whatever
+/// the kind. Everything else here is shared by every kind that shoots and
+/// has no field in the row.
 pub mod missile {
     /// EDU missile attack: Peasant Archers 5, Longbowmen 6, Yeoman 8.
     /// Plain-archer tier with a bit of punch: plain archers first.
@@ -53,6 +56,10 @@ pub mod missile {
     /// Launch speed band the arc solver may use (verbatim `velocity 20 48`).
     pub const SPEED_MIN: f32 = 20.0;
     pub const SPEED_MAX: f32 = 48.0;
+    /// The launch's elevation band the arc solver may use, in degrees over
+    /// the flat (`MissileSpec::elevation_min`).
+    pub const ELEVATION_MIN: f32 = -45.0;
+    pub const ELEVATION_MAX: f32 = 80.0;
     /// M2TW solves arcs in SI units; arrows fall at real gravity.
     pub const GRAVITY: f32 = 9.81;
     /// The bow's miss, for a man the archer sees whole: the shaft leaves
@@ -64,6 +71,30 @@ pub mod missile {
     pub const AIM_ERR: f32 = 0.016;
     pub const ELEVATION_ERR: f32 = 1.0;
     pub const SPEED_ERR: f32 = 0.5;
+
+    /// How the bow's miss grows with the launch's elevation, `elevation`
+    /// radians over the flat: half the miss for a level shot or one aimed
+    /// down (a shot downward counts as level), rising to the whole miss at
+    /// 45 degrees and three times it at 63 (`0.5 + e/90` to 45 degrees,
+    /// `1 + (e - 45)/9` above, `e` in degrees). A high lob is a shot at a
+    /// spot, its fall drifts and the archer cannot follow it down. It
+    /// multiplies the miss where the arrow is loosed and in the miss the
+    /// solver reads (arrows.rs `miss_clears`, `flat_clears`, `lob_clears`).
+    #[inline]
+    pub fn scatter(elevation: f32) -> f32 {
+        let e = elevation.to_degrees().max(0.0);
+        if e <= 45.0 { 0.5 + e / 90.0 } else { 1.0 + (e - 45.0) / 9.0 }
+    }
+    /// `elevation` (radians over the flat) held a thousandth of a radian
+    /// short of the vertical, up and down: a shaft turned past it by the
+    /// bow's miss would fly back over the archer. The same bound where the
+    /// arrow is loosed (sim/soldier/fight.rs `missed_launch`) and in the
+    /// miss the solver reads (arrows.rs `solve_shot`, `miss_clears`,
+    /// `lob_clears`).
+    #[inline]
+    pub fn short_of_vertical(elevation: f32) -> f32 {
+        elevation.clamp(-std::f32::consts::FRAC_PI_2 + 1e-3, std::f32::consts::FRAC_PI_2 - 1e-3)
+    }
     /// The bow's typical miss as a share of its widest: the turn is two
     /// draws from 0 to 1 summed less one, which spreads over -1..1 with
     /// one standard deviation of the square root of 1/6. An archer judges
@@ -72,7 +103,9 @@ pub mod missile {
     /// The bow's miss as a multiple of `AIM_ERR`, by how many of the four
     /// points up the man's body the archer sees (arrows.rs `seen`): the
     /// less he sees, the worse he shoots. Index 0, a man he does not see
-    /// at all, is the blind shot at a spot of the man's unit.
+    /// at all, is the blind shot at a spot of the man's unit, which an
+    /// archer looses only where the battle's set-up turns blind fire on
+    /// (sim/soldier/mod.rs `Field::blind_fire`).
     pub const SIGHT_ERR: [f32; 5] = [6.0, 4.0, 3.0, 2.0, 1.0];
     /// Missile damage curve, CALIBRATED against archery-range logs.
     /// Arrows use a steeper factor multiplier than melee:
@@ -126,6 +159,12 @@ pub struct MissileSpec {
     /// Launch speed band the arc solver may use, m/s.
     pub speed_min: f32,
     pub speed_max: f32,
+    /// The launch's elevation band the arc solver may use, in degrees over
+    /// the flat. The archer's: no shot is loosed steeper than 45 degrees
+    /// down (a bow cannot be drawn pointing steeper down over a wall's
+    /// foot) or 80 up (an archer cannot aim a lob that steep).
+    pub elevation_min: f32,
+    pub elevation_max: f32,
     /// The bow's miss for a man seen whole, radians (`missile::AIM_ERR`).
     pub aim_err: f32,
     /// A new regiment of the kind starts in skirmish mode.
@@ -133,6 +172,15 @@ pub struct MissileSpec {
     /// He carries a knife and draws it when the enemy is close
     /// (sim/soldier/contact.rs `draw_knife`).
     pub sidearm: bool,
+}
+
+impl MissileSpec {
+    /// Whether a launch whose slope (rise over run) is `tan` lies in the
+    /// bow's elevation band (`elevation_min`, `elevation_max`).
+    #[inline]
+    pub fn elevation_ok(&self, tan: f32) -> bool {
+        tan >= self.elevation_min.to_radians().tan() && tan <= self.elevation_max.to_radians().tan()
+    }
 }
 
 /// The formation orders a kind takes.
@@ -326,15 +374,18 @@ const BOW: MissileSpec = MissileSpec {
     cancel_ticks: missile::CANCEL_TICKS,
     speed_min: missile::SPEED_MIN,
     speed_max: missile::SPEED_MAX,
+    elevation_min: missile::ELEVATION_MIN,
+    elevation_max: missile::ELEVATION_MAX,
     aim_err: missile::AIM_ERR,
     skirmish_default: true,
     sidearm: true,
 };
 
-// An arrow in flight reads `missile::ATTACK` and the speed band whatever
-// kind shot it, and the unit shaders play one draw and one cancelled draw
-// for every kind: a row with another value there would shoot by one number
-// and fly or draw by the other.
+// An arrow in flight reads `missile::ATTACK` whatever kind shot it, and the
+// unit shaders play one draw and one cancelled draw for every kind: a row
+// with another value there would shoot by one number and strike or draw by
+// the other. Every row also has the one speed band, `missile::SPEED_MIN` to
+// `missile::SPEED_MAX`.
 const _: () = {
     let mut k = 0;
     while k < NUM_KINDS {

@@ -279,10 +279,13 @@ fn log_physics() {
 
 /// Ends a `--ticks` run at its limit, or on the tick after the battle was
 /// decided (the victory check runs after the install, so the decided
-/// state's hash is the next tick's), with the run's numbers.
+/// state's hash is the next tick's), with the run's numbers: the ticks,
+/// their speed, the arrows loosed and of them those loosed at a man or a
+/// point the shooter did not see (arrows.rs `ArrowStats`), and the result.
 pub fn end_at_tick_limit(
     clock: Res<BattleClock>,
     outcome_now: Res<crate::ai::BattleOutcome>,
+    arrows: Option<Res<crate::arrows::ArrowStats>>,
     mut run: ResMut<RunState>,
     mut decided: Local<crate::game_state::PerBattle<bool>>,
 ) {
@@ -305,10 +308,12 @@ pub fn end_at_tick_limit(
         Some(_) => "mutual destruction",
     };
     info!(
-        "[run] ticks {} wall {wall:.2} s ({} ticks timed) {:.1} ticks/s result {result}",
+        "[run] ticks {} wall {wall:.2} s ({} ticks timed) {:.1} ticks/s arrows {} unseen {} result {result}",
         clock.tick,
         timed,
         if wall > 0.0 { timed as f64 / wall } else { 0.0 },
+        arrows.as_ref().map_or(0, |a| a.loosed_total),
+        arrows.as_ref().map_or(0, |a| a.unseen_total),
     );
 }
 
