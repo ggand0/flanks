@@ -38,7 +38,8 @@ const REAR_PTS: f32 = 10.0;
 pub const HIT_RATE: f32 = 1.75;
 /// How often a man's answer to a swing he sees is up in time, per point
 /// of defence skill (a knight 6 in 10, a man-at-arms 4, a spearman 3, a
-/// bowman 2), less the fatigue penalty of his attack. FL_GUARD overrides
+/// bowman 2), times the share of it his regiment's fatigue leaves him
+/// (fatigue.rs `guard_share`). FL_GUARD overrides
 /// it for the calibration runs.
 pub const GUARD_PER_SKILL: f32 = 0.10;
 /// The answers, in the style bits of a defend swing byte: the shield
@@ -78,8 +79,8 @@ pub const COUNTER_WINDOW: [(u8, u8); crate::unit_types::NUM_KINDS] = [(0, 11), (
 /// skill (a knight 0.24 a tick, a spearman 0.12). FL_COUNTER_TICK.
 pub const COUNTER_PER_TICK: f32 = 0.04;
 /// Whether a parry that stopped the blow counters at all: this much,
-/// plus `COUNTER_CHANCE_PER_SKILL` per point of defence skill less the
-/// fatigue penalty (a knight 0.98, a bowman 0.86). A parry that does
+/// plus `COUNTER_CHANCE_PER_SKILL` per point of the defence skill his
+/// fatigue leaves him (a fresh knight 0.98, a bowman 0.86). A parry that does
 /// not counter plays its whole clip and he is back on guard.
 /// FL_COUNTER_BASE and FL_COUNTER_SKILL.
 pub const COUNTER_CHANCE_BASE: f32 = 0.8;
@@ -419,6 +420,8 @@ pub fn apply_damage(
             .iter()
             .map(|g| crate::fatigue::attack_penalty(g.fatigue))
             .collect();
+        // Tired men keep a share of their defence skill for the guard.
+        let fat_guard: Vec<f32> = groups.list.iter().map(|g| crate::fatigue::guard_share(g.fatigue)).collect();
         let broken: Vec<bool> = groups.list.iter().map(|g| g.state.is_broken()).collect();
         let mut apply = Apply {
             pos,
@@ -442,6 +445,7 @@ pub fn apply_damage(
             dir_stats,
             sounds,
             fat_atk,
+            fat_guard,
             broken,
         };
         for buf in buffers.iter_mut() {
@@ -479,6 +483,8 @@ struct Apply<'a, 'c> {
     sounds: Option<&'a mut crate::audio::SoundEvents>,
     /// Each regiment's fatigue penalty on its attack points.
     fat_atk: Vec<f32>,
+    /// Each regiment's share of defence skill its fatigue leaves for the guard.
+    fat_guard: Vec<f32>,
     broken: Vec<bool>,
 }
 
@@ -605,7 +611,7 @@ impl Apply<'_, '_> {
     /// The victim's answer to the warning of a swing.
     #[inline]
     fn answer(&mut self, ev: &DamageEvent, blow: &Blow) {
-        let Apply { kind, group, target, swing, swing_t, chain, fat_atk, broken, .. } = self;
+        let Apply { kind, group, target, swing, swing_t, chain, fat_guard, broken, .. } = self;
         let (v, front, left_side, along) = (blow.v, blow.front, blow.left_side, blow.along);
         // The warning of a swing. He answers it if he is free
         // to (ready, or past the follow-through of his own
@@ -638,11 +644,11 @@ impl Apply<'_, '_> {
         // is answered with the blade or taken on the body.
         let shield_side = pv.shield > 0.0 && (front || left_side);
         let parry = ev.chain > 0 || !shield_side || blow.roll(0x27D4_EB2F) < parry_share(kind[v] as usize);
-        // On time: his skill, less what fatigue took from his
-        // arm. A late answer raises the guard as the blow
+        // On time: the share of his skill his fatigue leaves
+        // him. A late answer raises the guard as the blow
         // arrives and still costs him the clip; a late parry
         // meets the blow with his guard open.
-        let skill = (pv.defence_skill + fat_atk[group[v] as usize]).max(0.0);
+        let skill = pv.defence_skill * fat_guard[group[v] as usize];
         let on_time = blow.roll(0x9E37_79B9) < skill * guard_per_skill() * share;
         let (raise, _, len) = guard_timeline(parry);
         let wait = if on_time && ev.warn >= raise { ev.warn - raise } else { ev.warn };
@@ -664,7 +670,7 @@ impl Apply<'_, '_> {
         v_defending: bool,
         v_parrying: bool,
     ) -> bool {
-        let Apply { team, kind, group, target, swing, swing_t, chain, fat_atk, dir_stats, sounds, .. } = self;
+        let Apply { team, kind, group, target, swing, swing_t, chain, fat_guard, dir_stats, sounds, .. } = self;
         let v = blow.v;
         let pv = &TYPES[kind[v] as usize];
         let vt = team[v] as usize;
@@ -672,9 +678,9 @@ impl Apply<'_, '_> {
         if v_guard_up && blow.along >= GUARD_COS_45 && !ev.impale {
             let outcome = if v_parrying {
                 // Whether the counter follows (the kernel
-                // launches it): his skill, less what fatigue
-                // took from his arm.
-                let skill = (pv.defence_skill + fat_atk[group[v] as usize]).max(0.0);
+                // launches it): the share of his skill his
+                // fatigue leaves him.
+                let skill = pv.defence_skill * fat_guard[group[v] as usize];
                 if blow.roll(0x2545_F491) < counter_chance(skill) {
                     swing[v] |= GUARD_STOPPED;
                     target[v] = ev.attacker;

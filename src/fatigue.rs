@@ -56,10 +56,7 @@ const ORDER: [FatigueState; 6] = [
 ];
 
 /// Per-state effects, indexed by `state(f) as usize`: display name,
-/// attack points (MTW1 official table; it lists attack only, so defence
-/// stays untouched), morale level modifier (same table), and locomotion
-/// multiplier (qualitative evidence only — "clear hard penalty at
-/// exhausted, cannot chase" — kept gentle pending a feel pass).
+/// attack penalty, morale modifier, and locomotion speed multiplier.
 const EFFECTS: [(&str, f32, f32, f32); 6] = [
     ("Fresh", 0.0, 0.0, 1.0),
     ("Warmed up", 0.0, 0.0, 1.0),
@@ -81,6 +78,18 @@ pub fn state_name(s: FatigueState) -> &'static str {
 #[inline]
 pub fn attack_penalty(fatigue: f32) -> f32 {
     EFFECTS[state(fatigue) as usize].1
+}
+
+/// Per-state multiplier on defence skill for guard timing and parry
+/// counter chance, indexed by `state(f) as usize`. Scaling by a fraction
+/// instead of subtracting flat points keeps every unit kind above zero
+/// even when exhausted.
+const GUARD_SHARE: [f32; 6] = [1.0, 1.0, 0.85, 0.70, 0.55, 0.40];
+
+/// Multiplier on defence skill kept for guard timing and parry counters.
+#[inline]
+pub fn guard_share(fatigue: f32) -> f32 {
+    GUARD_SHARE[state(fatigue) as usize]
 }
 
 #[inline]
@@ -164,6 +173,23 @@ fn tire(g: &mut crate::orders::GroupData, dt: f32) {
 mod tests {
     use super::*;
     use crate::orders::{GroupData, Order};
+
+    /// A fresh or warmed-up man keeps his whole guard; each state past
+    /// them keeps less, and an exhausted man still keeps some.
+    #[test]
+    fn a_tired_man_keeps_a_share_of_his_guard() {
+        let at = [0.0, 20.0, 40.0, 60.0, 80.0, 100.0];
+        assert_eq!(guard_share(at[0]), 1.0);
+        assert_eq!(guard_share(at[1]), 1.0);
+        for w in at[1..].windows(2) {
+            assert!(guard_share(w[1]) < guard_share(w[0]), "{} against {}", w[1], w[0]);
+        }
+        assert!(guard_share(100.0) > 0.0);
+        // Every kind's guard skill stays above zero.
+        for k in 0..crate::unit_types::NUM_KINDS {
+            assert!(crate::unit_types::TYPES[k].defence_skill * guard_share(100.0) > 0.0, "kind {k}");
+        }
+    }
 
     /// Archers under an attack order who stand off their target, or stand
     /// at a block in their path, rest as a regiment with no order does;
