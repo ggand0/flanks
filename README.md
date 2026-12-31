@@ -58,7 +58,7 @@ Requires Rust 1.95 or newer. The models and ground textures are stored with [Git
 | Battle HUD / unit panel / stats line and debug overlay / hover rings / contact overlay (debug, heavy) | F1 / F2 / F3 / F4 / F5 |
 | Banners and map lines           | G                         |
 
-The Controls tab in Settings lists every binding. The Map option in the menu switches between the grassland, the classic field and the river map; `FL_MAP=classic` or `FL_MAP=river` picks one at launch. `FL_VOLUME=0` mutes the game. A set of `FL_*` environment variables configures sandbox battles and scripted test scenarios (army size, AI on/off, random seed, and so on).
+The Controls tab in Settings lists every binding. The Map option in the menu switches between the grassland, the classic field and the river map; `FL_MAP=classic` or `FL_MAP=river` picks one at launch. `FL_VOLUME=0` mutes the game. `FL_SETTINGS=0` starts with default settings without reading or writing `settings.yaml`, and per-run interface flags (`FL_HUD`, `FL_UNIT_PANEL`, `FL_OVERLAY`, `FL_HOVER_RINGS`, `FL_HIT_FLASH`, `FL_FRONT_LINE`, `FL_CONTACT_VIZ`, `FL_DEBUG_VIZ`) override UI toggles without changing saved settings. A set of `FL_*` environment variables configures sandbox battles and scripted test scenarios (army size, AI on/off, random seed, and so on).
 
 ## Assets
 

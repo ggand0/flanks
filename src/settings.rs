@@ -17,6 +17,25 @@
 //!
 //! F1 to F4 flip the Interface settings in battle, so a key and its
 //! Settings row are the same saved state.
+//!
+//! Environment flags set what a scripted or measured run shows, whatever
+//! the player saved. Each holds for that run only:
+//!
+//! - `FL_SETTINGS=0`: start from the default settings. settings.yaml is
+//!   neither read nor written.
+//! - `FL_HUD=0|1`: the battle HUD (F1).
+//! - `FL_UNIT_PANEL=0|1`: the unit panel (F2).
+//! - `FL_OVERLAY=off|stats|full`: the overlay at the top left (F3).
+//! - `FL_HOVER_RINGS=0|1`: the hover rings (F4).
+//! - `FL_HIT_FLASH=0|1`: soldiers flash white when hit.
+//! - `FL_FRONT_LINE=0|1`: the front line.
+//! - `FL_CONTACT_VIZ=0|1`: the contact overlay (F5, sim/contact_viz.rs).
+//! - `FL_DEBUG_VIZ=0|1`: the banners and map lines (G, `sim::DebugViz`).
+//!
+//! A value outside the allowed ones logs a warning and is ignored. A run
+//! started with any of these flags leaves settings.yaml as it is: no
+//! flag's value, F key or menu change of that run is saved
+//! (`SettingsStore`).
 
 use bevy::ecs::hierarchy::ChildSpawnerCommands;
 use bevy::input::mouse::{AccumulatedMouseScroll, MouseScrollUnit};
@@ -83,21 +102,23 @@ pub struct VideoSettings {
 #[serde(default)]
 pub struct InterfaceSettings {
     /// F1: the battle HUD, meaning the unit card bar with its control
-    /// panel and the balance of power bar.
+    /// panel and the balance of power bar. `FL_HUD=0|1` for one run.
     pub hud: bool,
     /// F2: the unit panel (bottom right) for the hovered or selected
-    /// regiment.
+    /// regiment. `FL_UNIT_PANEL=0|1` for one run.
     pub unit_panel: bool,
     /// F3 cycles it: nothing, the one-line stats readout, or the full
     /// debug overlay, all top left. The periodic log runs either way.
+    /// `FL_OVERLAY=off|stats|full` for one run.
     pub overlay: Overlay,
     /// F4: rings under the soldiers of the regiment under the cursor or
     /// its card, green for the player's, red for the enemy's. Selection
-    /// rings show either way.
+    /// rings show either way. `FL_HOVER_RINGS=0|1` for one run.
     pub hover_rings: bool,
-    /// Soldiers flash white when hit.
+    /// Soldiers flash white when hit. `FL_HIT_FLASH=0|1` for one run.
     pub hit_flash: bool,
     /// The front line drawn along the fighting. G hides it too.
+    /// `FL_FRONT_LINE=0|1` for one run.
     pub front_line: bool,
 }
 
@@ -223,26 +244,215 @@ fn settings_path() -> Option<std::path::PathBuf> {
     Some(dirs::config_dir()?.join("flanks").join("settings.yaml"))
 }
 
+/// The interface flags, each with its setting and the values it takes.
+/// The F5 and G flags set views that are never saved (`env_switch`); they
+/// are listed so that they too make a run leave the file alone.
+const INTERFACE_FLAGS: [&str; 8] = [
+    "FL_HUD",
+    "FL_UNIT_PANEL",
+    "FL_OVERLAY",
+    "FL_HOVER_RINGS",
+    "FL_HIT_FLASH",
+    "FL_FRONT_LINE",
+    "FL_CONTACT_VIZ",
+    "FL_DEBUG_VIZ",
+];
+
+/// What the environment flags did to a run's settings.
+#[derive(Default, Debug)]
+pub struct EnvFlags {
+    /// Every flag that was set, as `NAME=value`, a bad value included.
+    /// Not empty: the run is session only.
+    pub given: Vec<String>,
+    /// One line per value outside the allowed ones; that flag is ignored.
+    pub warnings: Vec<String>,
+}
+
+/// A 0|1 flag through `lookup`: its value, or None when unset. A value
+/// other than 0 or 1 adds a warning and reads as unset.
+fn switch_from(
+    lookup: &impl Fn(&str) -> Option<String>,
+    name: &str,
+    flags: &mut EnvFlags,
+) -> Option<bool> {
+    let v = lookup(name)?;
+    flags.given.push(format!("{name}={v}"));
+    match v.as_str() {
+        "0" => Some(false),
+        "1" => Some(true),
+        _ => {
+            flags.warnings.push(format!("{name}={v} is not one of 0, 1; ignored"));
+            None
+        }
+    }
+}
+
+/// Set the interface settings from their flags (the module docs), read
+/// through `lookup` so a test never touches the process environment.
+/// Returns the flags that were set and any bad value.
+pub fn apply_env_flags(s: &mut Settings, lookup: impl Fn(&str) -> Option<String>) -> EnvFlags {
+    let mut flags = EnvFlags::default();
+    let ui = &mut s.interface;
+    if let Some(on) = switch_from(&lookup, "FL_HUD", &mut flags) {
+        ui.hud = on;
+    }
+    if let Some(on) = switch_from(&lookup, "FL_UNIT_PANEL", &mut flags) {
+        ui.unit_panel = on;
+    }
+    if let Some(v) = lookup("FL_OVERLAY") {
+        flags.given.push(format!("FL_OVERLAY={v}"));
+        match v.as_str() {
+            "off" => ui.overlay = Overlay::Off,
+            "stats" => ui.overlay = Overlay::Stats,
+            "full" => ui.overlay = Overlay::Full,
+            _ => flags
+                .warnings
+                .push(format!("FL_OVERLAY={v} is not one of off, stats, full; ignored")),
+        }
+    }
+    if let Some(on) = switch_from(&lookup, "FL_HOVER_RINGS", &mut flags) {
+        ui.hover_rings = on;
+    }
+    if let Some(on) = switch_from(&lookup, "FL_HIT_FLASH", &mut flags) {
+        ui.hit_flash = on;
+    }
+    if let Some(on) = switch_from(&lookup, "FL_FRONT_LINE", &mut flags) {
+        ui.front_line = on;
+    }
+    // The F5 and G views take their flags where they are made; here they
+    // only count as set. Their warnings come from `env_switch`.
+    for name in &INTERFACE_FLAGS[6..] {
+        if let Some(v) = lookup(name) {
+            flags.given.push(format!("{name}={v}"));
+        }
+    }
+    flags
+}
+
+/// A view's 0|1 flag from the environment, or `default` when unset. A
+/// value other than 0 or 1 logs a warning and gives `default`. For the
+/// views that are not saved settings: the contact overlay (F5) and the
+/// banners and map lines (G).
+pub fn env_switch(name: &str, default: bool) -> bool {
+    let mut flags = EnvFlags::default();
+    let on = switch_from(&|k: &str| std::env::var(k).ok(), name, &mut flags);
+    for w in &flags.warnings {
+        warn!("{w}");
+    }
+    on.unwrap_or(default)
+}
+
+/// Where the settings are saved, and whether this run may write there.
+/// Inserted beside `Settings` by `Settings::load`. The default saves
+/// nowhere.
+#[derive(Resource, Default)]
+pub struct SettingsStore {
+    path: Option<std::path::PathBuf>,
+    /// The flags that make this run session only, as `NAME=value`. Empty:
+    /// the run saves as usual.
+    session_only: Vec<String>,
+    /// Lines for the log once logging is up: the flags' bad values and the
+    /// session only notice. `load` runs before the log exists.
+    notes: Vec<(bool, String)>,
+    /// Tracks whether the skip-save notice has already been logged.
+    told: bool,
+}
+
+impl SettingsStore {
+    /// The run leaves the file as it is.
+    pub fn session_only(&self) -> bool {
+        !self.session_only.is_empty()
+    }
+
+    /// Save `s` to the file, unless the run is session only. Then the
+    /// first call logs why, and every call writes nothing.
+    pub fn save(&mut self, s: &Settings) {
+        if self.session_only() {
+            if !self.told {
+                self.told = true;
+                info!(
+                    "settings: settings.yaml is left as it is: the run was started with {}",
+                    self.session_only.join(" ")
+                );
+            }
+            return;
+        }
+        let Some(path) = &self.path else {
+            warn!("settings: no config dir on this platform, not saving");
+            return;
+        };
+        match s.save_to(path) {
+            Ok(()) => info!("settings: saved {}", path.display()),
+            Err(e) => warn!("settings: failed to save {}: {e}", path.display()),
+        }
+    }
+}
+
 impl Settings {
-    /// Load from disk; any failure (missing file, bad YAML) falls back
-    /// to defaults. Unknown fields are ignored, missing ones default,
-    /// so the file survives schema growth in both directions.
-    pub fn load() -> Self {
-        let Some(path) = settings_path() else { return Self::default() };
-        match std::fs::read_to_string(&path) {
+    /// The settings for this run: the file's, or the defaults with
+    /// `FL_SETTINGS=0`, then the interface flags over them. See `load_from`.
+    pub fn load() -> (Self, SettingsStore) {
+        Self::load_from(settings_path(), |k| std::env::var(k).ok())
+    }
+
+    /// Load from `path`; any failure (no path, missing file, bad YAML)
+    /// falls back to defaults. Unknown fields are ignored, missing ones
+    /// default, so the file survives schema growth in both directions.
+    /// `FL_SETTINGS=0` skips the file, and the interface flags go over
+    /// whatever was loaded, both read through `lookup`. The store saves
+    /// to `path`, or nowhere when a flag was set.
+    pub fn load_from(
+        path: Option<std::path::PathBuf>,
+        lookup: impl Fn(&str) -> Option<String>,
+    ) -> (Self, SettingsStore) {
+        let mut store = SettingsStore { path, ..default() };
+        let fresh = match lookup("FL_SETTINGS") {
+            None => false,
+            Some(v) => {
+                if v != "1" {
+                    store.session_only.push(format!("FL_SETTINGS={v}"));
+                }
+                match v.as_str() {
+                    "0" => true,
+                    "1" => false,
+                    _ => {
+                        store
+                            .notes
+                            .push((true, format!("FL_SETTINGS={v} is not one of 0, 1; ignored")));
+                        false
+                    }
+                }
+            }
+        };
+        let mut s = match (&store.path, fresh) {
+            (Some(path), false) => Self::read(path, &mut store.notes),
+            _ => Self::default(),
+        };
+        let flags = apply_env_flags(&mut s, &lookup);
+        store.notes.extend(flags.warnings.into_iter().map(|w| (true, w)));
+        store.session_only.extend(flags.given);
+        if store.session_only() {
+            store.notes.push((
+                false,
+                format!(
+                    "settings: started with {}, settings.yaml is {} and not saved",
+                    store.session_only.join(" "),
+                    if fresh { "not read" } else { "read" },
+                ),
+            ));
+        }
+        (s, store)
+    }
+
+    fn read(path: &std::path::Path, notes: &mut Vec<(bool, String)>) -> Self {
+        match std::fs::read_to_string(path) {
             Ok(text) => match serde_yaml_ng::from_str::<Self>(&text) {
                 Ok(mut s) => {
                     s.sanitize();
-                    // FL_OVERLAY=off: a measured run starts with the debug
-                    // overlay off whatever the saved setting, so the
-                    // saved F3 state never skews a benchmark.
-                    if std::env::var("FL_OVERLAY").is_ok_and(|v| v == "off") {
-                        s.interface.overlay = Overlay::Off;
-                    }
                     s
                 }
                 Err(e) => {
-                    warn!("settings: failed to parse {}: {e}", path.display());
+                    notes.push((true, format!("settings: failed to parse {}: {e}", path.display())));
                     Self::default()
                 }
             },
@@ -250,25 +460,19 @@ impl Settings {
         }
     }
 
-    fn save(&self) {
-        let Some(path) = settings_path() else {
-            warn!("settings: no config dir on this platform, not saving");
-            return;
-        };
-        let res = (|| -> std::io::Result<()> {
-            std::fs::create_dir_all(path.parent().unwrap())?;
-            let yaml = serde_yaml_ng::to_string(self)
-                .map_err(|e| std::io::Error::other(e.to_string()))?;
-            // Write-then-rename so a crash mid-write can't truncate the
-            // existing file.
-            let tmp = path.with_extension("yaml.tmp");
-            std::fs::write(&tmp, yaml)?;
-            std::fs::rename(&tmp, &path)
-        })();
-        match res {
-            Ok(()) => info!("settings: saved {}", path.display()),
-            Err(e) => warn!("settings: failed to save {}: {e}", path.display()),
+    /// Write to `path`, whatever the run's flags (`SettingsStore::save`
+    /// asks them).
+    pub fn save_to(&self, path: &std::path::Path) -> std::io::Result<()> {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
         }
+        let yaml =
+            serde_yaml_ng::to_string(self).map_err(|e| std::io::Error::other(e.to_string()))?;
+        // Write-then-rename so a crash mid-write can't truncate the
+        // existing file.
+        let tmp = path.with_extension("yaml.tmp");
+        std::fs::write(&tmp, yaml)?;
+        std::fs::rename(&tmp, path)
     }
 
     /// Clamp file-loaded values into sane ranges.
@@ -384,7 +588,8 @@ impl Plugin for SettingsPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<SliderDrag>()
             .init_resource::<ActiveTab>()
-            .add_systems(Startup, load_click_sound)
+            .init_resource::<SettingsStore>()
+            .add_systems(Startup, (load_click_sound, log_store_notes))
             .add_systems(
                 Update,
                 (
@@ -411,6 +616,17 @@ impl Plugin for SettingsPlugin {
 
 fn load_click_sound(mut commands: Commands, assets: Res<AssetServer>) {
     commands.insert_resource(ClickSound(assets.load("sfx_new/ui_select1.mp3")));
+}
+
+/// What `Settings::load` had to say, logged once the log is up.
+fn log_store_notes(mut store: ResMut<SettingsStore>) {
+    for (warning, line) in std::mem::take(&mut store.notes) {
+        if warning {
+            warn!("{line}");
+        } else {
+            info!("{line}");
+        }
+    }
 }
 
 // ── Modal UI ──
@@ -1038,6 +1254,7 @@ fn close_input(
     back: Query<&Interaction, (Changed<Interaction>, With<CloseButton>)>,
     open: Query<Entity, With<SettingsRoot>>,
     settings: Res<Settings>,
+    mut store: ResMut<SettingsStore>,
     mut drag: ResMut<SliderDrag>,
 ) {
     if open.is_empty() {
@@ -1051,7 +1268,7 @@ fn close_input(
         drag.0 = None;
         // Immediate save on close; the debounce also covers this, but
         // closing is the natural commit point.
-        settings.save();
+        store.save(&settings);
     }
 }
 
@@ -1238,6 +1455,7 @@ pub fn present_mode(s: &Settings) -> PresentMode {
 /// keep pushing the deadline, so a drag saves once, on release.
 fn save_debounced(
     settings: Res<Settings>,
+    mut store: ResMut<SettingsStore>,
     time: Res<Time<Real>>,
     mut pending: Local<Option<f32>>,
     mut seen_insert: Local<bool>,
@@ -1254,7 +1472,7 @@ fn save_debounced(
         *t -= time.delta_secs();
         if *t <= 0.0 {
             *pending = None;
-            settings.save();
+            store.save(&settings);
         }
     }
 }
@@ -1282,6 +1500,233 @@ mod tests {
             let yaml = serde_yaml_ng::to_string(&s).unwrap();
             let back: Settings = serde_yaml_ng::from_str(&yaml).unwrap();
             assert_eq!(back.video.window, kind, "{yaml}");
+        }
+    }
+
+    /// A fresh directory under the temp dir, removed by `Dir`'s drop.
+    struct Dir(std::path::PathBuf);
+
+    impl Dir {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir()
+                .join(format!("flanks-settings-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn file(&self) -> std::path::PathBuf {
+            self.0.join("settings.yaml")
+        }
+    }
+
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// A lookup that knows only `vars`.
+    fn env<'a>(vars: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
+        move |k| vars.iter().find(|(n, _)| *n == k).map(|(_, v)| v.to_string())
+    }
+
+    /// Settings far from the defaults, interface included.
+    fn odd() -> Settings {
+        let mut s = Settings::default();
+        s.audio.master = 0.25;
+        s.video.vsync = true;
+        s.video.shadows = false;
+        s.interface = InterfaceSettings {
+            hud: false,
+            unit_panel: false,
+            overlay: Overlay::Stats,
+            hover_rings: false,
+            hit_flash: false,
+            front_line: true,
+        };
+        s
+    }
+
+    fn write(dir: &Dir, s: &Settings) -> Vec<u8> {
+        s.save_to(&dir.file()).unwrap();
+        std::fs::read(dir.file()).unwrap()
+    }
+
+    #[test]
+    fn no_file_and_no_flags_give_the_defaults() {
+        let dir = Dir::new("nofile");
+        let (s, store) = Settings::load_from(Some(dir.file()), env(&[]));
+        assert!(s == Settings::default());
+        assert!(!store.session_only());
+        let (s, _) = Settings::load_from(None, env(&[]));
+        assert!(s == Settings::default());
+    }
+
+    #[test]
+    fn settings_0_ignores_the_file_and_never_writes_it() {
+        let dir = Dir::new("fresh");
+        let before = write(&dir, &odd());
+        let (mut s, mut store) =
+            Settings::load_from(Some(dir.file()), env(&[("FL_SETTINGS", "0")]));
+        assert!(s == Settings::default());
+        assert!(store.session_only());
+        s.interface.hud = false;
+        store.save(&s);
+        store.save(&s);
+        assert_eq!(std::fs::read(dir.file()).unwrap(), before);
+    }
+
+    #[test]
+    fn settings_1_and_a_bad_value_read_the_file() {
+        let dir = Dir::new("settings1");
+        write(&dir, &odd());
+        let (s, store) = Settings::load_from(Some(dir.file()), env(&[("FL_SETTINGS", "1")]));
+        assert!(s == odd());
+        assert!(!store.session_only());
+        let (s, store) = Settings::load_from(Some(dir.file()), env(&[("FL_SETTINGS", "no")]));
+        assert!(s == odd());
+        assert!(store.session_only());
+        assert!(store.notes.iter().any(|(w, l)| *w && l.contains("FL_SETTINGS=no")));
+    }
+
+    /// Reads one interface switch.
+    type Get = fn(&InterfaceSettings) -> bool;
+
+    /// Each 0|1 flag, its setting, against a file saying the opposite.
+    const SWITCHES: [(&str, Get); 5] = [
+        ("FL_HUD", |i| i.hud),
+        ("FL_UNIT_PANEL", |i| i.unit_panel),
+        ("FL_HOVER_RINGS", |i| i.hover_rings),
+        ("FL_HIT_FLASH", |i| i.hit_flash),
+        ("FL_FRONT_LINE", |i| i.front_line),
+    ];
+
+    #[test]
+    fn each_switch_overrides_the_file() {
+        let dir = Dir::new("switches");
+        for (name, get) in SWITCHES {
+            for (value, want) in [("0", false), ("1", true)] {
+                let file = Settings {
+                    interface: InterfaceSettings {
+                        hud: !want,
+                        unit_panel: !want,
+                        overlay: Overlay::Stats,
+                        hover_rings: !want,
+                        hit_flash: !want,
+                        front_line: !want,
+                    },
+                    ..Settings::default()
+                };
+                write(&dir, &file);
+                let (s, store) = Settings::load_from(Some(dir.file()), env(&[(name, value)]));
+                assert_eq!(get(&s.interface), want, "{name}={value}");
+                assert!(store.session_only(), "{name}={value}");
+                // The other settings stay the file's.
+                let mut rest = s.clone();
+                rest.interface = file.interface.clone();
+                assert!(rest == file, "{name}={value}");
+                assert!(store.notes.iter().all(|(w, _)| !w), "{name}={value}");
+            }
+            // A bad value warns and leaves the file's value.
+            let mut file = Settings::default();
+            file.interface.hud = false;
+            file.interface.unit_panel = false;
+            file.interface.hover_rings = false;
+            file.interface.hit_flash = false;
+            file.interface.front_line = false;
+            write(&dir, &file);
+            let (s, store) = Settings::load_from(Some(dir.file()), env(&[(name, "true")]));
+            assert!(!get(&s.interface), "{name}=true");
+            assert!(store.session_only());
+            let warned = format!("{name}=true is not one of 0, 1; ignored");
+            assert!(store.notes.iter().any(|(w, l)| *w && *l == warned), "{:?}", store.notes);
+        }
+    }
+
+    #[test]
+    fn overlay_takes_off_stats_and_full() {
+        let dir = Dir::new("overlay");
+        for (value, file_has, want) in [
+            ("off", Overlay::Full, Overlay::Off),
+            ("off", Overlay::Stats, Overlay::Off),
+            ("stats", Overlay::Off, Overlay::Stats),
+            ("full", Overlay::Off, Overlay::Full),
+            ("Full", Overlay::Stats, Overlay::Stats),
+            ("1", Overlay::Full, Overlay::Full),
+        ] {
+            let mut file = Settings::default();
+            file.interface.overlay = file_has;
+            write(&dir, &file);
+            let (s, store) =
+                Settings::load_from(Some(dir.file()), env(&[("FL_OVERLAY", value)]));
+            assert_eq!(s.interface.overlay, want, "FL_OVERLAY={value}");
+            assert!(store.session_only());
+            let bad = want == file_has && value != "off";
+            assert_eq!(store.notes.iter().any(|(w, _)| *w), bad, "FL_OVERLAY={value}");
+        }
+    }
+
+    #[test]
+    fn overlay_off_without_a_file() {
+        let (s, _) = Settings::load_from(None, env(&[("FL_OVERLAY", "off")]));
+        assert_eq!(s.interface.overlay, Overlay::Off);
+        let mut d = Settings::default();
+        d.interface.overlay = Overlay::Off;
+        assert!(s == d);
+    }
+
+    #[test]
+    fn any_flag_leaves_the_file_as_it_is() {
+        let dir = Dir::new("session");
+        for name in INTERFACE_FLAGS {
+            let value = if name == "FL_OVERLAY" { "full" } else { "1" };
+            let before = write(&dir, &odd());
+            let (mut s, mut store) =
+                Settings::load_from(Some(dir.file()), env(&[(name, value)]));
+            assert!(store.session_only(), "{name}");
+            s.audio.master = 0.75;
+            s.interface.hud = !s.interface.hud;
+            store.save(&s);
+            store.save(&s);
+            assert_eq!(std::fs::read(dir.file()).unwrap(), before, "{name}");
+            assert!(store.told);
+        }
+    }
+
+    #[test]
+    fn no_flag_saves_as_before() {
+        let dir = Dir::new("saves");
+        write(&dir, &odd());
+        let (mut s, mut store) = Settings::load_from(Some(dir.file()), env(&[]));
+        assert!(s == odd());
+        assert!(!store.session_only());
+        assert!(store.notes.is_empty());
+        s.interface.hud = true;
+        s.audio.master = 0.5;
+        store.save(&s);
+        let (back, _) = Settings::load_from(Some(dir.file()), env(&[]));
+        assert!(back.interface.hud);
+        assert_eq!(back.audio.master, 0.5);
+    }
+
+    #[test]
+    fn view_switches_read_0_and_1() {
+        for (name, default) in [("FL_CONTACT_VIZ", false), ("FL_DEBUG_VIZ", true)] {
+            for (value, want) in [("0", Some(false)), ("1", Some(true)), ("yes", None)] {
+                let mut flags = EnvFlags::default();
+                let got = switch_from(&env(&[(name, value)]), name, &mut flags);
+                assert_eq!(got, want, "{name}={value}");
+                assert_eq!(got.unwrap_or(default), want.unwrap_or(default));
+                assert_eq!(flags.warnings.len(), usize::from(want.is_none()));
+            }
+            let mut flags = EnvFlags::default();
+            assert_eq!(switch_from(&env(&[]), name, &mut flags), None);
+            assert!(flags.given.is_empty());
+            // Set, they count for the session only rule.
+            let mut s = Settings::default();
+            assert!(!apply_env_flags(&mut s, env(&[(name, "1")])).given.is_empty());
+            assert!(s == Settings::default());
         }
     }
 

@@ -27,7 +27,7 @@ pub struct ContactViz(pub bool);
 
 impl Default for ContactViz {
     fn default() -> Self {
-        Self(std::env::var("FL_CONTACT_VIZ").is_ok())
+        Self(crate::settings::env_switch("FL_CONTACT_VIZ", false))
     }
 }
 

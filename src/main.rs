@@ -168,7 +168,7 @@ fn main() -> AppExit {
 fn with_view(app: &mut App, window: bool) {
     // Load before the App so the window opens with the saved video
     // settings instead of switching modes one frame in.
-    let user_settings = settings::Settings::load();
+    let (user_settings, settings_store) = settings::Settings::load();
     let mut defaults = DefaultPlugins
         .set(TaskPoolPlugin {
             task_pool_options: task_pool_options(),
@@ -212,6 +212,7 @@ fn with_view(app: &mut App, window: bool) {
     app.add_plugins(game_files::GameFilesPlugin)
         .add_plugins(defaults)
         .insert_resource(user_settings)
+        .insert_resource(settings_store)
         .add_plugins(shells::SimPlugins)
         .add_plugins(shells::ViewPlugins)
         .add_plugins(shells::StatusFilePlugin)
