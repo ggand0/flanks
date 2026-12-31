@@ -132,7 +132,14 @@ pub(super) fn drive<const W: bool>(f: &Field, s: &mut Soldier, st: &mut Step, as
         }
         let (goal, through) = follow_route::<W>(f, s, st, goal, asks);
         st.walk.rounding = goal != place;
-        let to_goal = run_on_ahead(goal - p, place - p, f.form_face[gi], run_goal.is_some());
+        let face = f.form_face[gi];
+        let to_goal = match run_on_ahead(goal - p, place - p, face, run_goal.is_some()) {
+            Some(on) => {
+                st.walk.ran_past = f.run_block[gi].is_some_and(|b| !b.ahead_of(p, face));
+                on
+            }
+            None => goal - p,
+        };
         let dist = to_goal.length();
         // Hold deadzone: parked units don't jitter around their slot point
         // (HOLD_DEADZONE). A soldier already stepping finishes the step
@@ -246,13 +253,57 @@ fn room_out(terrain: &crate::terrain::Terrain, p: Vec2, feet: f32, r: f32) -> Op
 /// A soldier still running in after his regiment's crash has ended
 /// (`running_on`) never turns back: with his place behind him along his
 /// regiment's facing `face` he runs on along that facing, as far as his
-/// way to his place is long. Else his way `to_goal` is kept.
+/// way to his place is long (Some). Else he keeps his way to his place
+/// (None). He runs on only while the regiment he attacks is still ahead
+/// of him on his line (`RunBlock::ahead_of`, read in `drive`).
 #[inline]
-fn run_on_ahead(to_goal: Vec2, to_place: Vec2, face: Vec2, running_on: bool) -> Vec2 {
-    if running_on && face != Vec2::ZERO && to_place.dot(face) < 0.0 {
-        face * to_goal.length()
-    } else {
-        to_goal
+fn run_on_ahead(to_goal: Vec2, to_place: Vec2, face: Vec2, running_on: bool) -> Option<Vec2> {
+    (running_on && face != Vec2::ZERO && to_place.dot(face) < 0.0).then(|| face * to_goal.length())
+}
+
+/// Oriented bounding box of the targeted enemy regiment (`sim/job.rs`
+/// `run_blocks`), padded by one slot pitch on each axis. Non-rectangular
+/// or broken targets set `face = Vec2::ZERO` and test against `centre` only.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) struct RunBlock {
+    pub centre: Vec2,
+    pub face: Vec2,
+    pub half: Vec2,
+}
+
+impl RunBlock {
+    /// Returns true while the ray from `p` along `face` still intersects this
+    /// block (inside it or entering it ahead). Non-rectangular targets (`self.face == ZERO`)
+    /// stay ahead while `centre` is not behind `p`; zero `face` always returns true.
+    #[inline]
+    pub(crate) fn ahead_of(self, p: Vec2, face: Vec2) -> bool {
+        if face == Vec2::ZERO {
+            return true;
+        }
+        if self.face == Vec2::ZERO {
+            return (self.centre - p).dot(face) >= 0.0;
+        }
+        // His line in the block's own axes (across, forward): from `o`
+        // along `d`, cut by the block's two pairs of edges.
+        let axes = [self.face.perp(), self.face];
+        let rel = p - self.centre;
+        let (mut enter, mut leave) = (f32::NEG_INFINITY, f32::INFINITY);
+        for (k, axis) in axes.into_iter().enumerate() {
+            let o = rel.dot(axis);
+            let d = face.dot(axis);
+            let h = self.half[k];
+            if d.abs() < 1e-6 {
+                // Along this pair of edges: he is between them or never.
+                if o.abs() > h {
+                    return false;
+                }
+                continue;
+            }
+            let (a, b) = ((-h - o) / d, (h - o) / d);
+            enter = enter.max(a.min(b));
+            leave = leave.min(a.max(b));
+        }
+        enter <= leave && leave >= 0.0
     }
 }
 
@@ -271,25 +322,29 @@ pub(super) fn running_in(f: &Field, gi: usize, kept: bool, dying: bool, routed: 
 /// soldier keeps running in until he himself is stopped, even after the
 /// regiment's crash has ended. It is set while his regiment's charge flag
 /// is on, and kept after it drops until he is stopped, he is at his place
-/// (STEP_STOP), he is out of his rank, or he falls or breaks. He is stopped
-/// when an enemy is in his reach this tick, or when his own speed at the
-/// tick's start is under a step's pace (STEP_PACE) with a body pressed
-/// into him on the side ahead of his wish (`press4`). Out of his rank he
-/// walks to the fight (`decide_to_join`, which lets a running soldier go
-/// only once he is stopped), so he does not run in. Read after the scan,
-/// before the brake.
+/// (STEP_STOP), he is out of his rank, he falls or breaks, or he runs on
+/// past his place and nothing of the regiment he attacks is ahead of him
+/// on his line any more: he has run past the fight (`drive` sets
+/// `Walk::ran_past`). He is stopped when an enemy is in his reach this tick,
+/// or when his own speed at the tick's start is under a step's pace
+/// (STEP_PACE) with a body pressed into him on the side ahead of his wish
+/// (`press4`). Out of his rank he walks to the fight (`decide_to_join`,
+/// which lets a running soldier go only once he is stopped), so he does
+/// not run in. Read after the scan, before the brake.
 #[inline]
 pub(super) fn keep_running_in(f: &Field, s: &mut Soldier, st: &mut Step) {
     let flag = f.charging[st.gi] && !f.fat_nocharge[st.gi];
     let stopped = st.foe.best_idx != u32::MAX
         || (s.vel.xz().length_squared() < STEP_PACE * STEP_PACE && st.scan.press4[0] > 0.0);
     let arrived = st.walk.place_dist <= STEP_STOP;
+    let past = !flag && st.walk.ran_past;
     let kept = (flag || *s.run_in)
         && !stopped
         && !arrived
         && !st.fight.committed
         && !st.dying
-        && !st.routed;
+        && !st.routed
+        && !past;
     *s.run_in = kept;
     st.runs_in = flag || kept;
     st.runs_on = !flag && kept;
@@ -937,9 +992,11 @@ fn wait_spot(f: &Field, i: usize, p: Vec2, feet: f32, nav: &crate::nav::NavGrid,
 ///   (WIDE_ACQUIRE_R): toward him;
 /// - his regiment facing a way and holding a fighting line, and himself
 ///   more than a ready body behind that line along the facing
-///   (`behind_the_line`): straight ahead along the facing, so a fighting
+///   (`behind_the_line`): to that line, straight ahead along the facing
+///   when he stands within the block's width, to the line's nearer end
+///   when he stands to the side of it (`line_point`), so a fighting
 ///   regiment's rear walks up as a block and not as a clump about one
-///   point;
+///   point, and a man left far to the side does not march off beside it;
 /// - the enemy he remembers within his closing range (his look,
 ///   `look_radius`, plus a metre; when the battle's set-up turns on
 ///   "Auto-engage nearby units", a man out of his rank looks as far as
@@ -1012,7 +1069,10 @@ fn join_way(f: &Field, s: &Soldier, st: &Step) -> (Vec2, Vec2, Vec2) {
     let line = fight_line[gi];
     if behind_the_line(face, line, p, ready_body()) {
         let pace = if ahead { ADVANCE_PACE } else { COMBAT_JOG_PACE };
-        return (face, face * pace, p + face * (line - p.dot(face)));
+        let (at, straight) = line_point(face, line, f.fight_span[gi], p);
+        // Straight ahead of him the way is the facing itself.
+        let way = if straight { face } else { (at - p).normalize_or_zero() };
+        return (way, way * pace, at);
     }
     if counts {
         return to_foe(max_close);
@@ -1049,6 +1109,19 @@ fn join_way(f: &Field, s: &Soldier, st: &Step) -> (Vec2, Vec2, Vec2) {
 #[inline]
 fn behind_the_line(face: Vec2, line: f32, p: Vec2, body: f32) -> bool {
     face != Vec2::ZERO && !line.is_nan() && line - p.dot(face) > body
+}
+
+/// Target point on the fighting line (`line` along `face`, lateral center
+/// `span.x`, half-width `span.y`) for a soldier behind it at `p`, and
+/// whether that point lies straight ahead along `face`.
+#[inline]
+fn line_point(face: Vec2, line: f32, span: Vec2, p: Vec2) -> (Vec2, bool) {
+    let across = face.perp();
+    let side = p.dot(across);
+    if (side - span.x).abs() <= span.y {
+        return (p + face * (line - p.dot(face)), true);
+    }
+    (face * line + across * (span.x + (side - span.x).clamp(-span.y, span.y)), false)
 }
 
 /// What the crowd does to his drive: overlap corrections and pushes are
@@ -1133,6 +1206,70 @@ mod tests {
         let east = Vec2::new(1.0, 0.0);
         assert!(behind_the_line(east, -20.0, Vec2::new(-25.0, 100.0), body));
         assert!(!behind_the_line(east, -20.0, Vec2::new(-20.5, 100.0), body));
+    }
+
+    /// A joiner behind his regiment's fighting line who stands within the
+    /// block's width walks straight ahead to the line; one to the side of
+    /// it walks to the line's nearer end; with an endless line everyone
+    /// walks straight ahead.
+    #[test]
+    fn a_joiner_beside_the_block_walks_to_the_lines_nearer_end() {
+        let face = Vec2::new(0.0, 1.0);
+        let across = face.perp();
+        let span = Vec2::new(5.0, 3.0);
+        let at = |side: f32, along: f32| across * side + face * along;
+        assert_eq!(line_point(face, 10.0, span, at(5.0, 0.0)), (at(5.0, 10.0), true));
+        assert_eq!(line_point(face, 10.0, span, at(3.0, -7.0)), (at(3.0, 10.0), true));
+        assert_eq!(line_point(face, 10.0, span, at(8.0, 0.0)), (at(8.0, 10.0), true));
+        assert_eq!(line_point(face, 10.0, span, at(2.0, 0.0)), (at(2.0, 10.0), true));
+        assert_eq!(line_point(face, 10.0, span, at(45.0, 0.0)), (at(8.0, 10.0), false));
+        assert_eq!(line_point(face, 10.0, span, at(-35.0, 0.0)), (at(2.0, 10.0), false));
+        let endless = Vec2::new(0.0, f32::INFINITY);
+        assert_eq!(line_point(face, 10.0, endless, at(45.0, 0.0)), (at(45.0, 10.0), true));
+        assert_eq!(line_point(face, 10.0, endless, at(-35.0, 0.0)), (at(-35.0, 10.0), true));
+        let east = Vec2::new(1.0, 0.0);
+        let side = |s: f32, along: f32| east.perp() * s + east * along;
+        assert_eq!(line_point(east, -20.0, span, side(45.0, -60.0)), (side(8.0, -20.0), false));
+        assert_eq!(line_point(east, -20.0, span, side(6.0, -60.0)), (side(6.0, -20.0), true));
+    }
+
+    /// A soldier running on after the crash runs on while some of the
+    /// attacked block is ahead of him on his line: a block square ahead,
+    /// one he stands in, and the far half of a block turned 45 degrees
+    /// after he has passed its centre; not a block behind him, one ahead
+    /// but beside his line, or that turned block once he is past its far
+    /// half. With no facing of his own nothing is behind him; a block
+    /// with no facing is its centre.
+    #[test]
+    fn a_run_on_ends_once_nothing_of_the_attacked_block_is_ahead() {
+        let face = Vec2::new(0.0, 1.0);
+        let square = |cx: f32, cz: f32| RunBlock {
+            centre: Vec2::new(cx, cz),
+            face: Vec2::new(0.0, -1.0),
+            half: Vec2::new(30.0, 6.0),
+        };
+        let p = Vec2::new(0.0, 0.0);
+        assert!(square(0.0, 50.0).ahead_of(p, face));
+        assert!(!square(0.0, -50.0).ahead_of(p, face));
+        assert!(!square(80.0, 50.0).ahead_of(p, face));
+        assert!(square(0.0, 3.0).ahead_of(p, face));
+        // Turned 45 degrees about (0, 60), its +x end reaching to z 84.
+        let turned = RunBlock {
+            centre: Vec2::new(0.0, 60.0),
+            face: Vec2::new(1.0, -1.0).normalize(),
+            half: Vec2::new(35.0, 7.0),
+        };
+        assert!(turned.ahead_of(Vec2::new(20.0, 62.0), face));
+        assert!(!turned.ahead_of(Vec2::new(20.0, 90.0), face));
+        assert!(square(0.0, -50.0).ahead_of(p, Vec2::ZERO));
+        let bare = RunBlock { centre: Vec2::new(0.0, 5.0), face: Vec2::ZERO, half: Vec2::ZERO };
+        assert!(bare.ahead_of(p, face));
+        assert!(!bare.ahead_of(Vec2::new(0.0, 6.0), face));
+        // His line along one pair of edges: inside them, or never.
+        let east = Vec2::new(1.0, 0.0);
+        let level = RunBlock { centre: Vec2::new(20.0, 0.0), face: Vec2::new(0.0, 1.0), half: Vec2::new(5.0, 2.0) };
+        assert!(level.ahead_of(Vec2::new(0.0, 1.0), east));
+        assert!(!level.ahead_of(Vec2::new(0.0, 3.0), east));
     }
 
     /// A joiner keeps none of his walk with the comrade in his way at his

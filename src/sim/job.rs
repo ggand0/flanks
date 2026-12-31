@@ -191,6 +191,9 @@ pub struct TickJob {
     /// Per regiment: where its charge and its crash take it (`run_goals`),
     /// for its soldiers still running in after the crash has ended.
     pub(crate) run_goal: Vec<Option<Vec2>>,
+    /// Per-regiment bounding block of the targeted enemy regiment where
+    /// `run_goal` is `Some` (`run_blocks`).
+    pub(crate) run_block: Vec<Option<crate::sim::soldier::RunBlock>>,
     pub(crate) anchors: Vec<Vec2>,
     pub(crate) reg_broken: Vec<bool>,
     pub(crate) press: Vec<bool>,
@@ -207,6 +210,9 @@ pub struct TickJob {
     pub(crate) fight_point: Vec<Option<Vec2>>,
     /// Per regiment, its fighting line along `form_face` (NaN none).
     pub(crate) fight_line: Vec<f32>,
+    /// Per-regiment lateral span of the fighting line across `form_face`:
+    /// `x` is the center offset and `y` is the half-width.
+    pub(crate) fight_span: Vec<Vec2>,
     pub(crate) melee_ticks: Vec<u32>,
     pub(crate) hold: Vec<bool>,
     /// Per regiment: an archer regiment standing on the wall
@@ -481,6 +487,7 @@ pub(crate) fn prepare_tick(
     let t3 = std::time::Instant::now();
     job.orders = resolve_orders(groups, routes);
     job.run_goal = run_goals(groups, routes);
+    job.run_block = run_blocks(groups, &job.run_goal);
     routes.fill_job(&mut job.plan_requests, &mut job.routes, &mut job.nav, groups.list.len());
     routes.fill_grounds(&mut job.routes, &job.orders, groups);
     snapshot_regiments(job, groups, terrain);
@@ -2304,7 +2311,8 @@ fn resolve_orders(groups: &Groups, routes: &crate::sim::route::Routes) -> Vec<Op
 /// with no straight walk to the target (`ContactState::reach`: it
 /// has dropped its route, sim/route.rs `walks_to`, and its soldiers take
 /// their places in the frame). Its soldiers still running in
-/// after the crash has ended head there (sim/soldier/ `keep_running_in`).
+/// after the crash has ended head there until nothing of the target's
+/// block is ahead of them (`run_blocks`, sim/soldier/ `keep_running_in`).
 fn run_goals(groups: &Groups, routes: &crate::sim::route::Routes) -> Vec<Option<Vec2>> {
     (0..groups.list.len())
         .map(|g| {
@@ -2320,6 +2328,31 @@ fn run_goals(groups: &Groups, routes: &crate::sim::route::Routes) -> Vec<Option<
                 }
                 _ => None,
             }
+        })
+        .collect()
+}
+
+/// Bounding block of each attacking regiment's target for post-charge
+/// run-in (`RunBlock::ahead_of`), present wherever `run_goal` is `Some`.
+/// Formed rectangular targets use their center, facing, and slot half-extents
+/// padded by one slot pitch; non-rectangular or broken targets use only
+/// their center (`face = Vec2::ZERO`).
+fn run_blocks(groups: &Groups, run_goal: &[Option<Vec2>]) -> Vec<Option<crate::sim::soldier::RunBlock>> {
+    (0..groups.list.len())
+        .map(|g| {
+            run_goal[g]?;
+            let Some(crate::orders::Order::Attack(t)) = groups.list[g].order else { return None };
+            let t = &groups.list[t as usize];
+            let centre = t.centroid - t.home_bias;
+            if t.shape != crate::formation::FormShape::Rect || t.state.is_broken() {
+                return Some(crate::sim::soldier::RunBlock { centre, face: Vec2::ZERO, half: Vec2::ZERO });
+            }
+            let (files, ranks, pitch) = crate::formation::grid(t);
+            let half = Vec2::new(
+                (files.max(1) - 1) as f32 * 0.5 * pitch.x + pitch.x,
+                (ranks.max(1) - 1) as f32 * 0.5 * pitch.y + pitch.y,
+            );
+            Some(crate::sim::soldier::RunBlock { centre, face: crate::formation::facing_dir(t.facing), half })
         })
         .collect()
 }
@@ -2380,6 +2413,22 @@ fn snapshot_regiments(job: &mut TickJob, groups: &Groups, terrain: &Terrain) {
     // Where each regiment in melee has its fight, and for how long.
     let fight_point: Vec<Option<Vec2>> = groups.list.iter().map(|g| g.fight_point).collect();
     let fight_line: Vec<f32> = groups.list.iter().map(|g| g.fight_line).collect();
+    // The fighting line is as wide as the block: the block's centre
+    // across the facing and half its width. Only a formed regiment has
+    // a facing (`form_face` below), so only it has a line with ends.
+    let fight_span: Vec<Vec2> = groups
+        .list
+        .iter()
+        .map(|g| {
+            if g.shape == crate::formation::FormShape::Rect && !g.state.is_broken() {
+                let across = crate::formation::facing_dir(g.facing).perp();
+                let (files, _, pitch) = crate::formation::grid(g);
+                Vec2::new((g.centroid - g.home_bias).dot(across), (files.max(1) - 1) as f32 * 0.5 * pitch.x)
+            } else {
+                Vec2::ZERO
+            }
+        })
+        .collect();
     let melee_ticks: Vec<u32> = groups.list.iter().map(|g| g.melee_ticks).collect();
 
     // Hold-position leash: units of a held regiment close only the last
@@ -2451,6 +2500,7 @@ fn snapshot_regiments(job: &mut TickJob, groups: &Groups, terrain: &Terrain) {
     job.contact = contact;
     job.fight_point = fight_point;
     job.fight_line = fight_line;
+    job.fight_span = fight_span;
     job.melee_ticks = melee_ticks;
     job.hold = hold;
     job.threat = threat;
