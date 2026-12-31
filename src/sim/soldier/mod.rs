@@ -135,6 +135,10 @@ pub(crate) struct Field<'a> {
     /// Per regiment under search: its clear men, ascending (sim/mod.rs
     /// `clear_members`).
     pub clear_members: &'a [Vec<u32>],
+    /// Per regiment under search: the blocks of the shooters' side near it
+    /// (sim/job.rs `clear_blocks_near`), which a blind shot's point stays
+    /// clear of (`blind_fire`).
+    pub clear_blocks: &'a [Vec<crate::sim::job::ClearBlock>],
     /// Per archer regiment: the blocks its men search in, nearest first.
     pub search_blocks: &'a [Vec<u32>],
     /// Per archer regiment: the other blocks its men may shoot at, with
@@ -157,6 +161,15 @@ pub(crate) struct Field<'a> {
     /// who sees a comrade of his regiment leave his rank for a fight
     /// follows him (`look_around`).
     pub engage_near: bool,
+    /// The battle's set-up option "Blind fire" (`BattleConfig::blind_fire`).
+    /// On, an archer shoots at enemies he does not see: out of a search at
+    /// a point of the man's block (`loose`), in a search, with no man he
+    /// may shoot at and sees, at a point of a searched block clear of his
+    /// friends (`blind_quarry`, `blind_point`); and one whose regiment has
+    /// left the unseen man's block since he drew looses nothing (`loose`).
+    /// Off, he picks no man he does not see and looses at none
+    /// (`pick_quarry`, `other_quarry`, `loose`).
+    pub blind_fire: bool,
     pub dt: f32,
     pub tick_seed: u32,
     pub tick: u32,

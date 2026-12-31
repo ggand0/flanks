@@ -1185,10 +1185,9 @@ fn charge_phase(
         // An archer regiment with arrows left is VOLLEYING, not
         // charging — its attack order is a fire order (the
         // stand-off), even at point-blank. Gated on ammo rather
-        // than the firing flag, which lags a tick behind a fresh
-        // order and let a one-tick charge blip through. Out of
-        // ammo, the same order is a real knife charge and flags
-        // like one.
+        // than the firing flag, which is down under a fresh order
+        // until its first man draws. Out of ammo, the same order
+        // is a real knife charge and flags like one.
         let t = t as usize;
         // A regiment in range of any unbroken enemy regiment
         // (`hostile_near`, the same 60 m) counts as in range too: one

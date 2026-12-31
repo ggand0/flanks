@@ -30,7 +30,10 @@ pub(crate) struct ShootAt {
     pub(crate) t: usize,
     /// The men shoot the clear men of the regiment's `search_blocks`
     /// (sim/mod.rs `clear_members`, sim/soldier/fight.rs `pick_quarry`): the
-    /// target is in melee, or coming for the regiment.
+    /// target is in melee, or coming for the regiment. A man who looks for
+    /// one picks none he does not see; with blind fire on
+    /// (sim/soldier/mod.rs `Field::blind_fire`) and none he sees, he lobs
+    /// blind at a point of a searched block clear of his friends.
     pub(crate) search: bool,
 }
 
@@ -68,9 +71,10 @@ impl Default for ArcherScan {
 }
 
 /// A block of the shooters' side near a block under search
-/// (`clear_blocks_near`): its rectangle, and on a map with blocked ground
-/// its level, the ground under its men's centroid and its kind's half
-/// height. A man of the searched block is clear of it when he stands
+/// (`clear_blocks_near`): its rectangle, a tower's garrison its drum's disc
+/// (`garrison_drum`), and on a map with blocked ground its level, its floor
+/// (`block_floor`, a garrison's the roof's) and its kind's half height. A
+/// man of the searched block is clear of it when he stands
 /// farther than a shaft's reach from the rectangle, or on another level
 /// (`soldier::levels_apart`): a shaft that comes down on a man at the
 /// foot of the wall comes down there, not on the walk above him.
@@ -290,6 +294,11 @@ pub struct TickJob {
     /// (`BattleConfig::engage_near`): a soldier standing at his place goes
     /// for an enemy he sees, and his comrades follow him.
     pub(crate) engage_near: bool,
+    /// The battle's set-up option "Blind fire" (`BattleConfig::blind_fire`):
+    /// on, archers shoot at enemies they do not see, in a search at a point
+    /// clear of the searched block's `clear_blocks`; off, at none
+    /// (sim/soldier/mod.rs `Field::blind_fire`).
+    pub(crate) blind_fire: bool,
     pub(crate) tick_seed: u32,
     pub(crate) tick: u32,
     pub(crate) bounds_min: Vec2,
@@ -412,8 +421,8 @@ struct FireSolutions {
 /// Fill `job` from the live world: the shared columns, the per-regiment
 /// command snapshot, the archers' fire solutions and scalars. The
 /// serial prep of a tick, on the main thread, per regiment only: nothing
-/// here loops over the army. It also makes the two regiment writes prep
-/// makes: the stand-off anchor snap and the `firing` flag.
+/// here loops over the army. It also makes the regiment write prep
+/// makes: the stand-off anchor snap.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn prepare_tick(
     job: &mut TickJob,
@@ -425,6 +434,7 @@ pub(crate) fn prepare_tick(
     dt: f32,
     combat_scale: f32,
     engage_near: bool,
+    blind_fire: bool,
     tick: u32,
 ) {
     // A job kept from another battle remembers that battle's regiments:
@@ -442,6 +452,7 @@ pub(crate) fn prepare_tick(
     job.dt = dt;
     job.combat_scale = combat_scale;
     job.engage_near = engage_near;
+    job.blind_fire = blind_fire;
     job.terrain = Some(terrain_arc.clone());
     let terrain: &Terrain = terrain_arc;
 
@@ -1619,8 +1630,8 @@ fn skirmish_act(gd: &mut GroupData, g: usize, look: SkirmishLook) {
 /// coming for the regiment, its men shoot the clear men of those blocks
 /// (`ShootAt::search`; the job lists them from `clear_blocks`, sim/mod.rs
 /// `clear_members`). Makes the regiment writes prep
-/// makes: the stand-off state with its anchor and march facing, the
-/// firing place, and the `firing` flag.
+/// makes: the stand-off state with its anchor and march facing, and the
+/// firing place.
 #[allow(clippy::too_many_arguments)]
 fn archer_fire_solutions(
     groups: &mut Groups,
@@ -1659,17 +1670,6 @@ fn archer_fire_solutions(
         .zip(other_blocks.iter_mut())
         .map(|(g, others)| bows_target(gl, g, tracks, (terrain, nav), on_wall[g], &dry, &mut scans[g], &mut search_blocks[g], others, tick))
         .collect();
-    // The card's firing mark: a fire solution, arrows to spend on it and,
-    // in a search, clear men to shoot (the lists of the last tick run).
-    for (g, s) in shoot_at.iter().enumerate() {
-        let has_men = s.as_ref().is_some_and(|s| {
-            !s.search
-                || search_blocks[g]
-                    .iter()
-                    .any(|&b| clear_members.get(b as usize).is_some_and(|m| !m.is_empty()))
-        });
-        groups.list[g].firing = has_men && groups.list[g].ammo_left > 0;
-    }
     let (targeted, searched) = under_fire(&shoot_at, &search_blocks, &other_blocks, n_groups);
     let clear_blocks = clear_blocks_near(groups, terrain, &searched, kept_clear_blocks, tick);
     let blocks = loft_blocks(groups, terrain);
@@ -1682,6 +1682,55 @@ fn archer_fire_solutions(
         other_blocks,
         clear_blocks,
         blocks,
+    }
+}
+
+/// The ticks `firing` holds after a regiment's last arrow: one cycle of
+/// its bow (the reload and the draw) and a second, so the mark stays up
+/// between the volleys of a few men left.
+fn firing_hold(kind: u8) -> u16 {
+    crate::unit_types::TYPES[kind as usize].missile.map_or(0, |bow| bow.reload_ticks as u16 + bow.draw_ticks as u16 + 30)
+}
+
+/// The unit card's firing mark (`GroupData::firing`) of every regiment,
+/// from what its men did in the tick just installed: up while a living
+/// man of it draws his bow or one loosed an arrow within `firing_hold`
+/// ticks, down at once with no fire solution, no arrows, no men or
+/// broken. A regiment with a fire solution whose men find nobody to
+/// shoot shows no mark. The sim reads neither `firing` nor
+/// `firing_hold`. `runs`, `swing` and `death_t` index the installed
+/// columns.
+pub(crate) fn mark_firing(
+    groups: &mut Groups,
+    shoot_at: &[Option<ShootAt>],
+    spawns: &[Vec<crate::arrows::ArrowSpawn>],
+    runs: &[Vec<(u32, u32)>],
+    swing: &[u8],
+    death_t: &[u8],
+) {
+    use crate::units::{SWING_RANGED, SWING_STATE_MASK, SWING_WINDUP};
+    // Every arrow loosed this tick starts its regiment's hold.
+    for s in spawns.iter().flatten() {
+        if let Some(gd) = groups.list.get_mut(s.group as usize) {
+            gd.firing_hold = firing_hold(gd.kind);
+        }
+    }
+    for (g, gd) in groups.list.iter_mut().enumerate() {
+        let can_fire = shoot_at.get(g).is_some_and(Option::is_some) && gd.ammo_left > 0 && gd.count > 0 && !gd.state.is_broken();
+        if !can_fire {
+            gd.firing_hold = 0;
+            gd.firing = false;
+            continue;
+        }
+        // The men are scanned only with no hold running, up to the first
+        // one drawing. A man who dies mid-draw keeps his swing bits.
+        gd.firing = gd.firing_hold > 0
+            || runs.get(g).is_some_and(|r| {
+                r.iter().any(|&(a, b)| {
+                    (a as usize..b as usize).any(|i| swing[i] & (SWING_STATE_MASK | SWING_RANGED) == SWING_WINDUP | SWING_RANGED && death_t[i] == 0)
+                })
+            });
+        gd.firing_hold = gd.firing_hold.saturating_sub(1);
     }
 }
 
@@ -2012,6 +2061,8 @@ fn clear_blocks_near(
     // `clear_members`). A block with a wider gap has no point of its
     // footprint within the reach of any man inside the searched block.
     // Broken blocks count too: the rectangle sits on the men's centroid.
+    // A tower's garrison, on either side, is its drum's disc at the roof's
+    // floor (`garrison_drum`), as the loft test reads it.
     // Listed every ARCHER_LOOK ticks per searched block, staggered, and
     // kept between (the last tick's list, or none for a block newly
     // under search). On a map with blocked ground each with its level: a
@@ -2032,17 +2083,25 @@ fn clear_blocks_near(
                 return old;
             }
             let eg = &groups.list[e];
+            let e_drum = garrison_drum(terrain, eg).map(|(rect, _)| rect);
             groups
                 .list
                 .iter()
-                .filter(|fg| {
-                    fg.team != eg.team
-                        && fg.count > 0
-                        && gap_within(fg, eg, clear_r).is_some_and(|gap| gap <= clear_r)
-                })
-                .map(|fg| ClearBlock {
-                    rect: crate::formation::block_rect(fg),
-                    level: levels.then(|| (block_floor(terrain, fg), crate::unit_types::half_height(fg.kind as usize))),
+                .filter(|fg| fg.team != eg.team && fg.count > 0)
+                .filter_map(|fg| {
+                    let drum = garrison_drum(terrain, fg);
+                    let rect = || drum.map_or_else(|| crate::formation::block_rect(fg), |(rect, _)| rect);
+                    let gap = match (drum, e_drum) {
+                        (None, None) => gap_within(fg, eg, clear_r)?,
+                        (_, ed) => rect_gap(&rect(), &ed.unwrap_or_else(|| crate::formation::block_rect(eg))),
+                    };
+                    (gap <= clear_r).then(|| ClearBlock {
+                        rect: rect(),
+                        level: levels.then(|| {
+                            let floor = drum.map_or_else(|| block_floor(terrain, fg), |(_, roof)| roof);
+                            (floor, crate::unit_types::half_height(fg.kind as usize))
+                        }),
+                    })
                 })
                 .collect()
         })
@@ -2054,25 +2113,32 @@ fn clear_blocks_near(
 #[inline]
 fn loft_blocks(groups: &Groups, terrain: &Terrain) -> [Vec<crate::arrows::LoftBlock>; 2] {
     // Friendly blocks per team for the loft-over-friendlies check
-    // (arrows.rs `flat_clears`), and the enemy's for a blind shot's aim
-    // (soldier/fight.rs `loose`): every live formed regiment as the ground
-    // its men's bodies take up (its outer places and a body's hit radius
-    // past them), the ground under its centroid, its men's height and its
-    // rank pitch. A shooter's own regiment is in here too: that is what
-    // makes rear ranks loft over their own front rank, and a line one
-    // rank deep has nothing of its own before it.
+    // (arrows.rs `flat_clears`) and the lob's (`lob_clears`), and the enemy's
+    // for a blind shot's aim (soldier/fight.rs `loose`): every live formed
+    // regiment as the ground its men's bodies take up (its outer places and
+    // a body's hit radius past them), the ground under its centroid, its
+    // men's height and its rank pitch. A shooter's own regiment is in here
+    // too: that is what makes its ranks from the third on, counted from the
+    // edge the shot leaves it by, loft over the ranks ahead of them where
+    // the flat arc comes low enough to strike them (`arrows::OWN_FLAT_RANKS`).
+    // A tower's garrison is the disc of its drum at the roof's floor
+    // (`garrison_drum`).
     [0u8, 1u8].map(|tm| {
         groups
             .list
             .iter()
             .enumerate()
             .filter(|(_, g)| g.team == tm && g.count > 0 && !g.state.is_broken())
-            .map(|(k, g)| crate::arrows::LoftBlock {
-                rect: crate::formation::block_rect_with(g, g.centroid, crate::arrows::HIT_RADIUS),
-                floor: block_floor(terrain, g),
-                head: 2.0 * crate::unit_types::half_height(g.kind as usize),
-                rank: crate::formation::grid(g).2.y,
-                group: k as u32,
+            .map(|(k, g)| {
+                let (rect, floor) = garrison_drum(terrain, g)
+                    .unwrap_or_else(|| (crate::formation::block_rect_with(g, g.centroid, crate::arrows::HIT_RADIUS), block_floor(terrain, g)));
+                crate::arrows::LoftBlock {
+                    rect,
+                    floor,
+                    head: 2.0 * crate::unit_types::half_height(g.kind as usize),
+                    rank: crate::formation::grid(g).2.y,
+                    group: k as u32,
+                }
             })
             .collect()
     })
@@ -2100,6 +2166,17 @@ pub(crate) fn clear_reach() -> f32 {
 /// everywhere, the ground under its centroid.
 fn block_floor(terrain: &Terrain, g: &GroupData) -> f32 {
     if terrain.fine().is_some() { g.floor } else { terrain.height_at(g.centroid.x, g.centroid.y) }
+}
+
+/// A tower's garrison as the arrow tests read it (`loft_blocks`,
+/// `clear_blocks_near`): the disc of its drum and the roof's floor. Its men
+/// stand on the roof and at the loops below, inside the stone, so neither
+/// its formation's rectangle about their centroid nor the mean of their
+/// feet (`block_floor`) is where any of them stands, and the mean follows
+/// whichever of them live. None for every other regiment.
+fn garrison_drum(terrain: &Terrain, g: &GroupData) -> Option<(crate::formation::BlockRect, f32)> {
+    let t = terrain.fine()?.towers().get(g.garrison.as_ref()?.drum as usize)?;
+    Some((crate::formation::BlockRect { centre: t.centre, fwd: Vec2::ZERO, half_w: t.radius, half_d: t.radius }, t.roof))
 }
 
 /// Whether enemy block `e` stands on the level of archer block `a`: its
@@ -2469,6 +2546,134 @@ mod tests {
         assert_eq!(shoot(true), (Some(1), vec![]), "ordered: the ordered block only");
     }
 
+    /// One archer regiment of four men (indices 0 to 3) with arrows, its
+    /// fire solution on its enemy (regiment 1, men 4 to 7), and the
+    /// columns `mark_firing` reads, with nobody drawing.
+    struct Bowmen {
+        groups: Groups,
+        shoot_at: Vec<Option<ShootAt>>,
+        runs: Vec<Vec<(u32, u32)>>,
+        swing: Vec<u8>,
+        death_t: Vec<u8>,
+    }
+
+    impl Bowmen {
+        fn new() -> Self {
+            let mut archers = holder(Vec2::ZERO, Vec2::ZERO);
+            (archers.count, archers.ammo_left) = (4, 40);
+            let enemy = GroupData::new(1, crate::unit_types::KIND_HEAVY, Vec2::new(0.0, 60.0), 4);
+            let at = ShootAt { c: Vec2::new(0.0, 60.0), vel: Vec2::ZERO, r: 5.0, t: 1, search: false };
+            Self {
+                groups: Groups { list: vec![archers, enemy] },
+                shoot_at: vec![Some(at), None],
+                runs: vec![vec![(0, 4)], vec![(4, 8)]],
+                swing: vec![crate::units::SWING_READY | crate::units::SWING_RANGED; 8],
+                death_t: vec![0; 8],
+            }
+        }
+
+        /// One tick's `mark_firing`, with an arrow loosed by a man of
+        /// regiment 0 when `loose`; the regiment's mark after it.
+        fn mark(&mut self, loose: bool) -> bool {
+            let spawn = crate::arrows::ArrowSpawn { pos: Vec3::ZERO, vel: Vec3::Y, team: 0, group: 0, shooter: 0, lob: false, unseen: false };
+            let spawns = if loose { vec![vec![spawn]] } else { Vec::new() };
+            mark_firing(&mut self.groups, &self.shoot_at, &spawns, &self.runs, &self.swing, &self.death_t);
+            self.groups.list[0].firing
+        }
+    }
+
+    /// A regiment with a fire solution, arrows and men whose men neither
+    /// draw nor loose shows no firing mark.
+    #[test]
+    fn a_unit_with_a_fire_solution_that_shoots_nothing_shows_no_firing_mark() {
+        let mut b = Bowmen::new();
+        b.groups.list[0].firing = true;
+        assert!(!b.mark(false));
+        assert_eq!(b.groups.list[0].firing_hold, 0);
+    }
+
+    /// A living man drawing his bow puts the mark up on that tick; his
+    /// draw ending with no arrow takes it down on the next. A melee
+    /// wind-up, a dead man mid-draw and a man of another regiment do not
+    /// count.
+    #[test]
+    fn a_man_drawing_his_bow_shows_the_firing_mark_while_he_draws() {
+        use crate::units::{SWING_RANGED, SWING_RECOVER, SWING_WINDUP};
+        let mut b = Bowmen::new();
+        b.swing[2] = SWING_WINDUP | SWING_RANGED;
+        assert!(b.mark(false), "drawing");
+        b.swing[2] = SWING_RECOVER | SWING_RANGED;
+        assert!(!b.mark(false), "the draw cancelled with no arrow");
+        b.swing[2] = SWING_WINDUP;
+        assert!(!b.mark(false), "a melee wind-up");
+        (b.swing[2], b.death_t[2]) = (SWING_WINDUP | SWING_RANGED, 40);
+        assert!(!b.mark(false), "a dead man mid-draw");
+        b.swing[5] = SWING_WINDUP | SWING_RANGED;
+        assert!(!b.mark(false), "a man of another regiment drawing");
+    }
+
+    /// An arrow loosed puts the mark up for `firing_hold` calls, the
+    /// loosing tick's included, with nobody drawing after it; a man
+    /// drawing when the hold runs out keeps it up.
+    #[test]
+    fn a_loosed_arrow_holds_the_firing_mark_for_one_bow_cycle() {
+        use crate::units::{SWING_RANGED, SWING_WINDUP};
+        let hold = firing_hold(crate::unit_types::KIND_ARCHER);
+        assert_eq!(hold, crate::unit_types::missile::RELOAD_TICKS as u16 + crate::unit_types::missile::DRAW_TICKS as u16 + 30);
+        for drawing_at_end in [false, true] {
+            let mut b = Bowmen::new();
+            assert!(b.mark(true), "the loosing tick");
+            for call in 1..hold {
+                assert!(b.mark(false), "call {call} of the hold");
+            }
+            if drawing_at_end {
+                b.swing[1] = SWING_WINDUP | SWING_RANGED;
+            }
+            assert_eq!(b.mark(false), drawing_at_end, "the call after the hold, drawing {drawing_at_end}");
+            assert_eq!(b.groups.list[0].firing_hold, 0);
+        }
+    }
+
+    /// During a hold, no fire solution, no arrows, a break or no men
+    /// each take the mark down on that tick and clear the hold: with the
+    /// fire solution back on the next tick and nobody drawing it stays
+    /// down.
+    #[test]
+    fn the_firing_mark_goes_down_at_once_when_the_unit_cannot_shoot() {
+        for case in ["no fire solution", "no arrows", "broken", "no men"] {
+            let mut b = Bowmen::new();
+            b.mark(true);
+            assert!(b.mark(false) && b.groups.list[0].firing_hold > 0, "{case}: in the hold");
+            let gd = &mut b.groups.list[0];
+            let kept = (gd.ammo_left, gd.count, gd.state);
+            match case {
+                "no fire solution" => b.shoot_at[0] = None,
+                "no arrows" => gd.ammo_left = 0,
+                "broken" => gd.state = crate::orders::RegState::Routing { since: 3 },
+                _ => gd.count = 0,
+            }
+            assert!(!b.mark(false) && b.groups.list[0].firing_hold == 0, "{case}: down");
+            let fresh = Bowmen::new();
+            b.shoot_at = fresh.shoot_at;
+            let gd = &mut b.groups.list[0];
+            (gd.ammo_left, gd.count, gd.state) = kept;
+            assert!(!b.mark(false), "{case}: stays down with the fire solution back");
+        }
+    }
+
+    /// A break and a wipe-out take the firing mark and its hold down.
+    #[test]
+    fn a_break_and_a_wipeout_clear_the_firing_mark() {
+        for wipeout in [false, true] {
+            let mut b = Bowmen::new();
+            b.mark(true);
+            let gd = &mut b.groups.list[0];
+            assert!(gd.firing && gd.firing_hold > 0);
+            if wipeout { gd.on_wipeout() } else { gd.on_break(9) }
+            assert!(!gd.firing && gd.firing_hold == 0, "wipe-out {wipeout}");
+        }
+    }
+
     /// An enemy block at the foot of the wall below archers on its walk
     /// is not on their level, pressed against the face or not; one that
     /// has climbed onto the walk is.
@@ -2529,6 +2734,73 @@ mod tests {
         assert!(!near[1][0].clears(at_foot, ground + crate::town_layout::WALK, half, r), "a man on the walk's level is clear");
         let by_friend = Vec2::new(120.0, z + 22.0);
         assert!(!near[1][1].clears(by_friend, terrain.height_at(by_friend.x, by_friend.y), half, r));
+    }
+
+    /// The loft test reads a tower's garrison as the disc of its drum at the
+    /// roof's floor, which every man of it on the roof stands on and inside,
+    /// and its men at the loops stand a storey below.
+    #[test]
+    fn a_garrisons_loft_block_is_its_drums_roof() {
+        let terrain = build_terrain(MapKind::WallDebug);
+        let towers = terrain.fine().expect("the wall's fine ground").towers();
+        let (mut units, mut groups) = (Units::default(), Groups { list: Vec::new() });
+        crate::garrison::spawn(&mut units, &terrain, &mut groups);
+        assert_eq!(groups.list.len(), towers.len());
+        let blocks = loft_blocks(&groups, &terrain);
+        for (g, t) in towers.iter().enumerate() {
+            let b = blocks[crate::garrison::DEFENDER as usize][g];
+            assert_eq!((b.group, b.rect.centre, b.rect.fwd, b.rect.half_w, b.rect.half_d), (g as u32, t.centre, Vec2::ZERO, t.radius, t.radius));
+            let hold = groups.list[g].garrison.as_ref().expect("a garrison");
+            let (up, down): (Vec<&Vec3>, Vec<&Vec3>) = hold.posts.iter().chain(&hold.reserve).partition(|p| (p.y - b.floor).abs() < 0.1);
+            assert_eq!(down.len(), t.loops.len(), "drum {g}: men off the roof");
+            assert!(down.iter().all(|p| p.y < b.floor - b.head), "drum {g}: the men at the loops");
+            assert!(up.iter().all(|p| b.rect.distance(p.xz()) == 0.0), "drum {g}: the men on the roof");
+        }
+    }
+
+    /// The clear test reads a tower's garrison as the loft test does: the
+    /// disc of its drum at the roof's floor, also with its roof men dead and
+    /// its floor and centroid those of the men at the loops. A man on the
+    /// walk beside the drum is clear of it and a man on the roof is not, and
+    /// an enemy block near the disc lists it though the garrison's formation
+    /// about the loop men's centroid stands farther off than a shaft's reach.
+    #[test]
+    fn a_garrisons_clear_block_is_its_drums_roof() {
+        let terrain = build_terrain(MapKind::WallDebug);
+        let t = &terrain.fine().expect("the wall's fine ground").towers()[0];
+        let (mut units, mut groups) = (Units::default(), Groups { list: Vec::new() });
+        crate::garrison::spawn(&mut units, &terrain, &mut groups);
+        groups.list.truncate(1);
+        let n = t.loops.len();
+        let hold = &mut groups.list[0];
+        hold.count = n;
+        hold.floor = t.loops.iter().map(|p| p.y).sum::<f32>() / n as f32;
+        hold.centroid = t.loops.iter().map(|p| p.xz()).sum::<Vec2>() / n as f32;
+        let r = clear_reach();
+        let u = Vec2::Y;
+        let mut e = GroupData::new(1, crate::unit_types::KIND_HEAVY, t.centre, 100);
+        e.shape = FormShape::Rect;
+        e.files = 20;
+        e.facing = facing_of(-u);
+        e.centroid = t.centre + u * (t.radius + crate::formation::block_rect(&e).reach_along(-u) + r - 1.0);
+        e.floor = terrain.height_at(e.centroid.x, e.centroid.y);
+        let disc = crate::formation::BlockRect { centre: t.centre, fwd: Vec2::ZERO, half_w: t.radius, half_d: t.radius };
+        let e_rect = crate::formation::block_rect(&e);
+        assert!((rect_gap(&disc, &e_rect) - (r - 1.0)).abs() < 1e-3, "the enemy block a metre inside a shaft's reach of the disc");
+        assert!(rect_gap(&crate::formation::block_rect(&groups.list[0]), &e_rect) > r, "and beyond it from the formation");
+        groups.list.push(e);
+        let near = clear_blocks_near(&groups, &terrain, &[false, true], Vec::new(), 0);
+        assert_eq!(near[1].len(), 1, "the garrison is near the enemy block");
+        let c = near[1][0];
+        assert_eq!((c.rect.centre, c.rect.fwd, c.rect.half_w, c.rect.half_d), (t.centre, Vec2::ZERO, t.radius, t.radius));
+        let (half, hold_half) = (crate::unit_types::half_height(crate::unit_types::KIND_HEAVY as usize), crate::unit_types::half_height(crate::unit_types::KIND_ARCHER as usize));
+        assert_eq!(c.level, Some((t.roof, hold_half)));
+        let door = t.doors[0];
+        let on_walk = door.xz() + (door.xz() - t.centre).normalize() * 1.0;
+        assert!(c.rect.distance(on_walk) <= r, "the man on the walk stands within a shaft's reach of the drum");
+        assert!(!crate::sim::soldier::levels_apart(door.y - groups.list[0].floor, half, hold_half), "on the loop men's level");
+        assert!(c.clears(on_walk, door.y, half, r), "a man on the walk beside the drum is clear of it");
+        assert!(!c.clears(t.roof_places[0].at.xz(), t.roof, half, r), "a man on the roof is not");
     }
 
     /// On the wall walk the block stands six ranks deep at the lane's

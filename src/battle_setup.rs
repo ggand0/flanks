@@ -40,6 +40,10 @@ pub struct BattleSetup {
     /// `BattleConfig::engage_near`); off when the file does not say.
     #[serde(default)]
     pub engage_near: bool,
+    /// Archers shoot at enemies they do not see (game_state.rs
+    /// `BattleConfig::blind_fire`); on when the file leaves it out.
+    #[serde(default = "default_true")]
+    pub blind_fire: bool,
     /// The player's deployment zone reaches the map's sides instead of
     /// stopping at the side margins.
     #[serde(default)]
@@ -50,6 +54,11 @@ pub struct BattleSetup {
     /// log, so the play reruns itself.
     #[serde(default)]
     pub orders: Vec<TimedOrder>,
+}
+
+/// The value of an option that is on when the file leaves it out.
+fn default_true() -> bool {
+    true
 }
 
 /// One timed order of a setup: `after` seconds into the battle, the
@@ -154,6 +163,7 @@ impl BattleSetup {
             ai_enabled: config.ai_enabled,
             at_ease_attack: config.at_ease_attack,
             engage_near: config.engage_near,
+            blind_fire: config.blind_fire,
             open_sides: for_battle(config.scenario).is_some_and(|s| s.open_sides),
             // The field units: a tower's garrison is the battle's own.
             units: groups
@@ -198,8 +208,10 @@ impl BattleSetup {
     /// The battle options this setup was saved with. A listed enemy army
     /// becomes hand-picked counts, so the spawner builds exactly the saved
     /// units instead of rolling a style; an unlisted one keeps the menu's.
-    /// `FL_AT_EASE=1` keeps the automatic attack on over the file's off,
-    /// and `FL_ENGAGE_NEAR=1` the soldiers' going for a nearby enemy.
+    /// `FL_AT_EASE=1` keeps the automatic attack on over the file's off and
+    /// `FL_ENGAGE_NEAR=1` the soldiers' going for a nearby enemy;
+    /// `FL_BLIND_FIRE=0` or `1` sets the archers' shots at enemies they do
+    /// not see over the file's either way.
     pub fn apply_config(&self, config: &mut BattleConfig) {
         config.map = self.map;
         config.units_per_team = self.units_per_team;
@@ -207,6 +219,7 @@ impl BattleSetup {
         config.ai_enabled = self.ai_enabled;
         config.at_ease_attack = self.at_ease_attack || crate::game_state::at_ease_env();
         config.engage_near = self.engage_near || crate::game_state::engage_near_env();
+        config.blind_fire = crate::game_state::blind_fire_env().unwrap_or(self.blind_fire);
         config.player_regs = self.counts(PLAYER_TEAM);
         if self.lists_team(1 - PLAYER_TEAM) {
             config.enemy = EnemyComp::Manual(self.counts(1 - PLAYER_TEAM));
@@ -465,6 +478,7 @@ fn demo_setup() -> BattleSetup {
         ai_enabled: true,
         at_ease_attack: true,
         engage_near: false,
+        blind_fire: true,
         open_sides: true,
         units,
         orders: Vec::new(),
@@ -660,6 +674,7 @@ mod tests {
             enemy: EnemyComp::Style(1),
             at_ease_attack: true,
             engage_near: true,
+            blind_fire: false,
             ..default()
         };
         config.player_regs = crate::regiments::frac_comp(config.n_slots());
@@ -683,6 +698,7 @@ mod tests {
         loaded.apply_config(&mut fresh);
         assert!(fresh.at_ease_attack, "the automatic attack comes back on");
         assert!(fresh.engage_near, "the going for a nearby enemy comes back on");
+        assert!(!fresh.blind_fire, "the blind fire comes back off");
         let (mut units2, mut groups2) = spawn(&fresh, &terrain);
         assert!(loaded.place(&mut groups2, &mut units2, &terrain).is_some());
 
@@ -892,6 +908,7 @@ mod tests {
             ai_enabled: false,
             at_ease_attack: false,
             engage_near: false,
+            blind_fire: false,
             open_sides: false,
             units: Vec::new(),
             orders: vec![
@@ -942,6 +959,7 @@ mod tests {
             ai_enabled: false,
             at_ease_attack: false,
             engage_near: false,
+            blind_fire: false,
             open_sides: false,
             units: Vec::new(),
             orders,
@@ -954,5 +972,35 @@ mod tests {
         assert!(old.orders.is_empty(), "a file without orders reads");
         assert!(!old.at_ease_attack, "a file without the automatic attack has it off");
         assert!(!old.engage_near, "a file without the going for a nearby enemy has it off");
+        assert!(old.blind_fire, "a file without the blind fire has it on");
+    }
+
+    /// The blind fire a file gives: on when the file leaves it out, as the
+    /// file has it otherwise; `FL_BLIND_FIRE=0` turns it off and `1` on
+    /// over either, and any other value or none leaves the file's.
+    #[test]
+    fn blind_fire_comes_from_the_file_and_the_variable_sets_it_either_way() {
+        use crate::game_state::blind_fire_of;
+        let head = "map: Grassland\nunits_per_team: 1\nreg_size: 1\nai_enabled: false\nunits: []\n";
+        let file = |line: &str| serde_yaml_ng::from_str::<BattleSetup>(&format!("{head}{line}")).expect("the file reads").blind_fire;
+        let files = [("", true), ("blind_fire: true\n", true), ("blind_fire: false\n", false)];
+        for (line, want) in files {
+            assert_eq!(file(line), want, "{line:?}");
+        }
+        assert_eq!([None, Some("0"), Some("1"), Some(""), Some("2"), Some("on")].map(blind_fire_of), [None, Some(false), Some(true), None, None, None]);
+        for (line, saved) in files {
+            for (value, want) in [(None, saved), (Some("0"), false), (Some("1"), true), (Some("yes"), saved)] {
+                assert_eq!(blind_fire_of(value).unwrap_or(file(line)), want, "{line:?} with {value:?}");
+            }
+        }
+        // With the variable unset, the battle takes the file's.
+        if std::env::var_os("FL_BLIND_FIRE").is_none() {
+            for (line, saved) in files {
+                let mut config = BattleConfig { blind_fire: !saved, ..default() };
+                serde_yaml_ng::from_str::<BattleSetup>(&format!("{head}{line}")).expect("the file reads").apply_config(&mut config);
+                assert_eq!(config.blind_fire, saved, "{line:?}");
+            }
+            assert!(BattleConfig::default().blind_fire, "a battle with no set-up has it on");
+        }
     }
 }
