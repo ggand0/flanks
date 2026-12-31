@@ -1311,9 +1311,9 @@ fn draw_fight_points(
 
 /// With the attack front on (orders.rs `attack_front`) and the debug
 /// overlay on (F3), for each selected regiment under an attack order with
-/// a living target. The contact point is where the line from the
-/// regiment's centre to its target's centre first crosses an enemy outline
-/// (orders.rs `outline_contact`), drawn as a ring with a post joined to
+/// a living target. The contact point is where the regiment's front, on
+/// the line from its centre to its target's centre, first meets an enemy
+/// outline (orders.rs `outline_contact`), drawn as a ring with a post joined to
 /// the regiment's centre, with the enemy outline it was cut against in
 /// orange. With a friend between, the regiment is sent there: the ring
 /// is bright yellow and the regiment's own outline where it will stand
@@ -1409,17 +1409,22 @@ fn draw_attack_front(
             marker(&mut gizmos, from, real, 2.5, GOAL);
         }
         // The enemy outline the point was cut against: the living enemy
-        // whose outline the line meets at the contact point's distance.
+        // the regiment's front meets at the contact point's distance, the
+        // target where the line crosses it and any other where its outline
+        // comes within the frontage.
         let edge = (point - a).dot(d);
+        let half = crate::sim::route::half_width(gd, d);
+        let meets = |h: usize, hd: &crate::orders::GroupData| {
+            let at = if h == t { crate::orders::outline_entry(hd, a, d) } else { crate::orders::frontage_entry(hd, a, d, half) };
+            (at - edge).abs()
+        };
         let cut = groups
             .list
             .iter()
-            .filter(|hd| hd.team != gd.team && hd.count > 0)
-            .min_by(|x, y| {
-                let ex = (crate::orders::outline_entry(x, a, d) - edge).abs();
-                let ey = (crate::orders::outline_entry(y, a, d) - edge).abs();
-                ex.total_cmp(&ey)
-            });
+            .enumerate()
+            .filter(|(_, hd)| hd.team != gd.team && hd.count > 0)
+            .min_by(|(x, xd), (y, yd)| meets(*x, xd).total_cmp(&meets(*y, yd)))
+            .map(|(_, hd)| hd);
         if let Some(hd) = cut {
             block(&mut gizmos, hd, hd.centroid, Vec2::ZERO, ENEMY, false);
         }
