@@ -19,7 +19,7 @@ mod passing;
 mod steer;
 mod trace;
 
-pub(crate) use motion::{drum_men, DrumMen};
+pub(crate) use motion::{drum_men, DrumMen, RunBlock};
 
 use body::*;
 use contact::*;
@@ -109,6 +109,9 @@ pub(crate) struct Field<'a> {
     /// Per regiment, its fighting line along `form_face` (NaN none;
     /// orders.rs `fight_line`).
     pub fight_line: &'a [f32],
+    /// Per-regiment lateral span of the fighting line across `form_face`
+    /// (`sim/job.rs` `fight_span`): `x` is the center offset, `y` is half-width.
+    pub fight_span: &'a [Vec2],
     pub melee_ticks: &'a [u32],
     pub hold: &'a [bool],
     /// Per regiment: an archer regiment standing on the wall (sim/job.rs
@@ -128,6 +131,8 @@ pub(crate) struct Field<'a> {
     /// Per regiment: where its charge and crash take it (sim/job.rs
     /// `run_goals`).
     pub run_goal: &'a [Option<Vec2>],
+    /// Per-regiment target block where `run_goal` is `Some` (`sim/job.rs` `run_blocks`).
+    pub run_block: &'a [Option<motion::RunBlock>],
     pub fat_speed: &'a [f32],
     pub fat_nocharge: &'a [bool],
     pub shoot_at: &'a [Option<crate::sim::job::ShootAt>],
@@ -492,6 +497,9 @@ struct Walk {
     /// He steps into an opening that fits him this tick (`drive`,
     /// `step_into_opening`).
     open_step: bool,
+    /// True when a post-charge soldier running past his slot has no part of
+    /// the targeted enemy block remaining ahead along his facing.
+    ran_past: bool,
 }
 impl Walk {
     /// No wish and no step yet, and no place.
@@ -508,6 +516,7 @@ impl Walk {
         trade: Vec2::ZERO,
         next: Vec2::ZERO,
         open_step: false,
+        ran_past: false,
     };
 }
 
