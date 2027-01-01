@@ -11,14 +11,15 @@ Every soldier on the field is individually simulated, and battles can scale up t
 - Army size selectable in the menu, from 10k to 200k soldiers in total depending on your hardware
 - Customize your army before the battle, set the enemy army by hand, pick one of five styles for it or leave it random, then deploy your units inside your zone
 - Unit orders that keep formations intact: lasso or box selection, move and attack orders, battle lines drawn by dragging
-- Formations: shield wall, spear wall, loose order, hold position
-- Melee combat with swing timers, directional defense, charge impact and spear walls
-- Archer units with fire at will and skirmish modes; arrows hit whoever they land on, friends included
+- Formations: shield wall, spear wall, loose order, hold position, and Swords Out (melee mode for archers)
+- Hybrid crowd physics (friction-based contact below 3 m/s, momentum transfer on faster impacts; selectable with `--physics hybrid|friction|old`), pathfinding around obstacles and walls, and friendly units opening their files so allies can pass through
+- Melee combat with swing timers, directional shield blocks, weapon parries, counterattacks, charge impact, and spear walls
+- Archer units with fire at will, skirmish, blind fire toggle, and knife melee mode; arrows pass through the shooter's own unit and hit any other soldier they land on, friendly or enemy
 - Morale and fatigue systems: units waver, rout, rally or shatter
 - An AI opponent; the battle ends when one army breaks
-- Textured 3D soldiers (knights, men-at-arms, spearmen and bowmen) with four levels of detail, animated on the GPU
-- Sun shadows over the ground and the soldiers
-- Three maps: a grassland with trees and textured ground, the classic field from 0.1.0, and an experimental river map
+- Textured 3D soldiers (knights, men-at-arms, spearmen and bowmen) with skeleton-based animations up close, four levels of detail, billboard sprites at far range, and GPU occlusion culling
+- Sun shadows over the ground, walls, and soldiers
+- Multiple maps: Grassland, Big Grassland (2 km by 2 km), Hill and Big Hill, Walled Town (with walkable stone walls, stairs, and garrisoned towers), the classic field from 0.1.0, and an experimental river map
 - Unit cards, banners, selection rings under each soldier, a balance of power bar, and a unit panel showing each unit's state, morale and fatigue
 - Positional battle audio: marching, clashing steel, war cries, melee voices, horns, victory cheers and routing shouts
 
@@ -44,7 +45,7 @@ Requires Rust 1.95 or newer. The models and ground textures are stored with [Git
 | Draw a battle line              | Right drag                |
 | Draw a battle line with no gaps between units | Ctrl + right drag |
 | Halt selection                  | Backspace                 |
-| Shield / spear wall             | F                         |
+| Shield / spear wall, Swords Out (archers) | F |
 | Loose order                     | L                         |
 | Hold position                   | B                         |
 | Fire at will (archers)          | T                         |
@@ -58,7 +59,7 @@ Requires Rust 1.95 or newer. The models and ground textures are stored with [Git
 | Battle HUD / unit panel / stats line and debug overlay / hover rings / contact overlay (debug, heavy) | F1 / F2 / F3 / F4 / F5 |
 | Banners and map lines           | G                         |
 
-The Controls tab in Settings lists every binding. The Map option in the menu switches between the grassland, the classic field and the river map; `FL_MAP=classic` or `FL_MAP=river` picks one at launch. `FL_VOLUME=0` mutes the game. `FL_SETTINGS=0` starts with default settings without reading or writing `settings.yaml`, and per-run interface flags (`FL_HUD`, `FL_UNIT_PANEL`, `FL_OVERLAY`, `FL_HOVER_RINGS`, `FL_HIT_FLASH`, `FL_FRONT_LINE`, `FL_CONTACT_VIZ`, `FL_DEBUG_VIZ`) override UI toggles without changing saved settings. A set of `FL_*` environment variables configures sandbox battles and scripted test scenarios (army size, AI on/off, random seed, and so on).
+The Controls tab in Settings lists every binding. The Map option in the menu switches between Grassland, Big Grassland, Hill, Big Hill, Walled Town, Classic, River, and debug maps; `FL_MAP=hill`, `FL_MAP=walled_town`, `FL_MAP=classic`, or `FL_MAP=river` picks one at launch. `FL_VOLUME=0` mutes the game. `FL_SETTINGS=0` starts with default settings without reading or writing `settings.yaml`, and per-run interface flags (`FL_HUD`, `FL_UNIT_PANEL`, `FL_OVERLAY`, `FL_HOVER_RINGS`, `FL_HIT_FLASH`, `FL_FRONT_LINE`, `FL_CONTACT_VIZ`, `FL_DEBUG_VIZ`) override UI toggles without changing saved settings. A set of `FL_*` environment variables and headless CLI flags (`--headless`, `--shots`, `--video`) configures sandbox battles, benchmarks, and scripted test scenarios.
 
 ## Assets
 
